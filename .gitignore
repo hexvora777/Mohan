@@ -1,0 +1,18 @@
+# Gradle & Build output
+.gradle/
+build/
+app/build/
+mcp-server/build/
+*.log
+
+# Android Studio & IDE
+.idea/
+*.iml
+.DS_Store
+
+# Keep keystore inside the repo as requested
+!keystore/
+!keystore/*.jks
+
+# Local machine properties
+local.properties

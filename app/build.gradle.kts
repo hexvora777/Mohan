@@ -140,19 +140,31 @@ android {
     //   aura.releaseKeyAlias=aura
     //   aura.releaseKeyPassword=…
     signingConfigs {
-        val storePath = localProperty("aura.releaseStoreFile", "")
-        if (storePath.isNotBlank() && file(storePath).exists()) {
+        val keystoreFile = file("../keystore/aetherx-release.jks")
+        if (keystoreFile.exists()) {
             create("release") {
-                storeFile = file(storePath)
-                storePassword = localProperty("aura.releaseStorePassword", "")
-                keyAlias = localProperty("aura.releaseKeyAlias", "")
-                keyPassword = localProperty("aura.releaseKeyPassword", "")
+                storeFile = keystoreFile
+                storePassword = "aetherx_secret"
+                keyAlias = "aetherx"
+                keyPassword = "aetherx_secret"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         } else {
-            logger.lifecycle(
-                "No release keystore configured (aura.releaseStoreFile in local.properties) " +
-                    "- release builds will be UNSIGNED.",
-            )
+            val storePath = localProperty("aura.releaseStoreFile", "")
+            if (storePath.isNotBlank() && file(storePath).exists()) {
+                create("release") {
+                    storeFile = file(storePath)
+                    storePassword = localProperty("aura.releaseStorePassword", "")
+                    keyAlias = localProperty("aura.releaseKeyAlias", "")
+                    keyPassword = localProperty("aura.releaseKeyPassword", "")
+                }
+            } else {
+                logger.lifecycle(
+                    "No release keystore configured - release builds will be UNSIGNED.",
+                )
+            }
         }
     }
 

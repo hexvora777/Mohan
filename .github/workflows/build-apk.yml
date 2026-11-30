@@ -1,0 +1,120 @@
+name: Build & Release Mohan AI APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile, Sign & Release Mohan APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Generate App Launcher Icons from Master Logo
+        run: |
+          pip install Pillow
+          python3 -c "
+          import os
+          from PIL import Image
+
+          src = 'logo.jpg'
+          if not os.path.exists(src):
+              print('Source logo not found!')
+              exit(0)
+
+          img = Image.open(src).convert('RGBA')
+
+          densities = {
+              'mipmap-mdpi': (48, 48, 108, 108),
+              'mipmap-hdpi': (72, 72, 162, 162),
+              'mipmap-xhdpi': (96, 96, 216, 216),
+              'mipmap-xxhdpi': (144, 144, 324, 324),
+              'mipmap-xxxhdpi': (192, 192, 432, 432),
+          }
+
+          for folder, (w, h, fw, fh) in densities.items():
+              target_dir = os.path.join('app/src/main/res', folder)
+              os.makedirs(target_dir, exist_ok=True)
+              
+              icon = img.resize((w, h), Image.Resampling.LANCZOS)
+              icon.save(os.path.join(target_dir, 'ic_launcher.png'), 'PNG')
+              icon.save(os.path.join(target_dir, 'ic_launcher_round.png'), 'PNG')
+              
+              fg_canvas = Image.new('RGBA', (fw, fh), (0, 0, 0, 0))
+              fg_w, fg_h = int(fw * 0.78), int(fh * 0.78)
+              resized = img.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+              offset_x = (fw - fg_w) // 2
+              offset_y = (fh - fg_h) // 2
+              fg_canvas.paste(resized, (offset_x, offset_y), resized)
+              fg_canvas.save(os.path.join(target_dir, 'ic_launcher_foreground.png'), 'PNG')
+
+          print('Launcher icons generated successfully across all densities!')
+          "
+
+      - name: Build Debug & Release APKs
+        run: |
+          ./gradlew assembleDebug --stacktrace --no-daemon
+          ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Stage APK Artifacts
+        run: |
+          mkdir -p artifacts
+          cp app/build/outputs/apk/release/*.apk artifacts/Mohan-release.apk || true
+          cp app/build/outputs/apk/debug/*.apk artifacts/Mohan-debug.apk || true
+          ls -la artifacts/
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mohan-release
+          path: artifacts/Mohan-release.apk
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mohan-debug
+          path: artifacts/Mohan-debug.apk
+
+      - name: Create GitHub Release (Mohan AI)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "Mohan AI v1.0.0 (Unified Master Release)"
+          body: |
+            ### 🚀 Mohan AI — Next-Generation Unified Android AI Assistant
+            
+            **Release v1.0.0**
+            Architect & Creator: **Mohanraj** (@Hexvora777)
+            
+            #### 🌟 Core Features Included:
+            - **Autonomous Agent & Embedded MCP Server**: Control phone from Claude Code, Cursor, or PC IDEs over LAN WebRTC.
+            - **Hybrid Vision Grounding**: OmniParser (YOLOv8 ONNX) + Accessibility Tree for WebViews, Games, and Canvas controls.
+            - **Vivo Origin Island & Android 16 Pill**: Dynamic punch-hole capsule (Notification ID 41) with `setShortCriticalText`.
+            - **Single Confirmation Gate**: Risk-based Category A/B/C safety with 30-second TTL Idempotency Cache.
+            - **Gemini Live Voice & Single Voice Arbiter**: Zero audio collision between PCM streaming and TTS.
+            - **13+ BYOK LLM Models**: Claude 3.7, GPT-4o, Gemini, DeepSeek, Cerebras, Groq Whisper STT.
+            - **In-App Headless Browser**: 11 DOM-level browser automation tools.
+            
+            #### 📦 Downloads:
+            - `Mohan-release.apk`: Production signed release APK
+            - `Mohan-debug.apk`: Debug APK with verbose diagnostics
+          files: |
+            artifacts/Mohan-release.apk
+            artifacts/Mohan-debug.apk
