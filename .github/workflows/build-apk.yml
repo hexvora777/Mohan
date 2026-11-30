@@ -32,7 +32,7 @@ jobs:
           pip install Pillow
           python3 -c "
           import os
-          from PIL import Image, ImageChops
+          from PIL import Image, ImageDraw
 
           src = 'logo.jpg'
           if not os.path.exists(src):
@@ -42,32 +42,36 @@ jobs:
           img = Image.open(src).convert('RGB')
           w, h = img.size
 
-          # Detect central card by comparing against corner background color
-          bg_color = img.getpixel((20, 20))
-          bg_img = Image.new('RGB', (w, h), bg_color)
-          diff = ImageChops.difference(img, bg_img)
-
-          # Find bounding box of non-background content (the card)
-          diff_gray = diff.convert('L')
-          mask = diff_gray.point(lambda p: 255 if p > 25 else 0)
+          # The central Zara AI card is dark navy/blue with glowing emblem and white text.
+          # The surrounding wallpaper is light off-white (luminance > 220).
+          # Find pixels where luminance is dark (< 130) to pinpoint the exact card boundaries.
+          gray = img.convert('L')
+          mask = gray.point(lambda p: 255 if p < 130 else 0)
           bbox = mask.getbbox()
-          print(f'Detected card bounding box: {bbox}')
+          print(f'Detected card dark bounding box: {bbox}')
 
           if bbox:
-              # Add small padding to preserve antialiased edges
-              pad = 10
-              left = max(0, bbox[0] - pad)
-              top = max(0, bbox[1] - pad)
-              right = min(w, bbox[2] + pad)
-              bottom = min(h, bbox[3] + pad)
+              min_x, min_y, max_x, max_y = bbox
+              card_w = max_x - min_x
+              card_h = max_y - min_y
+              center_x = (min_x + max_x) // 2
+              center_y = (min_y + max_y) // 2
+              # Ensure perfect square including soft outer glow rim
+              side = max(card_w, card_h) + 24
+              
+              left = max(0, center_x - side // 2)
+              top = max(0, center_y - side // 2)
+              right = min(w, left + side)
+              bottom = min(h, top + side)
               card = img.crop((left, top, right, bottom))
+              print(f'Extracted square card: {card.size} from center ({center_x}, {center_y})')
           else:
-              card = img
+              # Fallback to center square crop
+              side = min(w, h)
+              card = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
 
-          cw, ch = card.size
-          side = max(cw, ch)
-          square_card = Image.new('RGBA', (side, side), (0, 0, 0, 0))
-          square_card.paste(card, ((side - cw) // 2, (side - ch) // 2))
+          # The card background is dark navy blue (#141738)
+          bg_color = (20, 23, 56)
 
           densities = {
               'mipmap-mdpi': (48, 48, 108, 108),
@@ -77,36 +81,45 @@ jobs:
               'mipmap-xxxhdpi': (192, 192, 432, 432),
           }
 
-          for folder, (w, h, fw, fh) in densities.items():
+          for folder, (w_px, h_px, fw, fh) in densities.items():
               target_dir = os.path.join('app/src/main/res', folder)
               os.makedirs(target_dir, exist_ok=True)
               
-              # Standard square/round icon
-              icon = square_card.resize((w, h), Image.Resampling.LANCZOS)
+              # 1. Standard square launcher icon
+              icon = card.resize((w_px, h_px), Image.Resampling.LANCZOS)
               icon.save(os.path.join(target_dir, 'ic_launcher.png'), 'PNG')
-              icon.save(os.path.join(target_dir, 'ic_launcher_round.png'), 'PNG')
               
-              # Adaptive icon foreground (72% center safe zone)
+              # 2. Circular round launcher icon
+              mask_circle = Image.new('L', (w_px, h_px), 0)
+              draw_c = ImageDraw.Draw(mask_circle)
+              draw_c.ellipse((0, 0, w_px, h_px), fill=255)
+              round_icon = Image.new('RGBA', (w_px, h_px), (0, 0, 0, 0))
+              round_icon.paste(icon, (0, 0), mask=mask_circle)
+              round_icon.save(os.path.join(target_dir, 'ic_launcher_round.png'), 'PNG')
+              
+              # 3. Adaptive background layer (dark navy #141738)
+              bg_canvas = Image.new('RGB', (fw, fh), bg_color)
+              bg_canvas.save(os.path.join(target_dir, 'ic_launcher_background.png'), 'PNG')
+              
+              # 4. Adaptive foreground layer (card scaled into 72% safe zone)
               fg_canvas = Image.new('RGBA', (fw, fh), (0, 0, 0, 0))
-              fg_w, fg_h = int(fw * 0.72), int(fh * 0.72)
-              resized_fg = square_card.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
-              offset_x = (fw - fg_w) // 2
-              offset_y = (fh - fg_h) // 2
-              fg_canvas.paste(resized_fg, (offset_x, offset_y), resized_fg)
+              fg_size = int(fw * 0.72)
+              resized_fg = card.resize((fg_size, fg_size), Image.Resampling.LANCZOS)
+              offset = (fw - fg_size) // 2
+              fg_canvas.paste(resized_fg, (offset, offset))
               fg_canvas.save(os.path.join(target_dir, 'ic_launcher_foreground.png'), 'PNG')
 
-          print('Clean pixel-perfect launcher icons generated successfully!')
+          print('Clean pixel-perfect launcher and adaptive icons generated successfully!')
           "
 
-      - name: Build Debug & Release APKs
+      - name: Build Signed Release APK
         run: |
-          ./gradlew assembleDebug assembleRelease --stacktrace --no-daemon
+          ./gradlew assembleRelease --stacktrace --no-daemon
 
-      - name: Stage & Verify Signed APK Artifacts
+      - name: Stage & Verify Signed APK Artifact
         run: |
           mkdir -p artifacts
           cp app/build/outputs/apk/release/*.apk artifacts/Zara-release.apk
-          cp app/build/outputs/apk/debug/*.apk artifacts/Zara-debug.apk
           ls -lh artifacts/
           
           # Verify signatures using apksigner
@@ -124,12 +137,6 @@ jobs:
           name: Zara-release
           path: artifacts/Zara-release.apk
 
-      - name: Upload Zara Debug Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Zara-debug
-          path: artifacts/Zara-debug.apk
-
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
@@ -138,18 +145,17 @@ jobs:
           body: |
             ### 🌟 Zara AI Assistant v1.0.1 — Unified Master Release
             
-            **Project**: Mohan  
+            **Project Repository**: Mohan (`hexvora777/Mohan`)  
+            **App Display Name**: Zara AI  
             **Architect & Creator**: Mohanraj (@Hexvora777)  
             
             #### ⚡ Highlights & Fixes:
             - **Official Name**: Zara AI
-            - **Pixel-Perfect Logo**: Precision cropped from master crest, eliminating letterboxing.
+            - **Pixel-Perfect Logo**: Precision auto-cropped from master crest, eliminating letterboxing, squishing, and background bleeding.
             - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes for seamless Android 8-16 installation.
             - **Combined Engines**: Embedded MCP Server (:mcp-server) + Vivo Origin Island (Notification ID 41) + Gemini Live Bidi Voice + Single Voice Output Arbiter + OmniParser YOLOv8 Vision.
             
             #### 📦 Downloads:
             - `Zara-release.apk`: Official production signed release APK
-            - `Zara-debug.apk`: Debug build with developer diagnostic logging
           files: |
             artifacts/Zara-release.apk
-            artifacts/Zara-debug.apk

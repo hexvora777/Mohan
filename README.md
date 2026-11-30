@@ -1,11 +1,11 @@
-# MOHAN AI — Next-Generation Unified Android AI Assistant
+# Zara AI — Next-Generation Unified Android AI Assistant
 
 <p align="center">
-  <img src="logo.jpg" alt="Mohan AI Logo" width="180"/>
+  <img src="logo.jpg" alt="Zara AI Logo" width="180"/>
 </p>
 
 <p align="center">
-  <b>The Master Android AI Assistant & Autonomous Phone Agent</b><br/>
+  <b>Zara AI — The Master Android AI Assistant & Autonomous Phone Agent (Project Mohan)</b><br/>
   Combines the best of <b>AURA</b> (autonomous agent UI/UX, in-phone MCP server, hybrid OmniParser vision) and <b>ZARA AI</b> (Gemini Live full-duplex voice, Vivo Origin Island, biometric security, and Tamil-first intelligence).
 </p>
 

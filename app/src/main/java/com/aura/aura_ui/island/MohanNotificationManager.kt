@@ -56,7 +56,7 @@ object MohanNotificationManager {
                     CHANNEL_NAME,
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "Mohan AI Background & Origin Island Bridge"
+                    description = "Zara AI Background & Origin Island Bridge"
                     setShowBadge(false)
                     enableLights(false)
                     enableVibration(false)
