@@ -11,24 +11,26 @@ import com.google.firebase.crashlytics.FirebaseCrashlytics
  * - [shared] is the default every [com.aura.aura_ui.agent.mcpbridge.McpTool] uses.
  * - Change together: the event list in `telemetry/AuraAnalytics` and the privacy policy.
  */
-class FirebaseToolTelemetrySink(
-    private val analytics: FirebaseAnalytics = FirebaseAnalytics.getInstance(
-        com.aura.aura_ui.AuraApplication.instance,
-    ),
-) : ToolTelemetrySink {
+class FirebaseToolTelemetrySink : ToolTelemetrySink {
+
+    private val analytics: FirebaseAnalytics? = runCatching {
+        FirebaseAnalytics.getInstance(com.aura.aura_ui.AuraApplication.instance)
+    }.getOrNull()
 
     override fun reportToolCall(toolName: String, durationMs: Long, success: Boolean) {
-        analytics.logEvent(
-            "tool_call",
-            Bundle().apply {
-                putString("tool_name", toolName)
-                putLong("duration_ms", durationMs)
-                putLong("success", if (success) 1L else 0L)
-            },
-        )
-        FirebaseCrashlytics.getInstance().log(
-            "tool: $toolName (${durationMs}ms, ${if (success) "ok" else "failed"})",
-        )
+        runCatching {
+            analytics?.logEvent(
+                "tool_call",
+                Bundle().apply {
+                    putString("tool_name", toolName)
+                    putLong("duration_ms", durationMs)
+                    putLong("success", if (success) 1L else 0L)
+                },
+            )
+            FirebaseCrashlytics.getInstance().log(
+                "tool: $toolName (${durationMs}ms, ${if (success) "ok" else "failed"})",
+            )
+        }
     }
 
     companion object {

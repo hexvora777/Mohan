@@ -87,7 +87,8 @@ class AuraSignIn(private val context: Context) {
         }
 
         val credential = GoogleAuthProvider.getCredential(idToken, null)
-        val auth = FirebaseAuth.getInstance()
+        val auth = runCatching { FirebaseAuth.getInstance() }.getOrNull()
+            ?: return SignInOutcome.Failed("Firebase Auth unavailable.")
 
         return try {
             val anonymous = auth.currentUser?.takeIf { it.isAnonymous }
@@ -139,16 +140,23 @@ sealed interface SignInOutcome {
     data class Failed(val message: String) : SignInOutcome
 }
 
-/** Who is signed in right now, read from Firebase Auth's persisted session. */
+/** Who is signed in right now, read safely from Firebase Auth's persisted session. */
 object AuthState {
 
-    /** True once a Google (non-anonymous) account is attached. Onboarding requires this. */
-    fun isSignedIn(): Boolean =
+    /** True once a Google (non-anonymous) account is attached. Safe against uninitialized Firebase. */
+    fun isSignedIn(): Boolean = runCatching {
         FirebaseAuth.getInstance().currentUser?.let { !it.isAnonymous } ?: false
+    }.getOrDefault(false)
 
-    fun email(): String? = FirebaseAuth.getInstance().currentUser?.email
+    fun email(): String? = runCatching {
+        FirebaseAuth.getInstance().currentUser?.email
+    }.getOrNull()
 
-    fun uid(): String? = FirebaseAuth.getInstance().currentUser?.uid
+    fun uid(): String? = runCatching {
+        FirebaseAuth.getInstance().currentUser?.uid
+    }.getOrNull()
 
-    fun signOut() = FirebaseAuth.getInstance().signOut()
+    fun signOut() = runCatching {
+        FirebaseAuth.getInstance().signOut()
+    }
 }

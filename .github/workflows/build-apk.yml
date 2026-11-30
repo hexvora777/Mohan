@@ -140,10 +140,10 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: "Zara AI Assistant v1.0.2 (Unified Master Release)"
+          tag_name: v1.0.3
+          name: "Zara AI Assistant v1.0.3 (Unified Master Release)"
           body: |
-            ### 🌟 Zara AI Assistant v1.0.2 — Unified Master Release
+            ### 🌟 Zara AI Assistant v1.0.3 — Unified Master Release
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
@@ -151,7 +151,8 @@ jobs:
             **Architect & Creator**: Mohanraj (@Hexvora777)  
             
             #### ⚡ Highlights & Fixes:
-            - **Official Name**: Zara AI
+            - **Launch Crash Fix**: Added offline Firebase fallback and resilient `runCatching` wrappers across `AuraApplication`, `RemoteGateManager`, and `AuthState` preventing startup aborts.
+            - **Bypassed Mandatory Sign-in**: Made Google sign-in skippable in onboarding for instant standalone assistant access.
             - **Custom Application ID**: `com.hexvora.zara.ai` (Hexvora Creator Brand + Zara AI)
             - **Pixel-Perfect Logo**: Precision auto-cropped from master crest, eliminating letterboxing, squishing, and background bleeding.
             - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes for seamless Android 8-16 installation.

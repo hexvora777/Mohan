@@ -226,12 +226,8 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { refreshPermissions++ }
 
-    // Step 2 is the hard gate: AURA does not run for an unsigned account. Everything below it
-    // (permissions, provider key) is wasted effort for someone who cannot pass it, so it blocks
-    // here rather than at the end.
-    // Why debug builds may skip: a contributor building from source may have no Firebase project
-    // with Google sign-in, and would otherwise be stuck on this step.
-    val signInSkippable = BuildConfig.DEBUG && !isSignedIn
+    // Standalone & offline assistant: Google account sign-in is optional
+    val signInSkippable = true
     val canProceed = (step != 1 || policyAccepted) &&
         (step != 2 || isSignedIn || signInSkippable) &&
         (step != 8 || keyVerified)

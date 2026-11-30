@@ -53,10 +53,14 @@ object Blocklist {
      * - Writes the cache only after a lookup that reached the server.
      */
     suspend fun check(context: Context): Verdict {
+        // Skip blocklist checks if Firebase is not active
+        if (runCatching { com.google.firebase.FirebaseApp.getInstance() }.isFailure) {
+            return Verdict(false, null)
+        }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val cached = Verdict(prefs.getBoolean(KEY_BLOCKED, false), prefs.getString(KEY_MESSAGE, null))
 
-        val auth = FirebaseAuth.getInstance()
+        val auth = runCatching { FirebaseAuth.getInstance() }.getOrNull() ?: return Verdict(false, null)
         val uid = auth.currentUser?.uid
             ?: runCatching { auth.signInAnonymously().await().user?.uid }.getOrNull()
         val keys = listOfNotNull(DeviceIdentity.deviceHash(context), DeviceIdentity.accountHash(uid))
