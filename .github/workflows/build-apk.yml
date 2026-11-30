@@ -140,17 +140,19 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: "Zara AI Assistant v1.0.1 (Unified Master Release)"
+          tag_name: v1.0.2
+          name: "Zara AI Assistant v1.0.2 (Unified Master Release)"
           body: |
-            ### 🌟 Zara AI Assistant v1.0.1 — Unified Master Release
+            ### 🌟 Zara AI Assistant v1.0.2 — Unified Master Release
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
+            **Application ID**: `com.hexvora.zara.ai`  
             **Architect & Creator**: Mohanraj (@Hexvora777)  
             
             #### ⚡ Highlights & Fixes:
             - **Official Name**: Zara AI
+            - **Custom Application ID**: `com.hexvora.zara.ai` (Hexvora Creator Brand + Zara AI)
             - **Pixel-Perfect Logo**: Precision auto-cropped from master crest, eliminating letterboxing, squishing, and background bleeding.
             - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes for seamless Android 8-16 installation.
             - **Combined Engines**: Embedded MCP Server (:mcp-server) + Vivo Origin Island (Notification ID 41) + Gemini Live Bidi Voice + Single Voice Output Arbiter + OmniParser YOLOv8 Vision.
