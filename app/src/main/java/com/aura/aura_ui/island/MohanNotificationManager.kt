@@ -32,7 +32,7 @@ object MohanNotificationManager {
 
     const val NOTIFICATION_ID = 41
     const val CHANNEL_ID = "mohan_live_service"
-    private const val CHANNEL_NAME = "Mohan AI Live Service"
+    private const val CHANNEL_NAME = "Zara AI Live Service"
 
     const val ACTION_PLAY_PAUSE = "com.mohan.assistant.island.ACTION_PLAY_PAUSE"
     const val ACTION_NEXT = "com.mohan.assistant.island.ACTION_NEXT"
@@ -105,22 +105,22 @@ object MohanNotificationManager {
                 Triple(track, "$track - $artist", if (isPlaying) "Playing" else "Paused")
             }
             isStandby -> {
-                Triple("Mohan AI", "Standby • Say \"Hey Mohan\"", "Standby")
+                Triple("Zara AI", "Standby • Say \"Hey Zara\"", "Standby")
             }
             state == State.LISTENING -> {
-                Triple("Mohan AI", detail ?: "Listening for speech...", "Listening")
+                Triple("Zara AI", detail ?: "Listening for speech...", "Listening")
             }
             state == State.THINKING -> {
-                Triple("Mohan AI", detail ?: "Thinking...", "Thinking")
+                Triple("Zara AI", detail ?: "Thinking...", "Thinking")
             }
             state == State.SPEAKING -> {
-                Triple("Mohan AI", detail ?: "Speaking...", "Speaking")
+                Triple("Zara AI", detail ?: "Speaking...", "Speaking")
             }
             isError -> {
-                Triple("Mohan AI", detail ?: "Service Error", "Error")
+                Triple("Zara AI", detail ?: "Service Error", "Error")
             }
             else -> {
-                Triple("Mohan AI", detail ?: "Ready", "Ready")
+                Triple("Zara AI", detail ?: "Ready", "Ready")
             }
         }
 

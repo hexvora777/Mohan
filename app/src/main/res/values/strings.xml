@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">Mohan AI</string>
-    <string name="accessibility_service_description">Mohan AI Accessibility Service enables autonomous voice and agent-controlled automation of your device. It reads screen content, captures UI structure, and performs actions like clicking, typing, and swiping to execute tasks. This service requires accessibility permissions to function properly.</string>
+    <string name="app_name">Zara AI</string>
+    <string name="accessibility_service_description">Zara AI Accessibility Service enables autonomous voice and agent-controlled automation of your device. It reads screen content, captures UI structure, and performs actions like clicking, typing, and swiping to execute tasks. This service requires accessibility permissions to function properly.</string>
 </resources>

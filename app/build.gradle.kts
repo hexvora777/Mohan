@@ -140,37 +140,20 @@ android {
     //   aura.releaseKeyAlias=aura
     //   aura.releaseKeyPassword=…
     signingConfigs {
-        val keystoreFile = file("../keystore/aetherx-release.jks")
-        if (keystoreFile.exists()) {
-            create("release") {
-                storeFile = keystoreFile
-                storePassword = "aetherx_secret"
-                keyAlias = "aetherx"
-                keyPassword = "aetherx_secret"
-                enableV1Signing = true
-                enableV2Signing = true
-                enableV3Signing = true
-            }
-        } else {
-            val storePath = localProperty("aura.releaseStoreFile", "")
-            if (storePath.isNotBlank() && file(storePath).exists()) {
-                create("release") {
-                    storeFile = file(storePath)
-                    storePassword = localProperty("aura.releaseStorePassword", "")
-                    keyAlias = localProperty("aura.releaseKeyAlias", "")
-                    keyPassword = localProperty("aura.releaseKeyPassword", "")
-                }
-            } else {
-                logger.lifecycle(
-                    "No release keystore configured - release builds will be UNSIGNED.",
-                )
-            }
+        create("release") {
+            storeFile = rootProject.file("keystore/aetherx-release.jks")
+            storePassword = "aetherx_secret"
+            keyAlias = "aetherx"
+            keyPassword = "aetherx_secret"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.findByName("release")
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -188,6 +171,7 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("release")
             isDebuggable = true
             // Stamp the exact commit onto debug builds so a running APK is traceable.
             versionNameSuffix = "-${gitShortSha()}"

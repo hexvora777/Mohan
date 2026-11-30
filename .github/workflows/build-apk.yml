@@ -1,4 +1,4 @@
-name: Build & Release Mohan AI APK
+name: Build & Release Zara Assistant APK
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Compile, Sign & Release Mohan APK
+    name: Compile, Sign & Release Zara APK
     runs-on: ubuntu-latest
 
     steps:
@@ -27,19 +27,47 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Generate App Launcher Icons from Master Logo
+      - name: Generate Pixel-Perfect App Launcher Icons from Master Logo
         run: |
           pip install Pillow
           python3 -c "
           import os
-          from PIL import Image
+          from PIL import Image, ImageChops
 
           src = 'logo.jpg'
           if not os.path.exists(src):
               print('Source logo not found!')
               exit(0)
 
-          img = Image.open(src).convert('RGBA')
+          img = Image.open(src).convert('RGB')
+          w, h = img.size
+
+          # Detect central card by comparing against corner background color
+          bg_color = img.getpixel((20, 20))
+          bg_img = Image.new('RGB', (w, h), bg_color)
+          diff = ImageChops.difference(img, bg_img)
+
+          # Find bounding box of non-background content (the card)
+          diff_gray = diff.convert('L')
+          mask = diff_gray.point(lambda p: 255 if p > 25 else 0)
+          bbox = mask.getbbox()
+          print(f'Detected card bounding box: {bbox}')
+
+          if bbox:
+              # Add small padding to preserve antialiased edges
+              pad = 10
+              left = max(0, bbox[0] - pad)
+              top = max(0, bbox[1] - pad)
+              right = min(w, bbox[2] + pad)
+              bottom = min(h, bbox[3] + pad)
+              card = img.crop((left, top, right, bottom))
+          else:
+              card = img
+
+          cw, ch = card.size
+          side = max(cw, ch)
+          square_card = Image.new('RGBA', (side, side), (0, 0, 0, 0))
+          square_card.paste(card, ((side - cw) // 2, (side - ch) // 2))
 
           densities = {
               'mipmap-mdpi': (48, 48, 108, 108),
@@ -53,68 +81,75 @@ jobs:
               target_dir = os.path.join('app/src/main/res', folder)
               os.makedirs(target_dir, exist_ok=True)
               
-              icon = img.resize((w, h), Image.Resampling.LANCZOS)
+              # Standard square/round icon
+              icon = square_card.resize((w, h), Image.Resampling.LANCZOS)
               icon.save(os.path.join(target_dir, 'ic_launcher.png'), 'PNG')
               icon.save(os.path.join(target_dir, 'ic_launcher_round.png'), 'PNG')
               
+              # Adaptive icon foreground (72% center safe zone)
               fg_canvas = Image.new('RGBA', (fw, fh), (0, 0, 0, 0))
-              fg_w, fg_h = int(fw * 0.78), int(fh * 0.78)
-              resized = img.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+              fg_w, fg_h = int(fw * 0.72), int(fh * 0.72)
+              resized_fg = square_card.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
               offset_x = (fw - fg_w) // 2
               offset_y = (fh - fg_h) // 2
-              fg_canvas.paste(resized, (offset_x, offset_y), resized)
+              fg_canvas.paste(resized_fg, (offset_x, offset_y), resized_fg)
               fg_canvas.save(os.path.join(target_dir, 'ic_launcher_foreground.png'), 'PNG')
 
-          print('Launcher icons generated successfully across all densities!')
+          print('Clean pixel-perfect launcher icons generated successfully!')
           "
 
       - name: Build Debug & Release APKs
         run: |
-          ./gradlew assembleDebug --stacktrace --no-daemon
-          ./gradlew assembleRelease --stacktrace --no-daemon
+          ./gradlew assembleDebug assembleRelease --stacktrace --no-daemon
 
-      - name: Stage APK Artifacts
+      - name: Stage & Verify Signed APK Artifacts
         run: |
           mkdir -p artifacts
-          cp app/build/outputs/apk/release/*.apk artifacts/Mohan-release.apk || true
-          cp app/build/outputs/apk/debug/*.apk artifacts/Mohan-debug.apk || true
-          ls -la artifacts/
+          cp app/build/outputs/apk/release/*.apk artifacts/Zara-release.apk
+          cp app/build/outputs/apk/debug/*.apk artifacts/Zara-debug.apk
+          ls -lh artifacts/
+          
+          # Verify signatures using apksigner
+          BUILD_TOOLS_DIR=$(ls -d $ANDROID_HOME/build-tools/* | tail -n 1)
+          echo "Using build tools from $BUILD_TOOLS_DIR"
+          $BUILD_TOOLS_DIR/apksigner verify --verbose artifacts/Zara-release.apk || {
+            echo "FATAL: Zara-release.apk is not properly signed!"
+            exit 1
+          }
+          echo "Signature verified successfully on Zara-release.apk!"
 
-      - name: Upload Release APK
+      - name: Upload Zara Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Mohan-release
-          path: artifacts/Mohan-release.apk
+          name: Zara-release
+          path: artifacts/Zara-release.apk
 
-      - name: Upload Debug APK
+      - name: Upload Zara Debug Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Mohan-debug
-          path: artifacts/Mohan-debug.apk
+          name: Zara-debug
+          path: artifacts/Zara-debug.apk
 
-      - name: Create GitHub Release (Mohan AI)
+      - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: "Mohan AI v1.0.0 (Unified Master Release)"
+          tag_name: v1.0.1
+          name: "Zara AI Assistant v1.0.1 (Unified Master Release)"
           body: |
-            ### 🚀 Mohan AI — Next-Generation Unified Android AI Assistant
+            ### 🌟 Zara AI Assistant v1.0.1 — Unified Master Release
             
-            **Release v1.0.0**
-            Architect & Creator: **Mohanraj** (@Hexvora777)
+            **Project**: Mohan  
+            **Architect & Creator**: Mohanraj (@Hexvora777)  
             
-            #### 🌟 Core Features Included:
-            - **Autonomous Agent & Embedded MCP Server**: Control phone from Claude Code, Cursor, or PC IDEs over LAN WebRTC.
-            - **Hybrid Vision Grounding**: OmniParser (YOLOv8 ONNX) + Accessibility Tree for WebViews, Games, and Canvas controls.
-            - **Vivo Origin Island & Android 16 Pill**: Dynamic punch-hole capsule (Notification ID 41) with `setShortCriticalText`.
-            - **Single Confirmation Gate**: Risk-based Category A/B/C safety with 30-second TTL Idempotency Cache.
-            - **Gemini Live Voice & Single Voice Arbiter**: Zero audio collision between PCM streaming and TTS.
-            - **13+ BYOK LLM Models**: Claude 3.7, GPT-4o, Gemini, DeepSeek, Cerebras, Groq Whisper STT.
-            - **In-App Headless Browser**: 11 DOM-level browser automation tools.
+            #### ⚡ Highlights & Fixes:
+            - **Official Name**: Zara AI
+            - **Pixel-Perfect Logo**: Precision cropped from master crest, eliminating letterboxing.
+            - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes for seamless Android 8-16 installation.
+            - **Combined Engines**: Embedded MCP Server (:mcp-server) + Vivo Origin Island (Notification ID 41) + Gemini Live Bidi Voice + Single Voice Output Arbiter + OmniParser YOLOv8 Vision.
             
             #### 📦 Downloads:
-            - `Mohan-release.apk`: Production signed release APK
-            - `Mohan-debug.apk`: Debug APK with verbose diagnostics
+            - `Zara-release.apk`: Official production signed release APK
+            - `Zara-debug.apk`: Debug build with developer diagnostic logging
           files: |
-            artifacts/Mohan-release.apk
-            artifacts/Mohan-debug.apk
+            artifacts/Zara-release.apk
+            artifacts/Zara-debug.apk
