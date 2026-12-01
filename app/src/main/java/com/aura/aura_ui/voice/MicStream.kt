@@ -39,6 +39,7 @@ class MicStream(
             minSpeechMs = 128,
             silenceEndMs = 520,
         ),
+    private val audioSource: Int = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ) {
     private val segmenter by lazy {
         SpeechDetectorFactory.create(context, config = segmenterConfig)
@@ -89,7 +90,7 @@ class MicStream(
         val chunkBytes = RATE * 2 * CHUNK_MS / 1000
         val record = runCatching {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION, RATE,
+                audioSource, RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                 maxOf(AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), chunkBytes * 4),
             )

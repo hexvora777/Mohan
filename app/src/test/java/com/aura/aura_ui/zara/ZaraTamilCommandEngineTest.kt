@@ -103,15 +103,20 @@ class ZaraTamilCommandEngineTest {
     }
 
     @Test
-    fun `wake attention phrase does not restart greeting and strips trailing command`() {
-        assertEquals("அம்மாவுக்கு கால் பண்ணு", ZaraTamilCommandEngine.stripLeadingWakePhrase("Okay Zara அம்மாவுக்கு கால் பண்ணு"))
-        assertEquals("", ZaraTamilCommandEngine.stripLeadingWakePhrase("okay zara"))
+    fun `wake attention phrase does not restart greeting and strips Hey Zara trailing command`() {
+        assertEquals("அம்மாவுக்கு கால் பண்ணு", ZaraTamilCommandEngine.stripLeadingWakePhrase("Hey Zara அம்மாவுக்கு கால் பண்ணு"))
+        assertEquals("", ZaraTamilCommandEngine.stripLeadingWakePhrase("hey zara"))
         assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("zara", "zara", tamil = true, isActiveConversation = true))
-        assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("okay zara", "okay zara", tamil = true, isActiveConversation = true))
-        assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("hey zara", "hey zara", tamil = true, isActiveConversation = false))
+        assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("hey zara", "hey zara", tamil = true, isActiveConversation = true))
         assertEquals(
             "சொல்லுங்க, என்ன செய்ய வேண்டும்?",
             ZaraTamilCommandEngine.tryGreetingOrThanks("வணக்கம்", "வணக்கம்", tamil = true, isActiveConversation = true),
         )
+    }
+
+    @Test
+    fun `normalizeDialableNumber strips formatting spaces and hyphens while preserving plus`() {
+        assertEquals("+919876543210", ZaraTamilCommandEngine.normalizeDialableNumber("+91 98765-43210"))
+        assertEquals("04424567890", ZaraTamilCommandEngine.normalizeDialableNumber("(044) 2456-7890"))
     }
 }

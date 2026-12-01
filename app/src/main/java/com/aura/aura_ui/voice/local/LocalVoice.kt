@@ -413,16 +413,12 @@ private class RecognizerEars(
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 350L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 450L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_050L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
                 .putExtra(RecognizerIntent.EXTRA_MASK_OFFENSIVE_WORDS, false)
                 .apply {
-                    if (useTamilStt) {
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
-                        }
-                    } else {
+                    if (!useTamilStt) {
                         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                     }
                 },
@@ -447,8 +443,8 @@ private class RecognizerEars(
     }
 
     private companion object {
-        const val SPEAKER_TAIL_SETTLE_MS = 280L
-        const val PARTIAL_STABLE_MS = 650L
+        const val SPEAKER_TAIL_SETTLE_MS = 320L
+        const val PARTIAL_STABLE_MS = 1_250L
         const val MAX_NO_SPEECH_TURN_MS = 8_500L
         const val MAX_CONSECUTIVE_NO_MATCH = 3
     }

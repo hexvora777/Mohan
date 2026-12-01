@@ -8,12 +8,12 @@ import org.junit.Test
 class StandbyWakeListenerTest {
 
     @Test
-    fun `extractWakeCommand detects Hey Zara and Okay Zara with optional trailing command`() {
+    fun `extractWakeCommand accepts ONLY Hey Zara and rejects other phrases or bare Zara`() {
         val m1 = StandbyWakeListener.extractWakeCommand("Hey Zara")
         assertNotNull(m1)
         assertNull(m1!!.trailingCommand)
 
-        val m2 = StandbyWakeListener.extractWakeCommand("Okay Zara அம்மாவுக்கு கால் பண்ணு")
+        val m2 = StandbyWakeListener.extractWakeCommand("Hey Zara அம்மாவுக்கு கால் பண்ணு")
         assertNotNull(m2)
         assertEquals("அம்மாவுக்கு கால் பண்ணு", m2!!.trailingCommand)
 
@@ -21,11 +21,11 @@ class StandbyWakeListenerTest {
         assertNotNull(m3)
         assertEquals("பேட்டரி எவ்வளவு", m3!!.trailingCommand)
 
-        val m4 = StandbyWakeListener.extractWakeCommand("ஜாரா")
-        assertNotNull(m4)
-        assertNull(m4!!.trailingCommand)
-
+        // Rejected: user explicitly wants ONLY "Hey Zara"
+        assertNull(StandbyWakeListener.extractWakeCommand("Zara"))
+        assertNull(StandbyWakeListener.extractWakeCommand("ஜாரா"))
+        assertNull(StandbyWakeListener.extractWakeCommand("Okay Zara"))
+        assertNull(StandbyWakeListener.extractWakeCommand("Hey AURA"))
         assertNull(StandbyWakeListener.extractWakeCommand("இன்னைக்கு சாப்பாடு என்ன"))
-        assertNull(StandbyWakeListener.extractWakeCommand("random background talk"))
     }
 }

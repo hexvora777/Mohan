@@ -1,12 +1,19 @@
 package com.aura.aura_ui.mcp.bridge
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.telecom.TelecomManager
+import androidx.core.content.ContextCompat
+import com.aura.aura_ui.zara.ZaraTamilCommandEngine
 import com.aura.mcp.bridge.SystemIntentBridge
 import com.aura.mcp.bridge.SystemIntentResult
 import com.aura.mcp.bridge.SystemIntentSpec
@@ -31,7 +38,31 @@ class AppSystemIntentBridge(context: Context) : SystemIntentBridge {
 
     private val appContext = context.applicationContext
 
+    @SuppressLint("MissingPermission")
     override fun dispatch(spec: SystemIntentSpec): SystemIntentResult {
+        if (spec is SystemIntentSpec.Dial) {
+            val cleanNumber = ZaraTamilCommandEngine.normalizeDialableNumber(spec.phoneNumber)
+                .ifEmpty { spec.phoneNumber.trim() }
+            val telUri = Uri.fromParts("tel", cleanNumber, null)
+            val canCall = ContextCompat.checkSelfPermission(appContext, Manifest.permission.CALL_PHONE) ==
+                PackageManager.PERMISSION_GRANTED
+            if (canCall) {
+                val telecomOk = runCatching {
+                    val tm = appContext.getSystemService(TelecomManager::class.java)
+                    if (tm != null) {
+                        tm.placeCall(telUri, Bundle())
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+                if (telecomOk) return SystemIntentResult(success = true, launched = "call", error = null)
+                val callAct = fire(Intent(Intent.ACTION_CALL, telUri), "call")
+                if (callAct.success) return callAct
+            }
+            return fire(Intent(Intent.ACTION_DIAL, telUri), "dialer")
+        }
+
         val (intent, launched) = when (spec) {
             is SystemIntentSpec.SetAlarm -> Intent(AlarmClock.ACTION_SET_ALARM).apply {
                 putExtra(AlarmClock.EXTRA_HOUR, spec.hour)

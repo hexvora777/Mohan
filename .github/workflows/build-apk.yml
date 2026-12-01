@@ -67,19 +67,19 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.10
-          name: "Zara AI Assistant v1.0.10 (Safe Contact Disambiguation, No Greeting Loop, Hands-Free 'Hey Zara' Standby Wake)"
+          tag_name: v1.0.11
+          name: "Zara AI Assistant v1.0.11 (Real Telecom Call Fix, Improved Tamil/Tanglish STT, Strict 'Hey Zara' Only Standby Wake)"
           body: |
-            ### 🎙️ Zara AI Assistant v1.0.10 — Contact Safety, Seamless Continuation & Hands-Free Standby Wake
+            ### 📞 Zara AI Assistant v1.0.11 — Direct Telecom Calling, Clearer STT & Strict 'Hey Zara' Wake
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
             **Founder & Lead Architect**: MOHANRAJ (`@Hexvora777` • Pudukkottai, Tamil Nadu, India)  
             
-            #### 🚀 Fixes in v1.0.10:
-            - **Strict Contact Disambiguation (Fixes wrong "Aa" calls)**: Removed unsafe 1–2 char prefix matching (`pq.startsWith(it)`), grouped all distinct matches, and asks `"இதில் யாருக்கு கால் செய்ய வேண்டும்?"` (with numbered choices / yes-no confirm) whenever multiple contacts or fuzzy candidates exist.
-            - **Stopped Mid-Chat Greeting Restarts**: `"Zara"` / `"Okay Zara"` / `"Hey Zara"` now answers with a brief `"சொல்லுங்க?"` or executes trailing commands directly (`"Okay Zara அம்மாவுக்கு கால் பண்ணு"`) instead of restarting the full opening greeting; session wakeups skip cold-start greeting.
-            - **Hands-Free "Hey Zara" / "Okay Zara" Wake from Standby**: Added `StandbyWakeListener` (Silero VAD + 90 Hz HPF + quick STT verification) inside `VoiceLoop.IDLE` Standby AND extended `OpenWakeWordDetector` in `WakeWordListeningService` so saying `"Hey Zara"` / `"Okay Zara"` wakes Zara automatically without tapping the mic button, while background noise stays ignored.
+            #### 🚀 Fixes in v1.0.11:
+            - **Real Phone Calls Actually Connect**: Normalized formatted contact numbers (`+91...` / clean `Uri.fromParts("tel", ...)` instead of `Uri.encode` breaking `+` and spaces), switched `CALL_PHONE` dispatch to system `TelecomManager.placeCall` (with `ACTION_CALL` / `ACTION_DIAL` fallback) in both `ZaraTamilCommandEngine` and `AppSystemIntentBridge` so Background Activity Launch restrictions never silently drop calls.
+            - **Better Tamil & Mixed Tanglish Understanding**: Removed `EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE` on `ta-IN` so mixed English app/contact words (`ChatGPT`, `Call Amma`, `Hey Zara`) aren't garbled, and relaxed `PARTIAL_STABLE_MS` (`1250 ms`) & `COMPLETE_SILENCE` (`1050 ms`) so mid-sentence pauses aren't clipped.
+            - **Only "Hey Zara" Wake Word & Pre-Roll Pipe**: Removed all alternate wake phrases (`Okay Zara`, `Hey AURA`, bare `Zara`, etc.) so ONLY `"Hey Zara"` wakes Zara; added an 880 ms `VOICE_RECOGNITION` PCM pre-roll pipe (`EXTRA_AUDIO_SOURCE`) with automatic direct-quiet STT fallback so `"Hey"` is never clipped on wake.
           files: |
             artifacts/Zara-release.apk

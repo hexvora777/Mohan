@@ -478,7 +478,9 @@ object ZaraTamilCommandEngine {
     }
 
     private fun tryQuickCall(context: Context, clean: String, lower: String, tamil: Boolean): String? {
-        if (!lower.containsAny("call", "dial", "phone", "ring", "கால்", "போன்", "அழை", "கூப்பிடு", "பேசு", "பேசணும்")) {
+        val hasCallVerb = lower.containsAny("call", "dial", "phone", "ring", "கால்", "போன்", "அழை", "கூப்பிடு", "பேசு", "பேசணும்") ||
+            Regex("(?i)\\b(kal|kaal|cal|fone)\\b").containsMatchIn(lower)
+        if (!hasCallVerb) {
             return null
         }
         if (lower.containsAny("missed call", "whatsapp", "reminder", "history", "log", "வந்த கால்")) return null
@@ -553,6 +555,13 @@ object ZaraTamilCommandEngine {
         }.getOrNull()
     }
 
+    internal fun normalizeDialableNumber(raw: String): String {
+        val trimmed = raw.trim()
+        val kept = trimmed.filter { it.isDigit() || it == '*' || it == '#' }
+        return if (trimmed.startsWith("+") && kept.isNotEmpty()) "+$kept" else kept
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
     private fun placePhoneCall(
         context: Context,
         query: String,
@@ -566,17 +575,36 @@ object ZaraTamilCommandEngine {
                 "Could not find a contact matching '$query'."
             }
         }
-        val (displayLabel, targetNumber) = resolved
+        val (displayLabel, rawNumber) = resolved
+        val cleanNumber = normalizeDialableNumber(rawNumber).ifEmpty { rawNumber.trim() }
+        val telUri = Uri.fromParts("tel", cleanNumber, null)
         val canCallDirect = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
-        val telUri = Uri.parse("tel:${Uri.encode(targetNumber)}")
         if (canCallDirect) {
-            val started = runCatching {
+            // Prefer TelecomManager.placeCall directly at system level so Android 12+ Background
+            // Activity Launch (BAL) restrictions from Overlay Service never silently drop the call.
+            val placedTelecom = runCatching {
+                val tm = context.getSystemService(android.telecom.TelecomManager::class.java)
+                if (tm != null) {
+                    tm.placeCall(telUri, android.os.Bundle())
+                    true
+                } else {
+                    false
+                }
+            }.onFailure {
+                Log.w(TAG, "TelecomManager.placeCall failed (${it.message}); falling back to ACTION_CALL")
+            }.getOrDefault(false)
+            if (placedTelecom) {
+                return if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel."
+            }
+            val startedActivity = runCatching {
                 context.startActivityAsAura(
                     Intent(Intent.ACTION_CALL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
+            }.onFailure {
+                Log.w(TAG, "ACTION_CALL activity launch failed: ${it.message}")
             }.isSuccess
-            if (started) {
+            if (startedActivity) {
                 return if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel."
             }
         }
@@ -760,7 +788,7 @@ object ZaraTamilCommandEngine {
     }
 
     private val LEADING_WAKE_PREFIX_REGEX = Regex(
-        pattern = "^(?:(?:hey|ok|okay|hi|hello)\\s+)?(?:zara|sara|zahra|jara|ஜாரா|ஹே\\s*ஜாரா|ஓகே\\s*ஜாரா)(?:\\s*[,:.!?-]+|\\s+|\$)",
+        pattern = "^(?:hey|ey|ஹே|ஏய்|ஏ)\\s*[,.-]*\\s*(?:zara|zahra|jara|sara|sarah|ஜாரா|ஜரா|சாரா)(?:\\s*[,:.!?-]+|\\s+|\$)",
         options = setOf(RegexOption.IGNORE_CASE),
     )
 
@@ -778,7 +806,7 @@ object ZaraTamilCommandEngine {
                 } else {
                     if (tamil) "வணக்கம்! நான் ஜாரா. சொல்லுங்க, என்ன உதவி செய்யட்டும்?" else "Hello! I'm Zara AI. How can I help you?"
                 }
-            "hey", "hey zara", "ok zara", "okay zara", "zara", "ஜாரா", "ஹே ஜாரா", "ஓகே ஜாரா" ->
+            "hey zara", "hey", "zara", "ஜாரா", "ஹே ஜாரா" ->
                 if (tamil) "சொல்லுங்க?" else "Yes?"
             "how are you", "epdi irukka", "eppadi irukka", "epdi irukinga", "எப்படி இருக்க", "எப்படி இருக்கீங்க" ->
                 if (tamil) "நான் ரொம்ப நன்றாக இருக்கிறேன்! உங்களுக்கு என்ன உதவி செய்யட்டும்?" else "I'm doing great! What can I help you with?"
