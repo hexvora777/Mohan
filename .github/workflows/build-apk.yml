@@ -70,6 +70,10 @@ jobs:
               side = min(w, h)
               card = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
 
+          os.makedirs('app/src/main/res/drawable', exist_ok=True)
+          card.save('app/src/main/res/drawable/zara_master_logo.png', 'PNG')
+          card.save('app/src/main/res/drawable/ic_zara_logo.png', 'PNG')
+
           # The card background is dark navy blue (#141738)
           bg_color = (20, 23, 56)
 
