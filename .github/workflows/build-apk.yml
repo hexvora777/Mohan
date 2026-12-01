@@ -140,8 +140,8 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.6
-          name: "Zara AI Assistant v1.0.6 (AURA UI + Zara Features Tamil Edition)"
+          tag_name: v1.0.7
+          name: "Zara AI Assistant v1.0.7 (Continuous Tamil Voice + Full Zara AI UI)"
           body: |
             ### 🌟 Zara AI Assistant v1.0.6 — AURA UI + Native Zara AI Features
             

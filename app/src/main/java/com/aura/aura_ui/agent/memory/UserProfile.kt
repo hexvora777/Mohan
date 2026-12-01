@@ -52,12 +52,25 @@ class UserProfileStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun load(): UserProfile = UserProfile(
-        name = PersonaOwner.get(appContext),
-        languages = prefs.getString(KEY_LANGUAGES, null)
-            ?.let { parseLanguages(it) }
-            ?: UserProfile.DEFAULT_LANGUAGES,
-    )
+    fun load(): UserProfile {
+        migrateStaleEnglishDefaultOnce()
+        return UserProfile(
+            name = PersonaOwner.get(appContext),
+            languages = prefs.getString(KEY_LANGUAGES, null)
+                ?.let { parseLanguages(it) }
+                ?: UserProfile.DEFAULT_LANGUAGES,
+        )
+    }
+
+    private fun migrateStaleEnglishDefaultOnce() {
+        if (prefs.getBoolean(KEY_TAMIL_MIGRATED, false)) return
+        val existing = prefs.getString(KEY_LANGUAGES, null)?.trim()
+        val editor = prefs.edit().putBoolean(KEY_TAMIL_MIGRATED, true)
+        if (existing.equals("English", ignoreCase = true)) {
+            editor.putString(KEY_LANGUAGES, UserProfile.DEFAULT_LANGUAGES.joinToString(", "))
+        }
+        editor.apply()
+    }
 
     /** Pass null or blank to go back to the unnamed persona (see [PersonaOwner.set]). */
     fun setName(name: String?) = PersonaOwner.set(appContext, name)
@@ -68,13 +81,17 @@ class UserProfileStore(context: Context) {
      * resurrect [UserProfile.DEFAULT_LANGUAGES].
      */
     fun setLanguages(languages: List<String>) {
-        prefs.edit().putString(KEY_LANGUAGES, languages.joinToString(", ")).apply()
+        prefs.edit()
+            .putBoolean(KEY_TAMIL_MIGRATED, true)
+            .putString(KEY_LANGUAGES, languages.joinToString(", "))
+            .apply()
     }
 
     private companion object {
         /** Same file PersonaOwner uses — one profile, one place on disk. */
         const val PREFS = "aura_settings"
         const val KEY_LANGUAGES = "known_languages"
+        const val KEY_TAMIL_MIGRATED = "v107_tamil_default_migrated"
     }
 }
 
@@ -103,7 +120,7 @@ object ProfileBlock {
                     append("if they use another language from that list, answer in that one. ")
                 }
                 if (languages.any { it.equals("Tamil", ignoreCase = true) || it.equals("Tanglish", ignoreCase = true) }) {
-                    append("\n[TAMIL & TANGLISH MANDATE]: Understand colloquial Tamil (தமிழ்) and Tanglish (e.g., 'Amma-ku call pannu', 'YouTube la paattu podu', 'Torch on pannu', 'Battery evlo irukku') effortlessly. Reply naturally in warm spoken Tamil (பேச்சுத் தமிழ்) by default unless they clearly ask for pure English.\n")
+                    append("\n[STRICT TAMIL SCRIPT & VOICE MANDATE]: Understand colloquial Tamil (தமிழ்) and Tanglish (e.g., 'Amma-ku call pannu', 'YouTube la paattu podu', 'Torch on pannu') effortlessly. ALWAYS write your final reply ONLY in PURE TAMIL SCRIPT (தமிழ் எழுத்துக்கள் மட்டுமே, e.g., 'சரிங்க, உடனே யூடியூப் திறக்கிறேன்.'). NEVER reply in Telugu (తెలుగు), Malayalam (മലയാളം), Kannada, Hindi, or Romanized Tanglish words, so Tamil Text-to-Speech pronounces every word in pure Tamil.\n")
                 } else {
                     append("Never switch to a language that is not on the list unless they explicitly ask.\n")
                 }

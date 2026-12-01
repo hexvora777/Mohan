@@ -90,6 +90,10 @@ class VoiceLoop(
     /** True from [start] until [end]. */
     val active: Boolean get() = io != null || opening?.isActive == true
 
+    val isIdle: Boolean get() = _phase.value == Phase.IDLE
+    val isSpeaking: Boolean get() = _phase.value == Phase.SPEAKING
+    val isListening: Boolean get() = _phase.value == Phase.LISTENING
+
     val usesLive: Boolean get() = io is LiveVoice
 
     private val listener = object : VoiceIo.Listener {
@@ -181,8 +185,9 @@ class VoiceLoop(
     }
 
     /**
-     * Speak [text], then do [then] with the mic. The mic stays open while AURA speaks so the person
-     * can talk over it. No-op without an open conversation: typed work stays silent.
+     * Speak [text], then do [then] with the mic. Keeps the mic open during speech only when the
+     * voice backend supports echo-cancelled barge-in; otherwise pauses it cleanly and reopens right
+     * after speaking finishes so continuous follow-up never stalls.
      */
     fun reply(text: String, then: After) {
         val voice = io ?: return
@@ -194,7 +199,11 @@ class VoiceLoop(
         windowJob?.cancel()
         idleJob?.cancel()
         setPhase(Phase.SPEAKING, text.take(40))
-        if (!voice.listening) voice.listen(true)
+        if (voice.supportsBargeIn) {
+            if (!voice.listening) voice.listen(true)
+        } else {
+            if (voice.listening) voice.listen(false)
+        }
         ControlLockStore.shared.userWithAura = true
         voice.say(text)
     }
@@ -203,8 +212,9 @@ class VoiceLoop(
     fun note(text: String) {
         val voice = io ?: return
         if (voice.speaking || _phase.value == Phase.LISTENING) return
-        after = After.CLOSE
+        after = After.FOLLOW_UP
         setPhase(Phase.SPEAKING, text.take(40))
+        if (!voice.supportsBargeIn && voice.listening) voice.listen(false)
         voice.say(text)
     }
 
@@ -308,9 +318,9 @@ class VoiceLoop(
 
     private companion object {
         const val TAG = "VoiceLoop"
-        const val FOLLOW_UP_MS = 8_000L
-        const val ANSWER_MS = 10_000L
-        const val IDLE_END_MS = 120_000L
+        const val FOLLOW_UP_MS = 25_000L
+        const val ANSWER_MS = 20_000L
+        const val IDLE_END_MS = 300_000L
         const val VOCABULARY_MAX = 100
     }
 }

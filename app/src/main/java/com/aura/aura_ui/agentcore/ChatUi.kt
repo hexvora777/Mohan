@@ -579,7 +579,7 @@ fun AgentChatScreen(
                     LaunchedEffect(running) { if (!running) vm.refreshLearned() }
                     AnimatedVisibility(!running && learned.first + learned.second > 0) {
                         val n = learned.first + learned.second
-                        PillButton("AURA learned $n ${if (n == 1) "thing" else "things"}", Modifier.padding(start = 16.dp, bottom = 8.dp)) {
+                        PillButton("Zara AI learned $n ${if (n == 1) "thing" else "things"}", Modifier.padding(start = 16.dp, bottom = 8.dp)) {
                             onNavigate(if (learned.first > 0) AuraRoutes.AGENT_MEMORY else AuraRoutes.AGENT_SKILLS)
                         }
                     }
@@ -654,7 +654,7 @@ private fun TopBar(
         GlassIconButton(Icons.Rounded.Menu, "Chats and places", onMenu)
         Box(Modifier.weight(1f).padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
             Text(
-                title?.takeIf { it.isNotBlank() } ?: "AURA",
+                title?.takeIf { it.isNotBlank() } ?: "Zara AI",
                 style = AuraType.headline,
                 color = aura.onSky,
                 maxLines = 1,
@@ -1212,7 +1212,7 @@ private fun ThinkingLevel(vm: ChatViewModel) {
         Text(
             shortLabel(state.current),
             Modifier.clip(AuraShape.Pill)
-                .clickable(onClickLabel = "Choose how hard AURA thinks", role = Role.Button) { open = true }
+                .clickable(onClickLabel = "Choose how hard Zara AI thinks", role = Role.Button) { open = true }
                 .padding(horizontal = 4.dp, vertical = 12.dp),
             style = AuraType.footnote,
             color = aura.secondary,

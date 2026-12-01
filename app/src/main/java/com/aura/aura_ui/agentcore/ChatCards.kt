@@ -364,7 +364,7 @@ fun PromptCard(prompt: UserBroker.Pending, onAnswer: (String, String?) -> Unit, 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(if (prompt.isConfirm) aura.warning else aura.label))
             Text(
-                if (prompt.isConfirm) "Needs your OK" else "AURA is asking",
+                if (prompt.isConfirm) "Needs your OK" else "Zara AI is asking",
                 Modifier.padding(start = 8.dp).weight(1f),
                 style = AuraType.footnote.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
                 color = aura.secondary,

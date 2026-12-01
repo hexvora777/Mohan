@@ -100,7 +100,7 @@ fun MonoSettingsScreen(onOpen: (String) -> Unit, debug: Boolean = false) {
             AuraDivider(ICON_INSET)
             AuraToggleRow("Haptics", haptics, ThemeManager::updateHapticFeedback, icon = Icons.Outlined.Vibration)
             AuraDivider(ICON_INSET)
-            AuraToggleRow("Edge lighting", edgeGlow, ThemeManager::updateEdgeGlow, icon = Icons.Outlined.BlurOn, subtitle = "Glow around the screen while AURA works")
+            AuraToggleRow("Edge lighting", edgeGlow, ThemeManager::updateEdgeGlow, icon = Icons.Outlined.BlurOn, subtitle = "Glow around the screen while Zara AI works")
             AuraDivider(ICON_INSET)
             AuraToggleRow(
                 "Wake word",
@@ -110,7 +110,7 @@ fun MonoSettingsScreen(onOpen: (String) -> Unit, debug: Boolean = false) {
                     if (on) WakeWordListeningService.start(context) else WakeWordListeningService.stop(context)
                 },
                 icon = Icons.Outlined.Hearing,
-                subtitle = "Say \"Hey AURA\"",
+                subtitle = "Say \"Hey Zara\" / \"Hey AURA\"",
             )
             if (android.os.Build.VERSION.SDK_INT >= 36) {
                 AuraDivider(ICON_INSET)
@@ -227,7 +227,7 @@ private fun ProfileCard() {
         Avatar(profile, 56)
         Column(Modifier.padding(start = 14.dp).weight(1f)) {
             Text(profile.name ?: if (signedIn) profile.email.orEmpty() else "Sign in", style = AuraType.title, color = aura.label)
-            Text(profile.email ?: "With Google, to use AURA", style = AuraType.callout, color = aura.secondary)
+            Text(profile.email ?: "With Google, to use Zara AI", style = AuraType.callout, color = aura.secondary)
         }
     }
 }

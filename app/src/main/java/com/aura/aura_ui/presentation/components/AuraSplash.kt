@@ -116,7 +116,7 @@ private fun AuraSplash(onFinished: () -> Unit) {
             .graphicsLayer { this.alpha = alpha }
             .background(Color.Black)
             .pointerInput(Unit) { detectTapGestures { leaving = true } }
-            .semantics { contentDescription = "AURA" },
+            .semantics { contentDescription = "Zara AI" },
     ) {
         val frame = splashFrame(t)
         ComposeCanvas(Modifier.fillMaxSize()) {
@@ -125,7 +125,7 @@ private fun AuraSplash(onFinished: () -> Unit) {
         val markW = min(maxWidth.value, maxHeight.value) * MARK_FILL
         val spacing = 0.9f - 0.48f * frame.word
         Text(
-            text = "AURA",
+            text = "ZARA AI",
             color = Color.White.copy(alpha = 0.88f * frame.word),
             fontSize = 18.sp,
             fontWeight = FontWeight.SemiBold,

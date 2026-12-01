@@ -51,6 +51,7 @@ class LocalVoice(
 
     @Volatile override var listening = false
         private set
+    override val supportsBargeIn: Boolean get() = useMoonshine
     @Volatile override var speaking = false
         private set
     @Volatile private var speakingSinceMs = 0L
@@ -76,8 +77,14 @@ class LocalVoice(
         listening = on
         if (!useMoonshine) {
             if (on) {
-                stopSpeaking() // the system recogniser cannot hear past AURA's voice
-                recognizer = RecognizerEars(context, listener).also { it.start() }
+                stopSpeaking() // the system recogniser cannot hear past Zara's voice
+                recognizer?.stop()
+                recognizer = RecognizerEars(
+                    context = context,
+                    listener = listener,
+                    shouldContinue = { listening && !speaking && !closed },
+                    onFatalError = { listening = false },
+                ).also { it.start() }
             } else {
                 recognizer?.stop()
                 recognizer = null
@@ -191,36 +198,76 @@ class LocalVoice(
 }
 
 /**
- * Android's speech recogniser as ears, for phones without the Moonshine model. One utterance per
- * [start]; partial results are passed on as they come.
- * - Contract: main thread only inside; [start] and [stop] may be called from anywhere.
+ * Android's speech recogniser as ears, for Tamil/Tanglish or phones without the Moonshine model.
+ * Keeps continuous listening alive across silence/timeout pauses while [shouldContinue] holds.
  */
-private class RecognizerEars(private val context: Context, private val listener: VoiceIo.Listener) {
+private class RecognizerEars(
+    private val context: Context,
+    private val listener: VoiceIo.Listener,
+    private val shouldContinue: () -> Boolean,
+    private val onFatalError: () -> Unit,
+) {
     private val main = Handler(Looper.getMainLooper())
     private var sr: SpeechRecognizer? = null
+    @Volatile private var stopped = false
+    private var retryCount = 0
 
     fun start() = main.post {
+        if (stopped || !shouldContinue()) return@post
+        sr?.let { runCatching { it.cancel(); it.destroy() } }
+        sr = null
+
         val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: run {
             listener.onTrouble("Speech recognition isn't available on this phone.")
+            onFatalError()
             return@post
         }
         sr = r
         r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onReadyForSpeech(params: Bundle?) {
+                retryCount = 0
+            }
             override fun onBeginningOfSpeech() = listener.onUserSpeech(true)
             override fun onRmsChanged(rmsdB: Float) = listener.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() = listener.onUserSpeech(false)
             override fun onError(error: Int) {
                 listener.onLevel(0f)
-                if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    Log.w("RecognizerEars", "recogniser error $error")
+                if (stopped) return
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                    -> scheduleRestart(220L)
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                    SpeechRecognizer.ERROR_CLIENT,
+                    SpeechRecognizer.ERROR_AUDIO,
+                    -> {
+                        if (retryCount < 3) {
+                            retryCount++
+                            scheduleRestart(450L)
+                        } else {
+                            Log.w("RecognizerEars", "recogniser stopped after retries: error=$error")
+                            onFatalError()
+                        }
+                    }
+                    else -> {
+                        Log.w("RecognizerEars", "recogniser fatal error $error")
+                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            listener.onTrouble("Microphone permission is needed for Tamil voice input.")
+                        }
+                        onFatalError()
+                    }
                 }
             }
             override fun onResults(results: Bundle?) {
                 listener.onLevel(0f)
-                results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    ?.takeIf { it.isNotBlank() }?.let(listener::onHeard)
+                if (stopped) return
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+                if (!text.isNullOrBlank()) {
+                    listener.onHeard(text)
+                } else {
+                    scheduleRestart(220L)
+                }
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
@@ -237,13 +284,30 @@ private class RecognizerEars(private val context: Context, private val listener:
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .apply {
-                    if (!useTamilStt) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                    if (useTamilStt) {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
+                        }
+                    } else {
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                    }
                 },
         )
     }
 
-    fun stop() = main.post {
-        sr?.let { runCatching { it.cancel(); it.destroy() } }
-        sr = null
+    private fun scheduleRestart(delayMs: Long) {
+        if (stopped || !shouldContinue()) return
+        main.postDelayed({
+            if (!stopped && shouldContinue()) start()
+        }, delayMs)
+    }
+
+    fun stop() {
+        stopped = true
+        main.removeCallbacksAndMessages(null)
+        main.post {
+            sr?.let { runCatching { it.cancel(); it.destroy() } }
+            sr = null
+        }
     }
 }

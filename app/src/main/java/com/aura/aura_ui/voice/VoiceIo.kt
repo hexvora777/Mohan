@@ -42,6 +42,9 @@ interface VoiceIo {
 
     val listening: Boolean
 
+    /** True when the mic can stay open safely during speech (hardware/AEC duplex), false for Android SpeechRecognizer. */
+    val supportsBargeIn: Boolean get() = true
+
     /** Speak [text]. A reply already playing is replaced. */
     fun say(text: String)
 

@@ -47,6 +47,9 @@ class AuraTTSManager(context: Context) {
             if (status == TextToSpeech.SUCCESS) {
                 isReady = true
                 applyAudioRouting()
+                if (com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) {
+                    applyTamilVoice()
+                }
                 Log.i(TAG, "TTS ready — ${tts?.voices?.size ?: 0} voices available")
             } else {
                 Log.e(TAG, "TTS init failed: status=$status")
@@ -73,6 +76,14 @@ class AuraTTSManager(context: Context) {
     ) {
         val containsTamilScript = text.any { it in '\u0B80'..'\u0BFF' }
         val preferTamilLocale = containsTamilScript || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)
+        // Guard: if any LLM accidentally outputs Telugu/Malayalam/Kannada/Devanagari scripts
+        // when speaking in Tamil mode, replace with safe Tamil so TTS never speaks another language.
+        val safeText = if (preferTamilLocale && containsForeignIndicScript(text)) {
+            Log.w(TAG, "Blocked non-Tamil Indic script from TTS playback")
+            "மன்னிக்கவும், தமிழில் மீண்டும் சொல்லுகிறேன்."
+        } else {
+            text
+        }
         val token = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
             com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
         ) {
@@ -84,7 +95,7 @@ class AuraTTSManager(context: Context) {
         // PiperSpeaker ships English voices only — skip it when speaking Tamil so Android's
         // ta-IN TTS pronounces Tamil clearly.
         val voice = LocalVoices.byId(voiceId)
-        if (!preferTamilLocale && PiperSpeaker.speak(appContext, text, voice, cache, onStart = onStart) {
+        if (!preferTamilLocale && PiperSpeaker.speak(appContext, safeText, voice, cache, onStart = onStart) {
                 com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
                 onComplete?.invoke()
             }
@@ -98,10 +109,8 @@ class AuraTTSManager(context: Context) {
             return
         }
         tts!!.stop()
-        // The status strip shows what AURA *said*, and this is the one place every spoken
-        // sentence passes through — publishing here rather than at the call sites is what
-        // stops a future speech path from silently missing the strip.
-        com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(text)
+        // The status strip shows what Zara AI said.
+        com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(safeText)
         if (preferTamilLocale) {
             applyTamilVoice()
         } else {
@@ -112,7 +121,14 @@ class AuraTTSManager(context: Context) {
             com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
             onComplete?.invoke()
         }
-        tts!!.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        tts!!.speak(safeText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    }
+
+    private fun containsForeignIndicScript(text: String): Boolean = text.any { ch ->
+        // Devanagari (\u0900-\u097F), Bengali (\u0980-\u09FF), Gurmukhi (\u0A00-\u0A7F),
+        // Gujarati (\u0A80-\u0AFF), Oriya (\u0B00-\u0B7F), Telugu (\u0C00-\u0C7F),
+        // Kannada (\u0C80-\u0CFF), Malayalam (\u0D00-\u0D7F) — strictly exclude all non-Tamil Indic.
+        (ch in '\u0900'..'\u0B7F') || (ch in '\u0C00'..'\u0D7F')
     }
 
     /** Play as media: speaker output, media volume, full-band audio. Must match `PiperSpeaker`. */
@@ -144,17 +160,21 @@ class AuraTTSManager(context: Context) {
 
     private fun applyTamilVoice() {
         val taLocale = Locale("ta", "IN")
+        runCatching { tts?.setLanguage(taLocale) }
         val allVoices = tts?.voices
         val chosen = allVoices
-            ?.filter { it.locale.language.equals("ta", ignoreCase = true) }
+            ?.filter { v ->
+                v.locale.language.equals("ta", ignoreCase = true)
+            }
             ?.sortedWith(
-                compareByDescending<Voice> { !it.isNetworkConnectionRequired }
-                    .thenByDescending { it.quality },
+                compareByDescending<Voice> { v -> v.locale.country.equals("IN", ignoreCase = true) }
+                    .thenByDescending { v -> !v.isNetworkConnectionRequired }
+                    .thenByDescending { v -> v.quality },
             )
             ?.firstOrNull()
         if (chosen != null) {
             tts?.voice = chosen
-            Log.d(TAG, "Tamil voice selected: ${chosen.name} quality=${chosen.quality}")
+            Log.d(TAG, "Tamil voice selected: ${chosen.name} (${chosen.locale}) quality=${chosen.quality}")
         } else {
             tts?.language = taLocale
             Log.d(TAG, "Tamil locale fallback: ta-IN")

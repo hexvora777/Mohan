@@ -47,19 +47,21 @@ internal object VoiceControl {
     }
 
     /** Stripped before matching so "ok stop" and "please pause" still register. */
-    private val FILLER = setOf("ok", "okay", "hey", "aura", "please", "now", "just", "can", "you")
+    private val FILLER = setOf("ok", "okay", "hey", "aura", "zara", "ஜாரா", "please", "now", "just", "can", "you")
 
-    private val PAUSE_WORDS = setOf("pause", "hold on", "wait")
-    private val STOP_WORDS = setOf("stop", "cancel", "abort", "halt")
-    private val RESUME_WORDS = setOf("continue", "resume", "carry on", "go on", "go ahead", "keep going")
-    private val DROP_WORDS = setOf("drop it", "forget it", "cancel that", "never mind", "nevermind", "drop that")
+    private val PAUSE_WORDS = setOf("pause", "hold on", "wait", "நில்லு", "நிறுத்து")
+    private val STOP_WORDS = setOf("stop", "cancel", "abort", "halt", "போதும்")
+    private val RESUME_WORDS = setOf("continue", "resume", "carry on", "go on", "go ahead", "keep going", "தொடரு")
+    private val DROP_WORDS = setOf("drop it", "forget it", "cancel that", "never mind", "nevermind", "drop that", "விடு")
 
     fun parse(transcript: String): Command? {
         val cleaned = transcript
             .lowercase()
-            // Real STT output arrives capitalised, padded and punctuated; a rule this
-            // small is worthless if "Pause." misses.
-            .filter { it.isLetterOrDigit() || it.isWhitespace() }
+            .filter {
+                it.isLetterOrDigit() || it.isWhitespace() ||
+                    Character.getType(it) == Character.NON_SPACING_MARK.toInt() ||
+                    Character.getType(it) == Character.COMBINING_SPACING_MARK.toInt()
+            }
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() && it !in FILLER }
             .joinToString(" ")

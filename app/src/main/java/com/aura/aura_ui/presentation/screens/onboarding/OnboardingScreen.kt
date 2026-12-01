@@ -715,7 +715,7 @@ private fun HowAuraWorksStep(
         Spacer(modifier = Modifier.height(8.dp))
 
         // Header
-        StepHeader("How AURA Works", "Autonomous execution with on-device safety guard rails.")
+        StepHeader("How Zara AI Works", "Autonomous execution with on-device safety guard rails.")
 
         Spacer(modifier = Modifier.height(14.dp))
 
@@ -866,7 +866,7 @@ private fun UserProfileAndOAuthStep(
                             color = scheme.textPrimary,
                         )
                         Text(
-                            text = "What should AURA call you?",
+                            text = "What should Zara AI call you?",
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.textSecondary,
                         )
@@ -919,7 +919,7 @@ private fun UserProfileAndOAuthStep(
                             color = scheme.textPrimary,
                         )
                         Text(
-                            text = if (signedIn) "Connected to AURA" else "Required to continue",
+                            text = if (signedIn) "Connected to Zara AI" else "Required to continue",
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.textSecondary,
                         )
@@ -927,12 +927,7 @@ private fun UserProfileAndOAuthStep(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    // Says what it is FOR. The card this replaced promised "Gmail, Calendar &
-                    // Contacts access" behind a button whose onClick was an empty comment — a
-                    // capability claim with nothing behind it. AURA reads mail and contacts on
-                    // the phone itself, through the accessibility service, and asks for none of
-                    // those scopes.
-                    text = "Use your Google account to secure your AURA profile. AURA does not get " +
+                    text = "Use your Google account to secure your Zara AI profile. Zara AI does not get " +
                         "access to your Gmail, Drive or Calendar.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.textSecondary,
@@ -1009,7 +1004,7 @@ private fun RestrictedSettingsStep() {
         StepHeader(
             "One Android security step",
             if (Build.VERSION.SDK_INT >= 33) {
-                "Because AURA isn't installed from the Play Store, Android hides the Accessibility " +
+                "Because Zara AI isn't installed from the Play Store, Android hides the Accessibility " +
                     "toggle behind an extra confirmation. You only need to do this once."
             } else {
                 "Your Android version doesn't have this extra step — you can continue straight to permissions."
@@ -1289,7 +1284,7 @@ private fun KeyboardPermissionStep(
             modifier = Modifier.fillMaxWidth(),
         ) {
             PermissionItemRow(
-                title = "AURA Virtual Keyboard",
+                title = "Zara AI Virtual Keyboard",
                 granted = granted,
                 icon = permissionIcon(perm.id),
                 onToggle = { onOpenSystem(perm) },
@@ -1466,7 +1461,7 @@ private fun GeminiKeyStep(onVerifiedChanged: (Boolean) -> Unit) {
             Row(modifier = Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Filled.Info, contentDescription = null, tint = scheme.chipContent, modifier = Modifier.size(18.dp))
                 Text(
-                    text = "Gemini is just the starting preset. How well AURA completes tasks depends on " +
+                    text = "Gemini is just the starting preset. How well Zara AI completes tasks depends on " +
                         "the model you use, and you can switch to any provider later in Settings → Brain. " +
                         "We start with Gemini because one free key also gives you Gemini Live, a natural " +
                         "voice assistant at no cost.",
@@ -1703,7 +1698,7 @@ private fun RestrictedAppsStep() {
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "AURA scans installed apps to automatically decline actions in financial and authenticator apps.",
+            text = "Zara AI scans installed apps to automatically decline actions in financial and authenticator apps.",
             style = AuraType.callout,
             color = LocalAura.current.onSkyMuted,
         )

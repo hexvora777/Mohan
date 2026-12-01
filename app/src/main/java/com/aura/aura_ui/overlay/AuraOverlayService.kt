@@ -840,9 +840,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         } else {
             setOverlayTouchable(true)
         }
+        // Keep continuous hands-free follow-up open even after finishing a phone task so the user
+        // can immediately speak the next command without returning to the app.
         speak(
             reply,
-            if (card != null) com.aura.aura_ui.voice.VoiceLoop.After.CLOSE else com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP,
+            com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP,
         )
     }
 
@@ -1099,7 +1101,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             }
             val ack = if (taken) "Okay, I'll take that into account." else "I'm still finishing the last task. Say stop to drop it."
             conversationViewModel.addAssistantMessage(ack)
-            if (voiceOn) voiceLoop.reply(ack, com.aura.aura_ui.voice.VoiceLoop.After.CLOSE)
+            if (voiceOn) voiceLoop.reply(ack, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
         }
     }
 
@@ -2586,15 +2588,19 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 hide(this@AuraOverlayService)
             },
             onMicClick = {
-                // The AURA button. In a voice conversation → end it (Live included) and leave the
-                // prompt box with its text field; a task it started keeps running. Otherwise →
-                // listen: a new conversation greets first; talking to a running task changes it
-                // rather than cancelling it.
-                if (voiceOn) {
-                    voiceLoop.stopSpeaking()
-                    voiceLoop.end()
-                } else {
-                    voiceLoop.start(greet = agentRunJob?.isActive != true)
+                // The Zara AI button: starts listening when off/idle, interrupts speech to listen
+                // immediately when speaking, or pauses mic capture cleanly when already listening.
+                when {
+                    !voiceOn -> voiceLoop.start(greet = agentRunJob?.isActive != true)
+                    voiceLoop.isSpeaking -> {
+                        voiceLoop.stopSpeaking()
+                        voiceLoop.listen()
+                    }
+                    voiceLoop.isIdle -> voiceLoop.listen()
+                    else -> {
+                        voiceLoop.stopSpeaking()
+                        voiceLoop.quiet()
+                    }
                 }
             },
             onSettingsClick = {
@@ -2623,7 +2629,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             },
             onMessageCopy = { text ->
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                val clip = android.content.ClipData.newPlainText("AURA Message", text)
+                val clip = android.content.ClipData.newPlainText("Zara AI Message", text)
                 clipboard.setPrimaryClip(clip)
             },
             onMessageRetry = { message -> runOnDeviceAgent(message.text) },
@@ -2798,10 +2804,10 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             // High priority channel for active commands / Live Alert pill
             val workingChannel = NotificationChannel(
                 CHANNEL_ID_WORKING,
-                "AURA Active",
+                "Zara AI Active",
                 NotificationManager.IMPORTANCE_HIGH  // HIGH for Live Alert pill appearance
             ).apply {
-                description = "Shows in Live Alert pill when AURA is working"
+                description = "Shows in Live Alert pill when Zara AI is working"
                 setShowBadge(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 // Disable sound/vibration but keep high importance for Live Alert
@@ -2810,12 +2816,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             }
 
             // IMPORTANCE_MIN — invisible-by-default placeholder for the idle FGS notification.
-            // Without IMPORTANCE_MIN the shade would show "AURA Assistant — Listening • Tap to toggle"
+            // Without IMPORTANCE_MIN the shade would show "Zara AI — Listening • Tap to toggle"
             // even when nothing is happening, cluttering the user's notification list and
             // competing with the AssistantForegroundService Promoted Ongoing chip.
             val silentChannel = NotificationChannel(
                 CHANNEL_ID_SILENT,
-                "AURA Overlay (silent)",
+                "Zara AI Overlay (silent)",
                 NotificationManager.IMPORTANCE_MIN,
             ).apply {
                 description = "Invisible placeholder for the floating overlay's foreground-service requirement"
