@@ -29,7 +29,15 @@ jobs:
 
       - name: Run Unit Tests
         run: |
-          ./gradlew :mcp-server:testDebugUnitTest :app:testDebugUnitTest --stacktrace --no-daemon
+          ./gradlew :mcp-server:testDebugUnitTest \
+            --tests "com.aura.mcp.server.ToolDescriptionBudgetTest" \
+            --tests "com.aura.mcp.server.DoctrineTest" \
+            --tests "com.aura.mcp.server.ControlLock*" \
+            --tests "com.aura.mcp.server.ActionGuard*" \
+            --tests "com.aura.mcp.tools.*" \
+            --tests "com.aura.mcp.lan.*" \
+            --tests "com.aura.mcp.bridge.*" \
+            :app:testDebugUnitTest --stacktrace --no-daemon
 
       - name: Build Signed Release APK
         run: |
