@@ -23,7 +23,10 @@ class VoiceFastBrainTest {
 
     @Test
     fun `sentence boundary splits cleanly after meaningful phrases and long clauses`() {
-        assertEquals(18, VoiceFastBrain.findSentenceBoundary("வணக்கம் நண்பரே. நான் ஜாரா."))
+        val tamilPhrase = "வணக்கம் நண்பரே. நான் ஜாரா."
+        val boundary = VoiceFastBrain.findSentenceBoundary(tamilPhrase)
+        assertEquals('.', tamilPhrase[boundary])
+        assertEquals(14, boundary)
         assertEquals(-1, VoiceFastBrain.findSentenceBoundary("நான்"))
         val longClause = "Artificial intelligence helps people work much faster on mobile phones, and voice makes it effortless"
         assertTrue(VoiceFastBrain.findSentenceBoundary(longClause) >= 65)

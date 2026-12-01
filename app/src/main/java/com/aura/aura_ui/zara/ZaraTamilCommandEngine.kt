@@ -781,11 +781,12 @@ object ZaraTamilCommandEngine {
             .replace(Regex("அழைக்கவும்|அழை|கூப்பிடு|பண்ணுங்க|பண்ணு|போடுங்க|போடு|செய்யுங்க|செய்|கால்|போன்|பேசணும்|பேசு|நம்பருக்கு|நம்பர்"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-        if (candidate.endsWith("\u0BC1\u0B95\u0BCD\u0B95\u0BC1") && candidate.length > 5 &&
+        val dativeU = "\u0BC1\u0B95\u0BCD\u0B95\u0BC1"
+        if (candidate.endsWith(dativeU) && candidate.length > dativeU.length + 1 &&
             !candidate.endsWith("வுக்கு")
         ) {
-            // Morphology: e.g. "மோகனுக்கு" -> strip "ுக்கு" and restore virama "்" -> "மோகன்"
-            candidate = candidate.dropLast(4) + "\u0BCD"
+            // Morphology: e.g. "மோகனுக்கு" -> strip "ுக்கு" (5 chars) and restore virama "்" -> "மோகன்"
+            candidate = candidate.dropLast(dativeU.length) + "\u0BCD"
         } else {
             val suffixes = listOf(
                 "-vukku", "vukku", "-ukku", "ukku", "-kku", "kku", "-ku", "ku",
