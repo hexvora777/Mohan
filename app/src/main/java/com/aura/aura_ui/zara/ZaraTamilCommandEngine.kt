@@ -57,6 +57,7 @@ object ZaraTamilCommandEngine {
         val replyText: String,
         val summaryTitle: String = "Zara Action",
         val didPlaceCall: Boolean = false,
+        val didEnterStandby: Boolean = false,
     )
 
     private data class CallExecutionResult(
@@ -187,6 +188,9 @@ object ZaraTamilCommandEngine {
         isActiveConversation: Boolean,
         onBeforeCall: (() -> Unit)?,
     ): DirectResult? {
+        // -1b. Voice "Standby" command ("Standby ku po", "Go to standby", "ஸ்டாண்ட்பை")
+        tryStandbyCommand(clean, lower, tamil)?.let { return it }
+
         // -0. Pending contact call disambiguation / confirmation follow-up
         tryResolvePendingCall(context, clean, lower, tamil, onBeforeCall)?.let { res ->
             return DirectResult(
@@ -1011,6 +1015,35 @@ object ZaraTamilCommandEngine {
 
         தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.
     """.trimIndent()
+
+    internal fun isStandbyVoiceCommand(clean: String, lower: String): Boolean {
+        val stripped = stripLeadingWakePhrase(clean).ifBlank { lower }
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ")
+            .replace(Regex("\\b(zara|aura|please|pls|ok|okay|now|just|ஜாரா|ப்ளீஸ்|ஓகே)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (stripped.isEmpty()) return false
+        if (stripped.containsAny("torch", "flashlight", "wifi", "wi-fi", "bluetooth", "alarm", "call", "youtube", "whatsapp")) {
+            return false
+        }
+        if (stripped.containsAny("standby", "stand by", "ஸ்டாண்ட்பை")) return true
+        return stripped in setOf(
+            "sleep", "go to sleep", "sleep mode", "sleep ku po",
+            "be quiet", "stop listening", "mute mic", "mic off",
+            "pothum", "podhum", "போதும்", "அமைதியா இரு", "கொஞ்சம் அமைதியா இரு", "தூங்கு",
+        )
+    }
+
+    internal fun tryStandbyCommand(clean: String, lower: String, tamil: Boolean): DirectResult? {
+        if (!isStandbyVoiceCommand(clean, lower)) return null
+        val msg = if (tamil) {
+            "சரி, Standby-ல் இருக்கிறேன். மீண்டும் 'Hey Zara' அல்லது 'Hey AURA' என்று சொல்லுங்கள்."
+        } else {
+            "Okay, entering standby mode. Say 'Hey Zara' or 'Hey AURA' whenever you need me."
+        }
+        return DirectResult(handled = true, replyText = msg, summaryTitle = "Standby", didEnterStandby = true)
+    }
 
     /**
      * Creator identity responder so asking who created/built Zara AI or asking about Mohanraj

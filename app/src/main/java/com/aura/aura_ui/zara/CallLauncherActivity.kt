@@ -41,7 +41,7 @@ class CallLauncherActivity : Activity() {
         var launched = false
         if (preferDirect && hasCallPerm) {
             launched = runCatching {
-                startActivity(Intent(Intent.ACTION_CALL, telUri))
+                startActivity(Intent(Intent.ACTION_CALL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }.onFailure { err ->
                 Log.w(TAG, "ACTION_CALL failed inside CallLauncherActivity: ${err.message}")
@@ -50,7 +50,7 @@ class CallLauncherActivity : Activity() {
 
         if (!launched) {
             runCatching {
-                startActivity(Intent(Intent.ACTION_DIAL, telUri))
+                startActivity(Intent(Intent.ACTION_DIAL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }.onFailure { err ->
                 Log.e(TAG, "ACTION_DIAL fallback failed inside CallLauncherActivity: ${err.message}")
             }
@@ -60,7 +60,7 @@ class CallLauncherActivity : Activity() {
     }
 
     private fun finishQuietly() {
-        finish()
+        runCatching { finishAndRemoveTask() }.onFailure { finish() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching { overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0) }
         } else {
@@ -83,6 +83,8 @@ class CallLauncherActivity : Activity() {
                     putExtra(EXTRA_DIRECT_CALL, directCall)
                     addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                            Intent.FLAG_ACTIVITY_NO_TASK_RESET or
                             Intent.FLAG_ACTIVITY_NO_ANIMATION or
                             Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
                     )

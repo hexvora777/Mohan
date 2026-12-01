@@ -756,7 +756,7 @@ class WakeWordListeningService : Service() {
     }
     
     private fun savedWakeWordEnabled(): Boolean =
-        getSharedPreferences("aura_settings", Context.MODE_PRIVATE).getBoolean("wake_word_enabled", false)
+        getSharedPreferences("aura_settings", Context.MODE_PRIVATE).getBoolean("wake_word_enabled", true)
 
     private fun saveWakeWordEnabled(enabled: Boolean) {
         val prefs = getSharedPreferences("aura_settings", Context.MODE_PRIVATE)

@@ -268,14 +268,9 @@ class LiveVoice(
     }
 
     private fun armNoiseIdle() {
+        // Unlimited active listening: Live mode stays listening until user says "Standby" or taps pause.
         noiseIdleJob?.cancel()
-        noiseIdleJob = scope.launch {
-            delay(NOISE_IDLE_TIMEOUT_MS)
-            if (listening && !speechActive && !answering && !closed) {
-                Log.i(TAG, "No human speech within ${NOISE_IDLE_TIMEOUT_MS}ms; entering standby")
-                listener.onIdleNoiseTimeout()
-            }
-        }
+        noiseIdleJob = null
     }
 
     /** Finalize the utterance once transcripts have stopped arriving. */

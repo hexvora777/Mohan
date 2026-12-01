@@ -482,7 +482,7 @@ class MainActivity : FragmentActivity() {
 
         // Only start wake word service if user has previously enabled it
         val prefs = getSharedPreferences("aura_settings", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("wake_word_enabled", false)) {
+        if (prefs.getBoolean("wake_word_enabled", true)) {
             WakeWordListeningService.start(this)
         }
 

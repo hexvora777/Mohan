@@ -15,10 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * Background "Hey Zara" wake-word detector backed by [StandbyWakeListener].
- *
- * Enforces **ONLY "Hey Zara"** (no "Hey AURA" / "Okay Zara" / bare "Zara" false triggers),
- * delegating VAD + pre-roll pipe / quiet STT verification cleanly.
+ * Background hybrid wake-word detector supporting BOTH **"Hey Zara"** and offline ONNX **"Hey AURA"**
+ * (`assets/wakeword/hey_aura.onnx`) via [StandbyWakeListener].
  */
 class OpenWakeWordDetector(
     private val context: Context,
@@ -26,12 +24,12 @@ class OpenWakeWordDetector(
 ) : WakeWordDetector {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val standby = StandbyWakeListener(context, scope, onlyWhenScreenUnlocked = true)
+    private val standby = StandbyWakeListener(context, scope, onlyWhenScreenUnlocked = false)
     private var restartJob: Job? = null
 
     private val _isListening = MutableStateFlow(false)
     override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
-    override val availableKeywords: List<String> = listOf(PHRASE_ZARA)
+    override val availableKeywords: List<String> = listOf(PHRASE_ZARA, "Hey AURA")
 
     private var onWakeWordCallback: ((String) -> Unit)? = null
 
@@ -64,7 +62,10 @@ class OpenWakeWordDetector(
     override fun release() {
         stop()
         onWakeWordCallback = null
-        scope.launch { standby.stopAndAwaitRelease() }
+        scope.launch {
+            standby.stopAndAwaitRelease()
+            standby.release()
+        }
     }
 
     companion object {

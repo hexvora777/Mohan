@@ -66,7 +66,7 @@ class BootReceiver : BroadcastReceiver() {
 
     private fun isWakeWordEnabled(context: Context): Boolean =
         context.getSharedPreferences(WAKE_PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_WAKE_WORD, false)
+            .getBoolean(KEY_WAKE_WORD, true)
 
     private fun isKeepAliveEnabled(context: Context): Boolean =
         context.getSharedPreferences(AssistantForegroundService.PREFS_NAME, Context.MODE_PRIVATE)

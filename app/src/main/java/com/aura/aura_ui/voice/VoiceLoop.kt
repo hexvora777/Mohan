@@ -89,9 +89,12 @@ class VoiceLoop(
     private var windowJob: Job? = null
     private var idleJob: Job? = null
     private var opening: Job? = null
+    private var listenPrepJob: Job? = null
     private val standbyWake by lazy { StandbyWakeListener(context, scope) }
     @Volatile private var lastSpokenText: String = ""
     @Volatile private var lastSpokenAtMs: Long = 0L
+    @Volatile private var userSpeakingNow = false
+    @Volatile private var lastVoiceActivityAtMs: Long = 0L
 
     /** True from [start] until [end]. */
     val active: Boolean get() = io != null || opening?.isActive == true
@@ -104,6 +107,8 @@ class VoiceLoop(
 
     private val listener = object : VoiceIo.Listener {
         override fun onUserSpeech(started: Boolean) {
+            userSpeakingNow = started
+            lastVoiceActivityAtMs = System.currentTimeMillis()
             if (started) {
                 windowJob?.cancel()
                 idleJob?.cancel()
@@ -113,7 +118,10 @@ class VoiceLoop(
 
         override fun onHearing(partial: String) {
             _hearing.value = partial
-            if (partial.isNotBlank() && partial != "…") AgentStatusRegistry.setHeard(partial)
+            if (partial.isNotBlank()) {
+                lastVoiceActivityAtMs = System.currentTimeMillis()
+                if (partial != "…") AgentStatusRegistry.setHeard(partial)
+            }
         }
 
         override fun onHeard(text: String) {
@@ -130,6 +138,9 @@ class VoiceLoop(
 
         override fun onLevel(level: Float) {
             _level.value = level
+            if (_phase.value == Phase.LISTENING && level >= ACTIVE_SPEECH_LEVEL) {
+                lastVoiceActivityAtMs = System.currentTimeMillis()
+            }
         }
 
         override fun onTrouble(message: String) {
@@ -138,9 +149,7 @@ class VoiceLoop(
         }
 
         override fun onIdleNoiseTimeout() {
-            scope.launch {
-                if (_phase.value == Phase.LISTENING && _hearing.value.isBlank()) quiet()
-            }
+            // Unlimited active listening: enter Standby ONLY when the user speaks "Standby" or pauses manually.
         }
     }
 
@@ -167,30 +176,33 @@ class VoiceLoop(
         }
     }
 
-    /** Open the mic for the person's next words (the AURA button, the wake word, "Speak" on a question). */
-    fun listen(windowMs: Long? = null) {
-        standbyWake.stop()
+    /** Open the mic indefinitely until the person speaks, says "Standby", or taps Pause (zero timeout). */
+    fun listen(@Suppress("UNUSED_PARAMETER") windowMs: Long? = null) {
+        listenPrepJob?.cancel()
+        windowJob?.cancel()
+        idleJob?.cancel()
         val voice = io ?: return
         if (voice.speaking) voice.stopSpeaking()
-        idleJob?.cancel()
+        userSpeakingNow = false
+        lastVoiceActivityAtMs = System.currentTimeMillis()
         _hearing.value = ""
-        voice.listen(true)
         ControlLockStore.shared.userWithAura = true
         setPhase(Phase.LISTENING)
-        windowJob?.cancel()
-        if (windowMs != null) {
-            windowJob = scope.launch {
-                delay(windowMs)
-                if (_phase.value == Phase.LISTENING && _hearing.value.isBlank()) quiet()
-            }
+        listenPrepJob = scope.launch {
+            standbyWake.stopAndAwaitRelease()
+            if (io !== voice || _phase.value != Phase.LISTENING) return@launch
+            voice.listen(true)
         }
     }
 
-    /** Close the mic; in Standby (`IDLE`), keeps lightweight VAD wake listening active for "Hey Zara" unless [keepStandbyWake] is false. */
+    /** Enter unlimited Standby (`IDLE`) listening silently for "Hey Zara" or offline "Hey AURA". */
     fun quiet(keepStandbyWake: Boolean = true) {
+        listenPrepJob?.cancel()
         windowJob?.cancel()
+        idleJob?.cancel()
         standbyWake.stop()
         io?.listen(false)
+        userSpeakingNow = false
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
         _level.value = 0f
@@ -198,7 +210,6 @@ class VoiceLoop(
             setPhase(Phase.IDLE)
             if (keepStandbyWake) armStandbyWake()
         }
-        armIdleEnd()
     }
 
     private fun armStandbyWake() {
@@ -210,7 +221,7 @@ class VoiceLoop(
                 if (!trailing.isNullOrBlank()) {
                     heard(trailing)
                 } else {
-                    listen(FOLLOW_UP_MS)
+                    listen()
                 }
             }
         }
@@ -222,7 +233,9 @@ class VoiceLoop(
      * after speaking finishes so continuous follow-up never stalls.
      */
     fun reply(text: String, then: After) {
+        listenPrepJob?.cancel()
         standbyWake.stop()
+        userSpeakingNow = false
         val voice = io ?: return
         if (text.isBlank()) {
             applyAfter(then)
@@ -245,7 +258,11 @@ class VoiceLoop(
 
     /** Stream one sentence chunk of a conversational reply so TTS begins immediately. */
     fun replyChunk(chunk: String, isFirst: Boolean, fullSoFar: String, then: After) {
-        if (isFirst) standbyWake.stop()
+        if (isFirst) {
+            listenPrepJob?.cancel()
+            standbyWake.stop()
+            userSpeakingNow = false
+        }
         val voice = io ?: return
         if (chunk.isBlank()) return
         after = then
@@ -299,10 +316,12 @@ class VoiceLoop(
 
     /** End the conversation and release the mic, the speaker and any Live connection. */
     fun end() {
-        standbyWake.stop()
+        listenPrepJob?.cancel()
+        standbyWake.release()
         opening?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
+        userSpeakingNow = false
         io?.close()
         io = null
         ControlLockStore.shared.userWithAura = false
@@ -317,10 +336,12 @@ class VoiceLoop(
         val sinceSpoken = System.currentTimeMillis() - lastSpokenAtMs
         if (clean.length < 2 || (sinceSpoken in 0L..ECHO_GUARD_MS && isLikelyEcho(clean, lastSpokenText))) {
             Log.d(TAG, "Dropped likely self-echo or noise: '$clean'")
-            if (io != null && _phase.value != Phase.SPEAKING) listen(FOLLOW_UP_MS)
+            if (io != null && _phase.value != Phase.SPEAKING) listen()
             return
         }
+        listenPrepJob?.cancel()
         windowJob?.cancel()
+        userSpeakingNow = false
         io?.listen(false)
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
@@ -342,16 +363,11 @@ class VoiceLoop(
     private fun spoken(completed: Boolean) {
         lastSpokenAtMs = System.currentTimeMillis()
         if (!completed) {
-            // Cut off: the person is talking, so keep listening for what they say.
+            // Cut off: the person is talking, so keep listening indefinitely.
             if (io?.listening == true) {
                 setPhase(Phase.LISTENING)
-                windowJob?.cancel()
-                windowJob = scope.launch {
-                    delay(FOLLOW_UP_MS)
-                    if (_phase.value == Phase.LISTENING && _hearing.value.isBlank()) quiet()
-                }
             } else {
-                quiet()
+                listen()
             }
             return
         }
@@ -360,19 +376,9 @@ class VoiceLoop(
 
     private fun applyAfter(then: After) {
         when (then) {
-            After.FOLLOW_UP -> listen(FOLLOW_UP_MS)
-            After.ANSWER -> listen(ANSWER_MS)
+            After.FOLLOW_UP, After.ANSWER -> listen()
             After.CLOSE -> quiet()
             After.CALL_HANDOFF -> end()
-        }
-    }
-
-    private fun armIdleEnd() {
-        idleJob?.cancel()
-        idleJob = scope.launch {
-            delay(IDLE_END_MS)
-            // A task the person started by voice still has a spoken reply to come.
-            if (ControlLockStore.shared.localRunning.value) armIdleEnd() else if (_phase.value == Phase.IDLE) end()
         }
     }
 
@@ -411,9 +417,7 @@ class VoiceLoop(
 
     private companion object {
         const val TAG = "VoiceLoop"
-        const val FOLLOW_UP_MS = 25_000L
-        const val ANSWER_MS = 20_000L
-        const val IDLE_END_MS = 600_000L
+        const val ACTIVE_SPEECH_LEVEL = 0.025f
         const val ECHO_GUARD_MS = 3_000L
         const val VOCABULARY_MAX = 100
     }

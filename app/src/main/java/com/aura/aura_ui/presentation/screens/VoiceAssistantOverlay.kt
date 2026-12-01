@@ -649,7 +649,7 @@ private fun InputBar(
                         state.isListening -> ""
                         state.isProcessing -> "Thinking…"
                         state.isResponding -> "Speaking..."
-                        else -> if (tamilUi) "Standby — \"Hey Zara\" என்று சொல்லுங்கள்" else "Standby — Say \"Hey Zara\""
+                        else -> if (tamilUi) "Standby — \"Hey Zara\" / \"Hey AURA\" சொல்லுங்கள்" else "Standby — Say \"Hey Zara\" / \"Hey AURA\""
                     }
                     if (phaseLabel.isNotBlank()) {
                         Text(

@@ -54,17 +54,16 @@ class LocalVoice(
         scope = scope,
         onChunk = ::onMic,
         segmenterConfig = SegmenterConfig(
-            startThreshold = 0.50f,
-            endThreshold = 0.35f,
-            minSpeechMs = 96,
-            silenceEndMs = 820,
+            startThreshold = 0.36f,
+            endThreshold = 0.24f,
+            minSpeechMs = 64,
+            silenceEndMs = 1_500,
         ),
         audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION,
     )
     private var recognizer: RecognizerEars? = null
     private var activeCloudVad = false
     private var cloudSettleJob: Job? = null
-    private var cloudIdleWatchdogJob: Job? = null
     @Volatile private var cachedHints: List<String> = emptyList()
 
     @Volatile override var listening = false
@@ -99,8 +98,6 @@ class LocalVoice(
         listening = on
         cloudSettleJob?.cancel()
         cloudSettleJob = null
-        cloudIdleWatchdogJob?.cancel()
-        cloudIdleWatchdogJob = null
 
         if (useMoonshine) {
             if (on) {
@@ -145,29 +142,17 @@ class LocalVoice(
             if (sinceSpoken in 0L until CLOUD_TAIL_SETTLE_MS) {
                 delay(CLOUD_TAIL_SETTLE_MS - sinceSpoken)
             }
-            if (closed || !listening || !activeCloudVad) return@launch
-            cloudMic.start()
+            var attempt = 0
+            while (!closed && listening && activeCloudVad && attempt < 5) {
+                cloudMic.start()
+                if (cloudMic.running) return@launch
+                attempt++
+                delay(180L)
+            }
             if (!cloudMic.running && !closed && listening && SpeechRecognizer.isRecognitionAvailable(context)) {
-                Log.w(TAG, "cloudMic could not start — falling back to RecognizerEars")
+                Log.w(TAG, "cloudMic could not start after retries — falling back to RecognizerEars")
                 activeCloudVad = false
                 startRecognizerEars()
-            } else {
-                armCloudIdleWatchdog()
-            }
-        }
-    }
-
-    private fun armCloudIdleWatchdog() {
-        cloudIdleWatchdogJob?.cancel()
-        cloudIdleWatchdogJob = scope.launch {
-            delay(MAX_NO_SPEECH_TURN_MS)
-            if (!closed && listening && activeCloudVad && !inSpeech) {
-                Log.i(TAG, "No human speech within ${MAX_NO_SPEECH_TURN_MS}ms (VAD) — entering standby")
-                activeCloudVad = false
-                cloudMic.stop()
-                clearUtteranceBuffers()
-                listening = false
-                listener.onIdleNoiseTimeout()
             }
         }
     }
@@ -180,12 +165,6 @@ class LocalVoice(
             shouldContinue = { listening && !speaking && !closed },
             lastSpokenEndedAtMs = { lastSpokenEndedAtMs },
             hintsProvider = { cachedHints },
-            onNoiseTimeout = {
-                if (!closed && listening) {
-                    listening = false
-                    listener.onIdleNoiseTimeout()
-                }
-            },
             onFatalError = { listening = false },
         ).also { it.start() }
     }
@@ -208,8 +187,6 @@ class LocalVoice(
                 SpeechEvent.SpeechStart -> {
                     inSpeech = true
                     utteranceMs = 0
-                    cloudIdleWatchdogJob?.cancel()
-                    cloudIdleWatchdogJob = null
                     utterance.reset()
                     preRoll.forEach { utterance.write(it) }
                     preRoll.clear()
@@ -238,10 +215,7 @@ class LocalVoice(
             utterance.toByteArray().also { utterance.reset() }
         }
         listener.onUserSpeech(false)
-        if (audio.size < MicStream.RATE * 2 * MIN_UTTERANCE_MS / 1000) {
-            if (activeCloudVad && listening && !closed) armCloudIdleWatchdog()
-            return
-        }
+        if (audio.size < MicStream.RATE * 2 * MIN_UTTERANCE_MS / 1000) return
         listener.onHearing("…")
         val wasCloudVad = activeCloudVad
         scope.launch(Dispatchers.Default) {
@@ -255,14 +229,12 @@ class LocalVoice(
                 listener.onHearing("")
                 if (text.isNotEmpty() && !closed) {
                     listener.onHeard(text)
-                } else if (!closed && listening) {
-                    if (AudioTranscriber.isAvailable(context)) {
-                        armCloudIdleWatchdog()
-                    } else if (SpeechRecognizer.isRecognitionAvailable(context)) {
-                        activeCloudVad = false
-                        cloudMic.stop()
-                        startRecognizerEars()
-                    }
+                } else if (!closed && listening && !AudioTranscriber.isAvailable(context) &&
+                    SpeechRecognizer.isRecognitionAvailable(context)
+                ) {
+                    activeCloudVad = false
+                    cloudMic.stop()
+                    startRecognizerEars()
                 }
             } else {
                 val text = runCatching { MoonshineStt.transcribe(context, audio) }
@@ -352,8 +324,6 @@ class LocalVoice(
         activeCloudVad = false
         cloudSettleJob?.cancel()
         cloudSettleJob = null
-        cloudIdleWatchdogJob?.cancel()
-        cloudIdleWatchdogJob = null
         listen(false)
         stopSpeaking()
         cloudMic.stop()
@@ -368,13 +338,12 @@ class LocalVoice(
         const val MAX_UTTERANCE_MS = 30_000
         const val AEC_SETTLE_MS = 500L
         const val CLOUD_TAIL_SETTLE_MS = 280L
-        const val MAX_NO_SPEECH_TURN_MS = 9_500L
     }
 }
 
 /**
  * Android's speech recogniser as ears, for offline Tamil/Tanglish or phones without cloud STT / Moonshine.
- * Uses 5-best hypotheses with contact hint ranking to rescue confused Tamil/Tanglish names.
+ * Uses 5-best hypotheses with contact hint ranking and stays listening indefinitely without auto-standby.
  */
 private class RecognizerEars(
     private val context: Context,
@@ -382,7 +351,6 @@ private class RecognizerEars(
     private val shouldContinue: () -> Boolean,
     private val lastSpokenEndedAtMs: () -> Long,
     private val hintsProvider: () -> List<String>,
-    private val onNoiseTimeout: () -> Unit,
     private val onFatalError: () -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -428,21 +396,9 @@ private class RecognizerEars(
         r.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 retryCount = 0
-                noiseWatchdogRunnable?.let { main.removeCallbacks(it) }
-                val watchdog = Runnable {
-                    if (!stopped && !heardSpeechInTurn && latestPartial.isBlank()) {
-                        Log.i("RecognizerEars", "No human speech within ${MAX_NO_SPEECH_TURN_MS}ms — entering standby")
-                        clearTurnTimers()
-                        runCatching { r.cancel() }
-                        onNoiseTimeout()
-                    }
-                }
-                noiseWatchdogRunnable = watchdog
-                main.postDelayed(watchdog, MAX_NO_SPEECH_TURN_MS)
             }
             override fun onBeginningOfSpeech() {
                 heardSpeechInTurn = true
-                noiseWatchdogRunnable?.let { main.removeCallbacks(it) }
                 listener.onUserSpeech(true)
             }
             override fun onRmsChanged(rmsdB: Float) = listener.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
@@ -450,23 +406,13 @@ private class RecognizerEars(
             override fun onEndOfSpeech() = listener.onUserSpeech(false)
             override fun onError(error: Int) {
                 listener.onLevel(0f)
-                val hadSpeech = heardSpeechInTurn || latestPartial.isNotBlank()
                 clearTurnTimers()
                 if (stopped) return
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
                     -> {
-                        if (!hadSpeech) {
-                            consecutiveNoMatch++
-                            if (consecutiveNoMatch >= MAX_CONSECUTIVE_NO_MATCH) {
-                                Log.i("RecognizerEars", "Ambient noise without human speech ($consecutiveNoMatch cycles) — entering standby")
-                                onNoiseTimeout()
-                                return
-                            }
-                        } else {
-                            consecutiveNoMatch = 0
-                        }
+                        consecutiveNoMatch = 0
                         scheduleRestart(180L)
                     }
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
@@ -502,12 +448,7 @@ private class RecognizerEars(
                     consecutiveNoMatch = 0
                     listener.onHeard(text)
                 } else {
-                    consecutiveNoMatch++
-                    if (consecutiveNoMatch >= MAX_CONSECUTIVE_NO_MATCH) {
-                        onNoiseTimeout()
-                    } else {
-                        scheduleRestart(180L)
-                    }
+                    scheduleRestart(180L)
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {
@@ -592,7 +533,5 @@ private class RecognizerEars(
     private companion object {
         const val SPEAKER_TAIL_SETTLE_MS = 320L
         const val PARTIAL_STABLE_MS = 1_250L
-        const val MAX_NO_SPEECH_TURN_MS = 8_500L
-        const val MAX_CONSECUTIVE_NO_MATCH = 3
     }
 }

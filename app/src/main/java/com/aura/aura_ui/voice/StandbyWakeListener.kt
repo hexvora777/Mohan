@@ -24,6 +24,8 @@ import com.aura.aura_ui.zara.ZaraConfigStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -32,18 +34,15 @@ import java.io.OutputStream
 import kotlin.coroutines.resume
 
 /**
- * Silent standby ("IDLE") wake-word listener accepting **ONLY "Hey Zara"** (and Tamil
- * `ஹே ஜாரா` / `ஏய் ஜாரா`).
+ * Dual hybrid silent Standby & Background wake-word detector supporting BOTH:
+ * 1. **Offline 80 ms neural ONNX `"Hey AURA"`** ([OwwAuraEngine], `assets/wakeword/hey_aura.onnx`),
+ *    which works reliably offline and on lock screen with zero cloud dependency.
+ * 2. **Silent VAD + 1.2s pre-roll `"Hey Zara"`** (`ஹே ஜாரா` / `ஏய் ஜாரா`), verified via
+ *    [AudioTranscriber.checkHeyZaraWake] when online, [MoonshineStt] when offline English, or Android
+ *    13+ `EXTRA_AUDIO_SOURCE` pipe when supported — with ZERO "toi toi" chime polling.
  *
- * Zero-"toi toi" design:
- * - Continuously monitors hardware-denoised `MicStream` (`VOICE_RECOGNITION` + 90 Hz HPF +
- *   Silero VAD) completely silently — **never** polls Android `SpeechRecognizer.startListening()`
- *   on the live microphone in a loop (which caused continuous system mic-open chimes).
- * - Only after Silero VAD detects real human speech, buffers the 880 ms pre-roll + speech clip
- *   (`<= 2.6 s`) and verifies "Hey Zara" via:
- *   1. [AudioTranscriber.checkHeyZaraWake] when the user has a Gemini/Groq/OpenAI key & network,
- *   2. [MoonshineStt] when installed offline in English mode, or
- *   3. Android 13+ `EXTRA_AUDIO_SOURCE` pipe (`ParcelFileDescriptor`) when offline in Tamil.
+ * Both detectors share a SINGLE `AudioRecord` ([MicStream]) capture stream cleanly with retry logic
+ * across transitions so no two `AudioRecord` instances ever contend for the microphone.
  */
 class StandbyWakeListener(
     private val context: Context,
@@ -53,8 +52,11 @@ class StandbyWakeListener(
     data class WakeMatch(val trailingCommand: String?)
 
     @Volatile private var active = false
+    @Volatile private var armJob: Job? = null
     @Volatile private var verifyJob: Job? = null
     @Volatile private var mic: MicStream? = null
+    @Volatile private var owwEngine: OwwAuraEngine? = null
+    @Volatile private var owwEngineLoaded = false
 
     private val bufferLock = Any()
     @Volatile private var pipeOut: OutputStream? = null
@@ -69,23 +71,39 @@ class StandbyWakeListener(
             != PackageManager.PERMISSION_GRANTED
         ) return
 
-        val canTranscribe = AudioTranscriber.isAvailable(context)
-        val canMoonshine = !ZaraConfigStore.prefersTamil(context) && MoonshineStt.isAvailable(context)
-        val canPipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            pipeSupported && SpeechRecognizer.isRecognitionAvailable(context)
-        if (!canTranscribe && !canMoonshine && !canPipe) {
-            Log.d(TAG, "Standby wake not armed: no silent verifier available offline without API33 pipe")
-            return
-        }
-
         active = true
-        Log.i(TAG, "👂 Silent standby wake listener armed — ONLY \"Hey Zara\" (no mic chime loop)")
-        armSilentVadLoop(onWake)
+        armJob?.cancel()
+        armJob = scope.launch(Dispatchers.IO) {
+            if (!owwEngineLoaded) {
+                owwEngineLoaded = true
+                owwEngine = OwwAuraEngine.createIfAvailable(context)
+            }
+            owwEngine?.reset()
+
+            val canOww = owwEngine != null
+            val canTranscribe = AudioTranscriber.isAvailable(context)
+            val canMoonshine = !ZaraConfigStore.prefersTamil(context) && MoonshineStt.isAvailable(context)
+            val canPipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                pipeSupported && SpeechRecognizer.isRecognitionAvailable(context)
+            if (!canOww && !canTranscribe && !canMoonshine && !canPipe) {
+                Log.w(TAG, "Standby wake not armed: no offline ONNX / API / pipe verifier available")
+                active = false
+                return@launch
+            }
+
+            if (!active) return@launch
+            Log.i(
+                TAG,
+                "👂 Silent standby wake armed (HeyAURA_ONNX=$canOww, HeyZara_Cloud=$canTranscribe, pipe=$canPipe)",
+            )
+            armSilentVadLoop(onWake)
+        }
     }
 
     fun stop() {
-        if (!active && mic == null && verifyJob == null) return
         active = false
+        armJob?.cancel()
+        armJob = null
         verifyJob?.cancel()
         verifyJob = null
         closePipeOutput()
@@ -97,6 +115,8 @@ class StandbyWakeListener(
 
     suspend fun stopAndAwaitRelease() {
         active = false
+        armJob?.cancel()
+        armJob = null
         verifyJob?.cancel()
         verifyJob = null
         closePipeOutput()
@@ -104,6 +124,13 @@ class StandbyWakeListener(
         mic = null
         currentMic?.stopAndAwaitRelease()
         resetBuffers()
+    }
+
+    fun release() {
+        stop()
+        owwEngine?.close()
+        owwEngine = null
+        owwEngineLoaded = false
     }
 
     private fun resetBuffers() {
@@ -140,21 +167,39 @@ class StandbyWakeListener(
         return true
     }
 
-    private fun armSilentVadLoop(onWake: (String?) -> Unit) {
+    private suspend fun armSilentVadLoop(onWake: (String?) -> Unit) {
         if (!active) return
 
         val stream = MicStream(
             context = context,
             scope = scope,
             onChunk = { pcm, events, _ ->
-                if (!active) return@MicStream
-                var finalizedClip: ByteArray? = null
+                if (!active || !isEligibleToVerify()) return@MicStream
 
+                // 1. Offline 80 ms neural ONNX check for "Hey AURA" (works anywhere offline/locked)
+                if (owwEngine?.acceptPcm16Le(pcm) == true) {
+                    active = false
+                    synchronized(bufferLock) {
+                        capturingClip = false
+                        clipBuf = null
+                        runCatching { pipeOut?.close() }
+                        pipeOut = null
+                    }
+                    verifyJob?.cancel()
+                    scope.launch(Dispatchers.IO) {
+                        stopAndAwaitRelease()
+                        scope.launch(Dispatchers.Main) { onWake(null) }
+                    }
+                    return@MicStream
+                }
+
+                // 2. Silero VAD clip capture for "Hey Zara"
+                var finalizedClip: ByteArray? = null
                 synchronized(bufferLock) {
                     val verifyingBusy = verifyJob?.isActive == true
                     for (event in events) when (event) {
                         SpeechEvent.SpeechStart -> {
-                            if (!capturingClip && !verifyingBusy && isEligibleToVerify()) {
+                            if (!capturingClip && !verifyingBusy && hasHeyZaraVerifier()) {
                                 capturingClip = true
                                 capturedMs = 0
                                 if (shouldUseClipBuffer()) {
@@ -209,16 +254,33 @@ class StandbyWakeListener(
                 }
             },
             segmenterConfig = SegmenterConfig(
-                startThreshold = 0.50f,
-                endThreshold = 0.35f,
-                minSpeechMs = 96,
+                startThreshold = 0.34f,
+                endThreshold = 0.22f,
+                minSpeechMs = 64,
                 silenceEndMs = 460,
             ),
             audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION,
         )
         mic = stream
-        stream.start()
+
+        // Retry cleanly while any outgoing AudioRecord finishes tearing down on Dispatchers.IO.
+        var attempt = 0
+        while (active && scope.isActive && attempt < 5) {
+            stream.start()
+            if (stream.running) return
+            attempt++
+            delay(180L)
+        }
+        if (!stream.running) {
+            Log.w(TAG, "Standby MicStream could not acquire AudioRecord after retries")
+            mic = null
+        }
     }
+
+    private fun hasHeyZaraVerifier(): Boolean =
+        shouldUseClipBuffer() ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                pipeSupported && SpeechRecognizer.isRecognitionAvailable(context))
 
     private fun shouldUseClipBuffer(): Boolean {
         if (AudioTranscriber.isAvailable(context)) return true
@@ -241,7 +303,7 @@ class StandbyWakeListener(
             }
 
             if (match != null && active) {
-                Log.i(TAG, "⚡ Wake word matched (Silent Clip): trailing='${match.trailingCommand}'")
+                Log.i(TAG, "⚡ Wake word matched (Hey Zara): trailing='${match.trailingCommand}'")
                 stopAndAwaitRelease()
                 scope.launch(Dispatchers.Main) { onWake(match.trailingCommand) }
             }
@@ -272,7 +334,7 @@ class StandbyWakeListener(
             closePipeOutput()
 
             if (pipeResult.pipeRejected) {
-                Log.w(TAG, "EXTRA_AUDIO_SOURCE rejected by device STT (err=${pipeResult.errorCode}); keeping mic silent (no chime polling)")
+                Log.w(TAG, "EXTRA_AUDIO_SOURCE rejected by device STT (err=${pipeResult.errorCode}); Hey AURA ONNX stays active")
                 pipeSupported = false
                 return@launch
             }
@@ -295,21 +357,21 @@ class StandbyWakeListener(
 
     companion object {
         private const val TAG = "StandbyWakeListener"
-        private const val PRE_ROLL_CHUNKS = 22 // ~880 ms pre-roll so "Hey" is never clipped
-        private const val MAX_CLIP_UTTERANCE_MS = 2_600
+        private const val PRE_ROLL_CHUNKS = 30 // ~1,200 ms pre-roll so "Hey" is never clipped
+        private const val MAX_CLIP_UTTERANCE_MS = 2_800
         private const val MAX_PIPE_UTTERANCE_MS = 3_400
         @Volatile var pipeSupported = true
 
         /**
-         * Strict **"Hey Zara" ONLY** wake matcher (rejects bare "zara", "okay zara", "hi zara",
-         * and "hey aura" so normal speech never falsely wakes Zara).
+         * **"Hey Zara"** text matcher (including close phonetic STT renderings like "Hey Sarah",
+         * "Hey Zahra", "Hey Zora", "ஹே ஜாரா", while rejecting bare "Zara", "Okay Zara", etc.).
          */
         private val HEY_ZARA_PREFIX_REGEX = Regex(
-            pattern = "^(?:hey|ey|ஹே|ஏய்|ஏ)\\s*[,.-]*\\s*(?:zara|zahra|jara|sara|sarah|ஜாரா|ஜரா|சாரா)(?:\\s*[,:.!?-]+|\\s+|\$)",
+            pattern = "^(?:hey|ey|hay|a|ஹே|ஏய்|ஏ)\\s*[,.-]*\\s*(?:zara|zahra|zora|jara|sara|sarah|sora|ஜாரா|ஜரா|சாரா)(?:\\s*[,:.!?-]+|\\s+|\$)",
             options = setOf(RegexOption.IGNORE_CASE),
         )
         private val HEY_ZARA_INNER_REGEX = Regex(
-            pattern = "(?:\\bhey\\s*[,.-]*\\s*(?:zara|zahra|jara|sara)\\b|(?:ஹே|ஏய்|ஏ)\\s*(?:ஜாரா|ஜரா|சாரா))",
+            pattern = "(?:\\b(?:hey|ey)\\s*[,.-]*\\s*(?:zara|zahra|zora|jara|sara|sarah)\\b|(?:ஹே|ஏய்|ஏ)\\s*(?:ஜாரா|ஜரா|சாரா))",
             options = setOf(RegexOption.IGNORE_CASE),
         )
 

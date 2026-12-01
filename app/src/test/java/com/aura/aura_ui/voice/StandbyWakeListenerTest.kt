@@ -21,7 +21,11 @@ class StandbyWakeListenerTest {
         assertNotNull(m3)
         assertEquals("பேட்டரி எவ்வளவு", m3!!.trailingCommand)
 
-        // Rejected: user explicitly wants ONLY "Hey Zara"
+        val phonetic = StandbyWakeListener.extractWakeCommand("Hey Sarah Amma ku call pannu")
+        assertNotNull(phonetic)
+        assertEquals("Amma ku call pannu", phonetic!!.trailingCommand)
+
+        // Rejected: bare Zara or unrelated phrases
         assertNull(StandbyWakeListener.extractWakeCommand("Zara"))
         assertNull(StandbyWakeListener.extractWakeCommand("ஜாரா"))
         assertNull(StandbyWakeListener.extractWakeCommand("Okay Zara"))

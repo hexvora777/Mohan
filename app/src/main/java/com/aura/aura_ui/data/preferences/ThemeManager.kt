@@ -70,7 +70,7 @@ object ThemeManager {
     fun initialize(context: Context) {
         appContext = context.applicationContext
         val prefs = context.getSharedPreferences("aura_settings", Context.MODE_PRIVATE)
-        _enableWakeWord.value = prefs.getBoolean("wake_word_enabled", false)
+        _enableWakeWord.value = prefs.getBoolean("wake_word_enabled", true)
         _enableScreenCapture.value = prefs.getBoolean("screen_capture_enabled", true)
         _enableEdgeGlow.value = prefs.getBoolean("edge_glow_enabled", true)
     }

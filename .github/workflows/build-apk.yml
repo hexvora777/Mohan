@@ -67,20 +67,19 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.12
-          name: "Zara AI Assistant v1.0.12 (Foreground Call Trampoline, Top Contact Picker Card, Zero-Beeps Hey Zara Wake & Colloquial Tamil/Tanglish Multimodal STT)"
+          tag_name: v1.0.13
+          name: "Zara AI Assistant v1.0.13 (Isolated Calls Without Opening App, Unlimited Voice-Controlled Standby, Hybrid Hey Zara + Offline ONNX Hey AURA Wake)"
           body: |
-            ### 📞 Zara AI Assistant v1.0.12 — Real Foreground Calling, Top Contact Card, Zero "toi toi" Chimes & Colloquial Tamil/Tanglish Audio STT
+            ### 📞 Zara AI Assistant v1.0.13 — Isolated Direct Calling, Unlimited Voice Standby & Hybrid Dual Wake Engine
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
             **Founder & Lead Architect**: MOHANRAJ (`@Hexvora777` • Pudukkottai, Tamil Nadu, India)  
             
-            #### 🚀 Fixes in v1.0.12:
-            - **Real Phone Calls Connect Unobstructed**: Added transparent 1-frame foreground `CallLauncherActivity` trampoline (`ACTION_CALL` / Dual-SIM chooser UI / `ACTION_DIAL`), minimized Zara's overlay (`onBeforeCall`) before dialing, and handed off via `VoiceLoop.After.CALL_HANDOFF` so outgoing calls connect cleanly without overlay or audio-focus interference.
-            - **Exact-Name-First Contact Matching & Top Selection Card (`QuestionCardOverlay`)**: `"Call Amma"` now dials exact `"Amma"` immediately without listing `"Hari Amma"` or `"Frd Amma"`; `"Call Hari Amma"` dials `"Hari Amma"` directly; colloquial fillers & honorifics (`Amma ku call panna`, `Monisha sister ku...`) resolve cleanly; genuine duplicates display interactive top QuestionCard chips selectable by touch or voice (`AskUserBroker`).
-            - **Zero `"toi toi"` Standby Wake ("Hey Zara" Only)**: Eliminated continuous `SpeechRecognizer.startListening()` mic polling chimes (`armQuietDirectLoop`); standby uses completely silent `VOICE_RECOGNITION` + Silero VAD + 880ms pre-roll and checks ONLY `"Hey Zara"` (`ஹே ஜாரா`).
-            - **Accurate Tamil (பேச்சு வழக்கு) / English / Tanglish Understanding**: Added `AudioTranscriber` (Gemini native audio / Groq Whisper / OpenAI Whisper with safe contact-name vocabulary hints, zero phone numbers leaked) + 5-best offline `RecognizerEars` fallback so Indian/Tamil contact names (`Monisha`), colloquial Tamil, and Tanglish are recognized accurately.
+            #### 🚀 Fixes in v1.0.13:
+            - **Calling From Any App Never Opens Zara AI Main Window**: Isolated `CallLauncherActivity` (`android:taskAffinity=""`, `singleInstance`, `FLAG_ACTIVITY_MULTIPLE_TASK`, `finishAndRemoveTask()`) so calling `"Amma"` from Home screen, YouTube, WhatsApp, or any screen opens ONLY the Phone / SIM chooser UI over your current app without flashing `MainActivity`.
+            - **Zero Standby Time Limit + Voice `"Standby"` Command**: Removed all auto-Standby timers while listening (`VoiceLoop`, `LocalVoice`, `LiveVoice`) and removed the 10-minute Standby expiration (`IDLE_END_MS`) so active listening never cuts off mid-sentence and Standby never expires. Added explicit voice command support (`"Standby"`, `"Standby mode ku po"`, `"ஸ்டாண்ட்பை"`, `"போதும் ஜாரா"`) to enter Standby on demand.
+            - **Reliable Hybrid Dual Wake (`"Hey Zara"` + Offline Neural ONNX `"Hey AURA"`)**: Re-enabled the bundled 80 ms offline neural openWakeWord engine (`OwwAuraEngine`: `melspectrogram.onnx` -> `embedding_model.onnx` -> `hey_aura.onnx`) alongside silent VAD + 1.2s pre-roll `"Hey Zara"` detection sharing ONE `AudioRecord` stream with release-retry protection, lock-screen support (`onlyWhenScreenUnlocked = false`), and `wake_word_enabled = true` default.
           files: |
             artifacts/Zara-release.apk

@@ -708,12 +708,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // it bypasses the re-entrancy guard on purpose). The hook lived upstairs, so
         // spoken "pause" only ever worked on typed input, which is exactly the reported
         // "it says paused but it is actually running".
-        if (handleControlUtterance(text)) return
+        val lock = com.aura.aura_ui.services.ControlLockStore.shared
+        val skipControlForStandby = lock.activeTask == null &&
+            com.aura.aura_ui.zara.ZaraTamilCommandEngine.isStandbyVoiceCommand(text, text.lowercase(java.util.Locale.ROOT))
+        if (!skipControlForStandby && handleControlUtterance(text)) return
 
         // Spec 2026-08-02 — refuse new work while the human has the wheel, OUT LOUD.
         // Previously a new task ran silently while the pill read "Paused". A UI that
         // lies is worse than a pause that fails, because the user acts on what they see.
-        val lock = com.aura.aura_ui.services.ControlLockStore.shared
         val pausedOn = lock.activeTask
         if (lock.isPausedByHuman && pausedOn != null) {
             val refusal = "I'm paused on $pausedOn. Say continue to carry on, or drop it to start something new."
@@ -729,7 +731,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         if (lock.isPausedByHuman) lock.resume()
 
         // Zara AI Fast-Path: instant execution for clear Tamil/Tanglish direct commands
-        // (Creator Q&A, Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
+        // (Creator Q&A, Standby, Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
         val isActiveChat = conversationViewModel.messages.value.isNotEmpty()
         val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommandSuspending(
             context = this@AuraOverlayService,
@@ -747,10 +749,10 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             finishRun(
                 reply = direct.replyText,
                 card = null,
-                after = if (direct.didPlaceCall) {
-                    com.aura.aura_ui.voice.VoiceLoop.After.CALL_HANDOFF
-                } else {
-                    com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP
+                after = when {
+                    direct.didPlaceCall -> com.aura.aura_ui.voice.VoiceLoop.After.CALL_HANDOFF
+                    direct.didEnterStandby -> com.aura.aura_ui.voice.VoiceLoop.After.CLOSE
+                    else -> com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP
                 },
                 keepOverlayHidden = direct.didPlaceCall,
             )

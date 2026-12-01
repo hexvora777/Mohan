@@ -177,4 +177,22 @@ class ZaraTamilCommandEngineTest {
             ZaraTamilCommandEngine.matchContactsFromVariants(variants, verbatimPhonebook),
         )
     }
+
+    @Test
+    fun `voice standby command enters standby without misfiring on app or call queries`() {
+        val taStandby = ZaraTamilCommandEngine.tryStandbyCommand("standby mode ku po", "standby mode ku po", tamil = true)
+        assertNotNull(taStandby)
+        assertTrue(taStandby!!.didEnterStandby)
+
+        val enStandby = ZaraTamilCommandEngine.tryStandbyCommand("go to standby", "go to standby", tamil = false)
+        assertNotNull(enStandby)
+        assertTrue(enStandby!!.didEnterStandby)
+
+        val taPothum = ZaraTamilCommandEngine.tryStandbyCommand("போதும் ஜாரா", "போதும் ஜாரா", tamil = true)
+        assertNotNull(taPothum)
+        assertTrue(taPothum!!.didEnterStandby)
+
+        assertNull(ZaraTamilCommandEngine.tryStandbyCommand("Amma ku call pannu", "amma ku call pannu", tamil = true))
+        assertNull(ZaraTamilCommandEngine.tryStandbyCommand("torch off pannu", "torch off pannu", tamil = true))
+    }
 }

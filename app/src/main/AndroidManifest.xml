@@ -154,14 +154,17 @@
             </intent-filter>
         </activity>
         
-        <!-- Transparent 1-frame activity trampoline to reliably open Phone / Dual-SIM UI in foreground -->
+        <!-- Isolated transparent 1-frame activity trampoline: never shares MainActivity's task stack
+             so calling from Home / any app never pulls the Zara AI main window forward. -->
         <activity
             android:name=".zara.CallLauncherActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:noHistory="true"
-            android:launchMode="singleTop"
+            android:finishOnTaskLaunch="true"
+            android:launchMode="singleInstance"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
 

@@ -305,7 +305,7 @@ class AuraAccessibilityService : AccessibilityService() {
         // The system rebinds this service right after a swipe-from-recents kills the process, and a
         // system-bound accessibility service is the state most likely to be allowed the background
         // microphone foreground service on Android 14+. Idempotent if the wake word is already up.
-        if (getSharedPreferences("aura_settings", Context.MODE_PRIVATE).getBoolean("wake_word_enabled", false)) {
+        if (getSharedPreferences("aura_settings", Context.MODE_PRIVATE).getBoolean("wake_word_enabled", true)) {
             com.aura.aura_ui.services.WakeWordListeningService.start(this)
         }
 

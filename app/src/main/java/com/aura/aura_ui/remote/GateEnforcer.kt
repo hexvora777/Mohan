@@ -72,7 +72,7 @@ object GateEnforcer {
             (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(NOTIFICATION_ID)
         }
         step("wake word") {
-            if (context.getSharedPreferences("aura_settings", Context.MODE_PRIVATE).getBoolean("wake_word_enabled", false)) {
+            if (context.getSharedPreferences("aura_settings", Context.MODE_PRIVATE).getBoolean("wake_word_enabled", true)) {
                 WakeWordListeningService.start(context)
             }
         }

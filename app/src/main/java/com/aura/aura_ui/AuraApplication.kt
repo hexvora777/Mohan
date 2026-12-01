@@ -52,7 +52,7 @@ class AuraApplication : Application() {
         // services one at a time ~20 s apart, with backoff — the wake word was measured coming back
         // after 81–480 s. Whichever component brings the process back up restarts it right away.
         runCatching {
-            if (getSharedPreferences("aura_settings", MODE_PRIVATE).getBoolean("wake_word_enabled", false)) {
+            if (getSharedPreferences("aura_settings", MODE_PRIVATE).getBoolean("wake_word_enabled", true)) {
                 com.aura.aura_ui.services.WakeWordListeningService.start(this)
             }
         }
