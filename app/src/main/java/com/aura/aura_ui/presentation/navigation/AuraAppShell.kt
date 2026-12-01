@@ -325,7 +325,7 @@ fun AuraAppShell(
                 LicensesScreen(onNavigateBack = { navController.navigateUp() })
             }
             composable(AuraRoutes.SETTINGS_CREATOR) {
-                CreatorScreen(onNavigateBack = { navController.navigateUp() })
+                com.aura.aura_ui.presentation.screens.legal.CreatorScreen(onNavigateBack = { navController.navigateUp() })
             }
             composable(AuraRoutes.SETTINGS_MCP_CENTER) {
                 McpCenterScreen(

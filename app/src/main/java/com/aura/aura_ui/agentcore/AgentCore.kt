@@ -156,7 +156,7 @@ class AgentCore private constructor(private val app: Context) {
         journal = telemetry.journal,
         settings = {
             val userRestricted = com.aura.aura_ui.mcp.AppRestrictedApps.get(app).entries.value
-                .flatMap { listOf(it.packageName, it.label) }
+                .flatMap { listOf(it.packageName, it.appName) }
                 .filter { it.isNotBlank() }
             SafetySettings(approvalMode, deniedApps + userRestricted, deniedContacts)
         },
@@ -306,7 +306,7 @@ class AgentCore private constructor(private val app: Context) {
         prefs = { TriagePrefs() },
         isSensitivePackage = { pkg ->
             SensitivePolicy.screenPackage(pkg) is SensitivePolicy.Decision.Block ||
-                com.aura.aura_ui.mcp.AppRestrictedApps.get(app).isRestricted(pkg)
+                com.aura.aura_ui.mcp.AppRestrictedApps.get(app).contains(pkg)
         },
         notifyDigest = ::showDigest,
     )
