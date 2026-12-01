@@ -84,7 +84,6 @@ class CallLauncherActivity : Activity() {
                     addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
-                            Intent.FLAG_ACTIVITY_NO_TASK_RESET or
                             Intent.FLAG_ACTIVITY_NO_ANIMATION or
                             Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
                     )
