@@ -1019,8 +1019,9 @@ object ZaraTamilCommandEngine {
     internal fun isStandbyVoiceCommand(clean: String, lower: String): Boolean {
         val stripped = stripLeadingWakePhrase(clean).ifBlank { lower }
             .lowercase(Locale.ROOT)
-            .replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ")
-            .replace(Regex("\\b(zara|aura|please|pls|ok|okay|now|just|ஜாரா|ப்ளீஸ்|ஓகே)\\b"), " ")
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ")
+            .replace(Regex("\\b(zara|aura|please|pls|ok|okay|now|just)\\b"), " ")
+            .replace(Regex("(?:^|\\s)(?:ஜாரா|ப்ளீஸ்|ஓகே)(?=\\s|$)"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (stripped.isEmpty()) return false

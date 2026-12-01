@@ -352,8 +352,8 @@ class VoiceLoop(
 
     private fun isLikelyEcho(heard: String, spoken: String): Boolean {
         if (spoken.isBlank()) return false
-        val h = heard.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ").trim()
-        val s = spoken.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ").trim()
+        val h = heard.lowercase().replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ").trim()
+        val s = spoken.lowercase().replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ").trim()
         if (h.length >= 3 && s.contains(h)) return true
         val hWords = h.split(Regex("\\s+")).filter { it.length >= 2 }
         val sWords = s.split(Regex("\\s+")).toSet()
