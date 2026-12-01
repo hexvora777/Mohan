@@ -195,4 +195,98 @@ class ZaraTamilCommandEngineTest {
         assertNull(ZaraTamilCommandEngine.tryStandbyCommand("Amma ku call pannu", "amma ku call pannu", tamil = true))
         assertNull(ZaraTamilCommandEngine.tryStandbyCommand("torch off pannu", "torch off pannu", tamil = true))
     }
+
+    @Test
+    fun `extractYouTubeQuery strips conversational framing words cleanly`() {
+        assertEquals("Leo", ZaraTamilCommandEngine.extractYouTubeQuery("YouTube open panni Leo song play pannu"))
+        assertNull(ZaraTamilCommandEngine.extractYouTubeQuery("YouTube open panni intha song play pannu"))
+        assertEquals("Anirudh", ZaraTamilCommandEngine.extractYouTubeQuery("யூடியூப்ல Anirudh பாட்டு போடு"))
+    }
+
+    @Test
+    fun `extractPhoneNumberFromUtterance parses spoken words and digit groups`() {
+        assertEquals(
+            "9876543210",
+            ZaraTamilCommandEngine.extractPhoneNumberFromUtterance("nine eight seven six five four three two one zero ku call pannu"),
+        )
+        assertEquals(
+            "9876543210",
+            ZaraTamilCommandEngine.extractPhoneNumberFromUtterance("Naan solra 98765 43210 intha number ku call pannu"),
+        )
+    }
+
+    @Test
+    fun `matchContactsFromList matches Indian Tamil STT names to English saved contacts`() {
+        val indianContacts = listOf(
+            "Priya" to "+919000000001",
+            "Karthik" to "+919000000002",
+            "Dinesh" to "+919000000003",
+            "Bala" to "+919000000004",
+            "Sundar" to "+919000000005",
+            "Praveen" to "+919000000006",
+            "Mohan" to "+919000000007",
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Priya", "+919000000001"),
+            ZaraTamilCommandEngine.matchContactsFromList("பிரியா", indianContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Karthik", "+919000000002"),
+            ZaraTamilCommandEngine.matchContactsFromList("கார்த்திக்", indianContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Dinesh", "+919000000003"),
+            ZaraTamilCommandEngine.matchContactsFromList("தினேஷ்", indianContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Bala", "+919000000004"),
+            ZaraTamilCommandEngine.matchContactsFromList("பாலா", indianContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Sundar", "+919000000005"),
+            ZaraTamilCommandEngine.matchContactsFromList("சுந்தர்", indianContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Praveen", "+919000000006"),
+            ZaraTamilCommandEngine.matchContactsFromList("பிரவீன்", indianContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Mohan", "+919000000007"),
+            ZaraTamilCommandEngine.matchContactsFromList("மோகன்", indianContacts),
+        )
+    }
+
+    @Test
+    fun `long call sentences rescue embedded contacts and ignore placeholder words`() {
+        assertEquals(emptyList<String>(), ZaraTamilCommandEngine.extractCallTargetVariants("intha number ku call pannu"))
+
+        val contacts = listOf(
+            "Amma" to "+919876543210",
+            "Hari Amma" to "+911111111111",
+            "Karthik" to "+919000000002",
+        )
+        val longTanglish = "Naan oru particular name solli Hari Amma kitta ippo call pannu"
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Hari Amma", "+911111111111"),
+            ZaraTamilCommandEngine.findMentionedContactsInUtterance(longTanglish, contacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Hari Amma", "+911111111111"),
+            ZaraTamilCommandEngine.matchContactsFromVariantsAndSentence(
+                longTanglish,
+                ZaraTamilCommandEngine.extractCallTargetVariants(longTanglish),
+                contacts,
+            ),
+        )
+
+        val longTamil = "நான் சொல்ற கார்த்திக் நம்பருக்கு உடனே கால் பண்ணு"
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Karthik", "+919000000002"),
+            ZaraTamilCommandEngine.matchContactsFromVariantsAndSentence(
+                longTamil,
+                ZaraTamilCommandEngine.extractCallTargetVariants(longTamil),
+                contacts,
+            ),
+        )
+    }
 }

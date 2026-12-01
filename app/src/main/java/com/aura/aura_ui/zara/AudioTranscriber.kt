@@ -188,16 +188,19 @@ object AudioTranscriber {
             is AudioProvider.Gemini -> {
                 val prompt = buildString {
                     appendLine("Transcribe this audio accurately word-for-word.")
-                    appendLine("The speaker naturally mixes Tamil (including spoken colloquial Tamil / பேச்சு வழக்கு), English, and Tanglish (Tamil words spoken alongside English).")
-                    appendLine("Write Tamil words cleanly in Tamil script (or Tanglish/English names in Latin letters when appropriate, especially for person/app names).")
-                    appendLine("Output ONLY the exact transcript — no quotes, no commentary, no translation, no prefix.")
-                    appendLine("Prefer these exact spellings when names/apps match what is spoken: $hintsLine")
-                    append("If the audio contains only background noise or no clear human words, output NOTHING (empty response).")
+                    appendLine("The speaker naturally mixes spoken colloquial Tamil (பேச்சு வழக்கு) and English words.")
+                    appendLine("CRITICAL SCRIPT RULES:")
+                    appendLine("1. ALWAYS write ALL person/contact names, app names, tech words, and spoken English words in ENGLISH / LATIN script matching the spellings below (e.g. 'Karthik-க்கு call பண்ணு', 'YouTube-ல் Leo song play பண்ணு', 'Wi-Fi on பண்ணு').")
+                    appendLine("2. NEVER transliterate English or Indian person names into Tamil script (write 'Priya', 'Karthik', 'Dinesh', 'Bala', 'Hari', 'Monisha', 'Amma' in Latin letters — NEVER 'பிரியா', 'கார்த்திக்', 'தினேஷ்').")
+                    appendLine("3. Write phone numbers strictly as digits (e.g. '9876543210').")
+                    appendLine("4. Write Tamil particles/verbs cleanly in spoken Tamil (or Tanglish).")
+                    appendLine("Saved contacts & app names to match in English: $hintsLine")
+                    append("If the audio has only background noise or no clear human speech, return empty text.")
                 }
                 callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 220)
             }
             is AudioProvider.Groq -> {
-                val hintPrompt = "Tamil, Tanglish, English speech. Names/terms: ${hintsLine.take(500)}"
+                val hintPrompt = "Colloquial Tamil + English speech. Keep person names & apps in English script: ${hintsLine.take(500)}"
                 callWhisperMultipart(
                     url = "https://api.groq.com/openai/v1/audio/transcriptions",
                     apiKey = provider.apiKey,
@@ -207,7 +210,7 @@ object AudioTranscriber {
                 )
             }
             is AudioProvider.OpenAi -> {
-                val hintPrompt = "Tamil, Tanglish, English speech. Names/terms: ${hintsLine.take(500)}"
+                val hintPrompt = "Colloquial Tamil + English speech. Keep person names & apps in English script: ${hintsLine.take(500)}"
                 callWhisperMultipart(
                     url = "https://api.openai.com/v1/audio/transcriptions",
                     apiKey = provider.apiKey,

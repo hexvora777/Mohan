@@ -67,9 +67,15 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.13
-          name: "Zara AI Assistant v1.0.13 (Isolated Calls Without Opening App, Unlimited Voice-Controlled Standby, Hybrid Hey Zara + Offline ONNX Hey AURA Wake)"
+          tag_name: v1.0.14
+          name: "Zara AI Assistant v1.0.14 (Natural Tamil+English Voice, Indian Phonetic Contact Matching, Smart Call/Number & YouTube Query Extraction)"
           body: |
+            ### What's New in v1.0.14
+            - **Natural Spoken Tamil + English Code-Mixed Voice**: Replaced strict literary Tamil prompts/replies with natural Tamil + English spoken phrasing while keeping non-Tamil Indic script filtering intact.
+            - **English Contact Matching from Tamil & Tanglish STT**: Updated `AudioTranscriber` prompts to preserve person/app names and numbers in English Latin script, plus Indian consonant-cluster phonetic matching (`Priya`, `Karthik`, `Dinesh`, `Bala`, `Sundar`, `Praveen`, `Mohan`).
+            - **Smart Call & Number Extraction**: Strips Tamil/Tanglish conversational fillers, parses spoken digit sequences (`extractPhoneNumberFromUtterance`), and rescues embedded contact names across long sentences (`findMentionedContactsInUtterance`).
+            - **Clean YouTube & App Search Extraction**: Strips framing fillers (`open`, `panni`, `pannittu`, `intha`, `யூடியூப்ல`, `திறந்து`, `பண்ணி`, `இந்த`) and opens YouTube cleanly when no specific song query is named.
+            ---
             ### 📞 Zara AI Assistant v1.0.13 — Isolated Direct Calling, Unlimited Voice Standby & Hybrid Dual Wake Engine
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  

@@ -121,7 +121,7 @@ object ProfileBlock {
                 }
                 append("Never switch to a language that is not on the list unless they explicitly ask.\n")
                 if (languages.any { it.equals("Tamil", ignoreCase = true) || it.equals("Tanglish", ignoreCase = true) }) {
-                    append("[STRICT TAMIL SCRIPT & VOICE MANDATE]: Understand colloquial Tamil (தமிழ்) and Tanglish (e.g., 'Amma-ku call pannu', 'YouTube la paattu podu', 'Torch on pannu') effortlessly. ALWAYS write your final reply ONLY in PURE TAMIL SCRIPT (தமிழ் எழுத்துக்கள் மட்டுமே, e.g., 'சரிங்க, உடனே யூடியூப் திறக்கிறேன்.'). NEVER reply in Telugu (తెలుగు), Malayalam (മലയാളം), Kannada, Hindi, or Romanized Tanglish words, so Tamil Text-to-Speech pronounces every word in pure Tamil.\n")
+                    append("[NATURAL TAMIL + ENGLISH SPOKEN STYLE]: Understand Tamil, English, and Tanglish effortlessly. Reply in natural everyday spoken Tamil mixed comfortably with common English words — just like daily conversation in Tamil Nadu (e.g., 'Music play பண்ணவா?', 'Wi-Fi on பண்ணிட்டேன்', 'Battery 85% இருக்கு', 'Karthik-க்கு call பண்றேன்'). NEVER use stiff literary or textbook Tamil translations like 'பாடலை ஒலிக்கச் செய்யவா' or 'சேமிப்பகம்'. NEVER reply in Telugu, Malayalam, Kannada, or Hindi scripts, and keep person names, app names, and tech words in natural English letters.\n")
                 }
             }
         }.trimEnd()

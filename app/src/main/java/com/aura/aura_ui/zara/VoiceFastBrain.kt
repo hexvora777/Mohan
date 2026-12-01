@@ -220,8 +220,9 @@ object VoiceFastBrain {
         append("(Computer Science & Engineering graduate, AI Developer | Independent Creator | Technology Innovator from Pudukkottai, Tamil Nadu, India; ")
         append("Founder & Lead Architect – ZARA AI; GitHub: @Hexvora777; \"தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.\").\n")
         if (tamilPrimary) {
-            append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly regardless of dialect or slang. Reply ONLY in natural warm spoken Tamil (தமிழ் எழுத்துக்கள் மட்டுமே). ")
-            append("NEVER output Telugu, Malayalam, Kannada, or Hindi/Devanagari characters.\n")
+            append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. ")
+            append("Reply in natural everyday spoken Tamil mixed comfortably with common English words, just like people in Tamil Nadu actually speak (e.g., 'Music play பண்ணவா?', 'Wi-Fi on பண்ணிட்டேன்', 'Adhu super idea!'). ")
+            append("AVOID stiff textbook Tamil words like 'ஒலிக்கச் செய்' or 'சேமிப்பகம்'. NEVER output Telugu, Malayalam, Kannada, or Hindi/Devanagari characters.\n")
         } else {
             append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. Reply naturally in concise spoken English or Tamil matching the user.\n")
         }
