@@ -228,7 +228,7 @@ class RunLogTest {
             file.entries().toList().associate { it.name to file.getInputStream(it).readBytes().decodeToString() }
         }
         assertTrue(entries.keys.any { it.startsWith("shot-") })
-        assertTrue(entries.getValue("run-one.md").contains("# AURA run one"))
+        assertTrue(entries.getValue("run-one.md").contains("# Zara AI run one"))
         val steps = entries.filterKeys { it.startsWith("steps-") }.values.joinToString("")
         assertTrue(steps.contains("first") && !steps.contains("second"))
         val spans = entries.getValue("spans-2026-03-10.jsonl")
