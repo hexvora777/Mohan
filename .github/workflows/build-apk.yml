@@ -140,10 +140,10 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.3
-          name: "Zara AI Assistant v1.0.3 (Unified Master Release)"
+          tag_name: v1.0.4
+          name: "Zara AI Assistant v1.0.4 (Official Tamil Edition)"
           body: |
-            ### 🌟 Zara AI Assistant v1.0.3 — Unified Master Release
+            ### 🌟 Zara AI Assistant v1.0.4 — Official Tamil Edition
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
@@ -151,12 +151,12 @@ jobs:
             **Architect & Creator**: Mohanraj (@Hexvora777)  
             
             #### ⚡ Highlights & Fixes:
-            - **Launch Crash Fix**: Added offline Firebase fallback and resilient `runCatching` wrappers across `AuraApplication`, `RemoteGateManager`, and `AuthState` preventing startup aborts.
-            - **Bypassed Mandatory Sign-in**: Made Google sign-in skippable in onboarding for instant standalone assistant access.
+            - **Native Tamil & Tanglish Engine**: Full colloquial Tamil & Tanglish voice comprehension, speech synthesis, and localized action routing.
+            - **Default Language**: Tamil set as default on fresh install.
             - **Custom Application ID**: `com.hexvora.zara.ai` (Hexvora Creator Brand + Zara AI)
-            - **Pixel-Perfect Logo**: Precision auto-cropped from master crest, eliminating letterboxing, squishing, and background bleeding.
-            - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes for seamless Android 8-16 installation.
-            - **Combined Engines**: Embedded MCP Server (:mcp-server) + Vivo Origin Island (Notification ID 41) + Gemini Live Bidi Voice + Single Voice Output Arbiter + OmniParser YOLOv8 Vision.
+            - **Official Architecture**: 3D Glowing Orb Visualizer, Vivo Origin Island capsule, Single Voice Output Arbiter, offline Vosk, YouTube/WhatsApp/Maps automation.
+            - **Pixel-Perfect Logo**: Precision auto-cropped dark navy crest launcher icon.
+            - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes.
             
             #### 📦 Downloads:
             - `Zara-release.apk`: Official production signed release APK
