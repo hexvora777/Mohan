@@ -119,4 +119,62 @@ class ZaraTamilCommandEngineTest {
         assertEquals("+919876543210", ZaraTamilCommandEngine.normalizeDialableNumber("+91 98765-43210"))
         assertEquals("04424567890", ZaraTamilCommandEngine.normalizeDialableNumber("(044) 2456-7890"))
     }
+
+    @Test
+    fun `exact full contact name beats Hari Amma or Frd Amma without unnecessary listing`() {
+        val familyContacts = listOf(
+            "Amma" to "+919876543210",
+            "Hari Amma" to "+911111111111",
+            "Frd Amma" to "+912222222222",
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Amma", "+919876543210"),
+            ZaraTamilCommandEngine.matchContactsFromList("Amma", familyContacts),
+        )
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Hari Amma", "+911111111111"),
+            ZaraTamilCommandEngine.matchContactsFromList("Hari Amma", familyContacts),
+        )
+    }
+
+    @Test
+    fun `duplicate identical contact names return Ambiguous and disambiguate with last4 digits`() {
+        val dupAmma = listOf(
+            "Amma" to "+919876543210",
+            "Amma" to "+919443007890",
+            "Hari Amma" to "+911111111111",
+        )
+        val res = ZaraTamilCommandEngine.matchContactsFromList("Amma", dupAmma)
+        assertTrue(res is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous)
+        val candidates = (res as ZaraTamilCommandEngine.ContactLookupResult.Ambiguous).candidates
+        assertEquals(2, candidates.size)
+        val labels = ZaraTamilCommandEngine.buildDisambiguatedOptionLabels(candidates)
+        assertEquals(listOf("Amma (3210)", "Amma (7890)"), labels)
+        assertEquals(candidates[1], ZaraTamilCommandEngine.matchDisambiguatedCandidate("amma (7890)", candidates, labels))
+        assertEquals(candidates[0], ZaraTamilCommandEngine.matchDisambiguatedCandidate("முதல்", candidates, labels))
+    }
+
+    @Test
+    fun `colloquial call fillers and honorifics resolve Monisha sister and Amma ku call panna cleanly`() {
+        assertEquals("Amma", ZaraTamilCommandEngine.extractCallTargetCandidate("Amma ku call panna"))
+        assertEquals("Amma", ZaraTamilCommandEngine.extractCallTargetCandidate("Amma kku cal panra"))
+        assertEquals(
+            listOf("Monisha sister", "Monisha"),
+            ZaraTamilCommandEngine.extractCallTargetVariants("Monisha sister ku call pannu"),
+        )
+        val phonebook = listOf(
+            "Monisha" to "+919999900001",
+            "Sister Mary" to "+918888800002",
+        )
+        val variants = ZaraTamilCommandEngine.extractCallTargetVariants("Monisha sister ku call pannu")
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Monisha", "+919999900001"),
+            ZaraTamilCommandEngine.matchContactsFromVariants(variants, phonebook),
+        )
+        val verbatimPhonebook = listOf("Monisha Sister" to "+917777700003") + phonebook
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Monisha Sister", "+917777700003"),
+            ZaraTamilCommandEngine.matchContactsFromVariants(variants, verbatimPhonebook),
+        )
+    }
 }

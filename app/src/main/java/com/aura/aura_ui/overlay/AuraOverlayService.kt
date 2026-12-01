@@ -731,10 +731,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // Zara AI Fast-Path: instant execution for clear Tamil/Tanglish direct commands
         // (Creator Q&A, Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
         val isActiveChat = conversationViewModel.messages.value.isNotEmpty()
-        val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommand(
-            this@AuraOverlayService,
-            text,
+        val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommandSuspending(
+            context = this@AuraOverlayService,
+            rawText = text,
             isActiveConversation = isActiveChat,
+            onBeforeCall = { minimizeOverlay(showExecutingNotification = false) },
         )
         if (direct != null) {
             conversationViewModel.clearAgentOutputs()
@@ -743,7 +744,16 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             conversationViewModel.addAssistantMessage(direct.replyText)
             com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, direct.summaryTitle)
             com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(direct.replyText)
-            finishRun(direct.replyText, null)
+            finishRun(
+                reply = direct.replyText,
+                card = null,
+                after = if (direct.didPlaceCall) {
+                    com.aura.aura_ui.voice.VoiceLoop.After.CALL_HANDOFF
+                } else {
+                    com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP
+                },
+                keepOverlayHidden = direct.didPlaceCall,
+            )
             return
         }
 
@@ -928,21 +938,24 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      *   place the answer can be read. The eval cockpit hides the overlay when it comes forward,
      *   and screenshots already hide AURA's windows (`OverlayCaptureGate`).
      */
-    private fun finishRun(reply: String, card: com.aura.aura_ui.services.RemoteRun.Report?) {
+    private fun finishRun(
+        reply: String,
+        card: com.aura.aura_ui.services.RemoteRun.Report?,
+        after: com.aura.aura_ui.voice.VoiceLoop.After = com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP,
+        keepOverlayHidden: Boolean = false,
+    ) {
         agentDriving = false
         hitlAwaitingInput = false
         card?.let(com.aura.aura_ui.services.RemoteRun.shared::showOnDeviceReport)
-        if (_isMinimized.value) {
-            restoreOverlay()
-        } else {
-            setOverlayTouchable(true)
+        if (!keepOverlayHidden) {
+            if (_isMinimized.value) {
+                restoreOverlay()
+            } else {
+                setOverlayTouchable(true)
+            }
         }
-        // Keep continuous hands-free follow-up open even after finishing a phone task so the user
-        // can immediately speak the next command without returning to the app.
-        speak(
-            reply,
-            com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP,
-        )
+        // Keep continuous hands-free follow-up open unless a Phone Call hand-off closes mic focus.
+        speak(reply, after)
     }
 
     /** Say [text] in an open voice conversation, then do [then] with the mic; silent otherwise. */
@@ -2561,16 +2574,28 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      *   something else; the card stays on screen either way, and a typed answer works too.
      */
     private fun speakQuestion(pending: PendingQuestion) {
+        val prefersTamil = pending.question.any { it in '\u0B80'..'\u0BFF' } ||
+            com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this)
         val spoken = buildString {
             append(pending.question)
             if (pending.options.isNotEmpty()) {
-                append(" You can say ")
-                append(
-                    pending.options.mapIndexed { i, opt ->
-                        if (i == pending.options.lastIndex && pending.options.size > 1) "or $opt" else opt
-                    }.joinToString(", "),
-                )
-                append(", or just tell me something else.")
+                if (prefersTamil) {
+                    append(" — ")
+                    append(
+                        pending.options.mapIndexed { i, opt ->
+                            if (i == pending.options.lastIndex && pending.options.size > 1) "அல்லது $opt" else opt
+                        }.joinToString(", "),
+                    )
+                    append(" சொல்லுங்கள்.")
+                } else {
+                    append(" You can say ")
+                    append(
+                        pending.options.mapIndexed { i, opt ->
+                            if (i == pending.options.lastIndex && pending.options.size > 1) "or $opt" else opt
+                        }.joinToString(", "),
+                    )
+                    append(", or just tell me something else.")
+                }
             }
         }
         // Only in a voice conversation; a typed task's question waits on screen, silently.

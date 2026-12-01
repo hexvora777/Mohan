@@ -154,6 +154,17 @@
             </intent-filter>
         </activity>
         
+        <!-- Transparent 1-frame activity trampoline to reliably open Phone / Dual-SIM UI in foreground -->
+        <activity
+            android:name=".zara.CallLauncherActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+
 <!-- Invisible instant-finish activity that turns the display ON when an
              automation run starts against a dark phone (setTurnScreenOn path —
              window flags can keep a screen on but cannot wake it). Launched by

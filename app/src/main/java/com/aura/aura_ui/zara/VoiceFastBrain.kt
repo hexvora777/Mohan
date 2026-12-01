@@ -56,12 +56,12 @@ object VoiceFastBrain {
         "direction", "uber", "rapido", "ola", "swiggy", "zomato", "order", "book",
         "buy", "pay", "transfer", "upi", "weather", "news", "score", "price", "rate",
         "stock", "live",
-        // Tamil / Tanglish action verbs & keywords
-        "திற", "ஓபன்", "மூடு", "தேடு", "ஆப்", "ஸ்கிரீன்", "அனுப்பு", "பண்ணு", "போடு",
-        "காட்டு", "கால்", "போன்", "அழை", "கூப்பிடு", "பேசு", "மெசேஜ்", "வாட்ஸ்அப்",
+        // Tamil / Tanglish action verbs & colloquial பேச்சு வழக்கு keywords
+        "திற", "ஓபன்", "மூடு", "தேடு", "ஆப்", "ஸ்கிரீன்", "அனுப்பு", "பண்ணு", "பண்ண", "பண்ற",
+        "போடு", "காட்டு", "கால்", "போன்", "அழை", "கூப்பிடு", "கூப்டு", "பேசு", "மெசேஜ்", "வாட்ஸ்அப்",
         "நோட்டிபிகேஷன்", "அலாரம்", "டைமர்", "பேட்டரி", "வால்யூம்", "வைஃபை", "புளூடூத்",
         "கேமரா", "ஃபோட்டோ", "ஆர்டர்", "புக்", "மழை", "வானிலை", "செய்தி", "விலை",
-        "pannu", "pannunga", "podu", "podunga", "thira", "anuppu", "thedu", "kaattu",
+        "pannu", "panna", "panra", "pannunga", "podu", "podunga", "thira", "anuppu", "thedu", "kaattu",
     )
 
     /**
@@ -220,10 +220,10 @@ object VoiceFastBrain {
         append("(Computer Science & Engineering graduate, AI Developer | Independent Creator | Technology Innovator from Pudukkottai, Tamil Nadu, India; ")
         append("Founder & Lead Architect – ZARA AI; GitHub: @Hexvora777; \"தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.\").\n")
         if (tamilPrimary) {
-            append("LANGUAGE RULE: Reply ONLY in natural spoken Tamil (Tamil script தமிழ் / Tanglish words where standard). ")
+            append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly regardless of dialect or slang. Reply ONLY in natural warm spoken Tamil (தமிழ் எழுத்துக்கள் மட்டுமே). ")
             append("NEVER output Telugu, Malayalam, Kannada, or Hindi/Devanagari characters.\n")
         } else {
-            append("LANGUAGE RULE: Reply naturally in concise spoken English or Tamil matching the user.\n")
+            append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. Reply naturally in concise spoken English or Tamil matching the user.\n")
         }
         append("STYLE: Give direct, accurate answers in 2 to 4 short conversational sentences suited for voice playback. Do not use markdown formatting, bullet lists, or asterisks.")
     }

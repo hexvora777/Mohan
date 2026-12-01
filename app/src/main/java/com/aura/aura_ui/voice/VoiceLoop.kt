@@ -53,6 +53,9 @@ class VoiceLoop(
 
         /** A task finished: stay quiet until the wake word, the AURA button or typing. */
         CLOSE,
+
+        /** Hand off cleanly to an active Phone Call / Dialer without holding mic focus. */
+        CALL_HANDOFF,
     }
 
     private val _phase = MutableStateFlow(Phase.OFF)
@@ -360,6 +363,7 @@ class VoiceLoop(
             After.FOLLOW_UP -> listen(FOLLOW_UP_MS)
             After.ANSWER -> listen(ANSWER_MS)
             After.CLOSE -> quiet()
+            After.CALL_HANDOFF -> end()
         }
     }
 

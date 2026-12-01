@@ -25,6 +25,8 @@ import com.aura.aura_ui.agentcore.ToolHub
 import com.aura.aura_ui.agentcore.ToolOrigin
 import com.aura.aura_ui.agentcore.ToolRisk
 import com.aura.aura_ui.agentcore.ToolSpec
+import com.aura.aura_ui.agent.hitl.AskUserAnswer
+import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.services.startActivityAsAura
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -54,6 +56,12 @@ object ZaraTamilCommandEngine {
         val handled: Boolean,
         val replyText: String,
         val summaryTitle: String = "Zara Action",
+        val didPlaceCall: Boolean = false,
+    )
+
+    private data class CallExecutionResult(
+        val replyText: String,
+        val didPlaceCall: Boolean = false,
     )
 
     internal sealed interface ContactLookupResult {
@@ -86,23 +94,107 @@ object ZaraTamilCommandEngine {
         rawText: String,
         isActiveConversation: Boolean = false,
     ): DirectResult? {
+        val ctx = prepareDirectContext(context, rawText, isActiveConversation) ?: return null
+        if (ctx.earlyResult != null) return ctx.earlyResult
+
+        tryPreCallDirectCommand(context, ctx.clean, ctx.lower, ctx.tamil, ctx.isActiveConversation, onBeforeCall = null)
+            ?.let { return it }
+
+        tryQuickCall(context, ctx.clean, ctx.lower, ctx.tamil, onBeforeCall = null)?.let { callRes ->
+            return DirectResult(
+                handled = true,
+                replyText = callRes.replyText,
+                summaryTitle = "Call",
+                didPlaceCall = callRes.didPlaceCall,
+            )
+        }
+
+        return tryPostCallDirectCommand(context, ctx.clean, ctx.lower, ctx.tamil)
+    }
+
+    /**
+     * Suspending version of [tryDirectTamilCommand] used by interactive overlay/voice flows.
+     * Supports showing Zara's top selection card ([AskUserBroker]) when multiple contacts match
+     * and invoking [onBeforeCall] to minimize overlays before opening Phone / Dual-SIM UI.
+     */
+    suspend fun tryDirectTamilCommandSuspending(
+        context: Context,
+        rawText: String,
+        isActiveConversation: Boolean = false,
+        onBeforeCall: (() -> Unit)? = null,
+    ): DirectResult? {
+        val ctx = prepareDirectContext(context, rawText, isActiveConversation) ?: return null
+        if (ctx.earlyResult != null) return ctx.earlyResult
+
+        tryPreCallDirectCommand(context, ctx.clean, ctx.lower, ctx.tamil, ctx.isActiveConversation, onBeforeCall)
+            ?.let { return it }
+
+        tryQuickCallSuspending(context, ctx.clean, ctx.lower, ctx.tamil, onBeforeCall)?.let { callRes ->
+            return DirectResult(
+                handled = true,
+                replyText = callRes.replyText,
+                summaryTitle = "Call",
+                didPlaceCall = callRes.didPlaceCall,
+            )
+        }
+
+        return tryPostCallDirectCommand(context, ctx.clean, ctx.lower, ctx.tamil)
+    }
+
+    private data class DirectCommandContext(
+        val clean: String,
+        val lower: String,
+        val tamil: Boolean,
+        val isActiveConversation: Boolean,
+        val earlyResult: DirectResult? = null,
+    )
+
+    private fun prepareDirectContext(
+        context: Context,
+        rawText: String,
+        isActiveConversation: Boolean,
+    ): DirectCommandContext? {
         if (!ZaraConfigStore.isDirectCommandsEnabled(context)) return null
         val initialClean = rawText.trim()
         if (initialClean.isBlank() || initialClean.startsWith("/")) return null
         val tamil = ZaraConfigStore.prefersTamil(context)
 
-        // -1. Strip leading wake phrase ("Okay Zara ..." / "Hey Zara" / "Zara") so mid-chat attention never resets.
         val hadWakePrefix = LEADING_WAKE_PREFIX_REGEX.containsMatchIn(initialClean)
         val clean = if (hadWakePrefix) stripLeadingWakePhrase(initialClean) else initialClean
         if (hadWakePrefix && clean.isBlank()) {
             val shortAck = if (tamil) "சொல்லுங்க?" else "Yes?"
-            return DirectResult(handled = true, replyText = shortAck, summaryTitle = "Zara AI")
+            return DirectCommandContext(
+                clean = "",
+                lower = "",
+                tamil = tamil,
+                isActiveConversation = isActiveConversation,
+                earlyResult = DirectResult(handled = true, replyText = shortAck, summaryTitle = "Zara AI"),
+            )
         }
-        val lower = clean.lowercase(Locale.ROOT)
+        return DirectCommandContext(
+            clean = clean,
+            lower = clean.lowercase(Locale.ROOT),
+            tamil = tamil,
+            isActiveConversation = isActiveConversation,
+        )
+    }
 
+    private fun tryPreCallDirectCommand(
+        context: Context,
+        clean: String,
+        lower: String,
+        tamil: Boolean,
+        isActiveConversation: Boolean,
+        onBeforeCall: (() -> Unit)?,
+    ): DirectResult? {
         // -0. Pending contact call disambiguation / confirmation follow-up
-        tryResolvePendingCall(context, clean, lower, tamil)?.let { msg ->
-            return DirectResult(handled = true, replyText = msg, summaryTitle = "Call")
+        tryResolvePendingCall(context, clean, lower, tamil, onBeforeCall)?.let { res ->
+            return DirectResult(
+                handled = true,
+                replyText = res.replyText,
+                summaryTitle = "Call",
+                didPlaceCall = res.didPlaceCall,
+            )
         }
 
         // 0. Creator & Identity ("Unna yaaru create pannanga?", "Who created you?", "Mohanraj bio")
@@ -175,12 +267,15 @@ object ZaraTamilCommandEngine {
             }
         }
 
-        // 7. Quick Phone Call ("Amma ku call pannu", "9876543210 ku call pannu")
-        val callMsg = tryQuickCall(context, clean, lower, tamil)
-        if (callMsg != null) {
-            return DirectResult(handled = true, replyText = callMsg, summaryTitle = "Call")
-        }
+        return null
+    }
 
+    private fun tryPostCallDirectCommand(
+        context: Context,
+        clean: String,
+        lower: String,
+        tamil: Boolean,
+    ): DirectResult? {
         // 8. Alarm ("7 manikku alarm vai", "6:30 am alarm vai")
         val alarmMsg = trySetAlarmFromUtterance(context, lower, tamil)
         if (alarmMsg != null) {
@@ -313,7 +408,7 @@ object ZaraTamilCommandEngine {
             } else {
                 val tamil = ZaraConfigStore.prefersTamil(app)
                 val resolved = resolveCallNumberAsync(app, target)
-                SourceResult(placePhoneCall(app, target, resolved, tamil))
+                SourceResult(placePhoneCall(app, target, resolved, tamil).replyText)
             }
         }
 
@@ -435,7 +530,13 @@ object ZaraTamilCommandEngine {
         pendingCallExpiresAtMs = 0L
     }
 
-    private fun tryResolvePendingCall(context: Context, clean: String, lower: String, tamil: Boolean): String? {
+    private fun tryResolvePendingCall(
+        context: Context,
+        clean: String,
+        lower: String,
+        tamil: Boolean,
+        onBeforeCall: (() -> Unit)? = null,
+    ): CallExecutionResult? {
         val candidates = pendingCallCandidates
         if (candidates.isEmpty()) return null
         if (System.currentTimeMillis() > pendingCallExpiresAtMs) {
@@ -443,113 +544,268 @@ object ZaraTamilCommandEngine {
             return null
         }
         val trimmed = lower.replace(Regex("[.!?,\\s]+"), " ").trim()
-        if (trimmed in setOf("cancel", "no", "nope", "stop", "vendam", "venam", "illa", "illai", "வேண்டாம்", "வேணாம்", "இல்ல", "இல்லை", "நிறுத்து")) {
+        if (isCancelWord(trimmed)) {
             clearPendingCall()
-            return if (tamil) "சரி, கால் செய்யவில்லை." else "Okay, call cancelled."
+            return CallExecutionResult(if (tamil) "சரி, கால் செய்யவில்லை." else "Okay, call cancelled.")
         }
-        if (candidates.size == 1 && trimmed in setOf("yes", "yeah", "ok", "okay", "confirm", "call", "seri", "aama", "aamam", "pannu", "pannunga", "ஆம்", "ஆமா", "சரி", "பண்ணு", "பண்ணுங்க", "ஓகே")) {
-            val chosen = candidates[0]
+        val labels = buildDisambiguatedOptionLabels(candidates)
+        val chosen = matchDisambiguatedCandidate(trimmed, candidates, labels)
+        if (chosen != null) {
             clearPendingCall()
-            return placePhoneCall(context, chosen.first, chosen, tamil)
-        }
-        val ordinalIdx = when {
-            trimmed in setOf("1", "first", "one", "onnu", "முதல்", "ஒன்னு", "ஃபர்ஸ்ட்") -> 0
-            trimmed in setOf("2", "second", "two", "rendu", "ரெண்டு", "இரண்டு", "ரெண்டாவது") -> 1
-            trimmed in setOf("3", "third", "three", "moonu", "மூணு", "மூன்று", "மூன்றாவது") -> 2
-            trimmed in setOf("4", "fourth", "four", "naalu", "நாலு", "நான்கு", "நான்காவது") -> 3
-            else -> -1
-        }
-        if (ordinalIdx in candidates.indices) {
-            val chosen = candidates[ordinalIdx]
-            clearPendingCall()
-            return placePhoneCall(context, chosen.first, chosen, tamil)
-        }
-        val byName = candidates.filter { (name, _) ->
-            name.lowercase(Locale.ROOT).contains(trimmed) || trimmed.contains(name.lowercase(Locale.ROOT))
-        }
-        if (byName.size == 1) {
-            val chosen = byName[0]
-            clearPendingCall()
-            return placePhoneCall(context, chosen.first, chosen, tamil)
+            return placePhoneCall(context, chosen.first, chosen, tamil, onBeforeCall)
         }
         // User moved on to a different request — expire disambiguation so new request runs cleanly.
         clearPendingCall()
         return null
     }
 
-    private fun tryQuickCall(context: Context, clean: String, lower: String, tamil: Boolean): String? {
-        val hasCallVerb = lower.containsAny("call", "dial", "phone", "ring", "கால்", "போன்", "அழை", "கூப்பிடு", "பேசு", "பேசணும்") ||
-            Regex("(?i)\\b(kal|kaal|cal|fone)\\b").containsMatchIn(lower)
-        if (!hasCallVerb) {
-            return null
-        }
+    private sealed interface PreparedCallStep {
+        data class Done(val result: CallExecutionResult) : PreparedCallStep
+        data class NeedDisambiguation(
+            val queryLabel: String,
+            val candidates: List<Pair<String, String>>,
+        ) : PreparedCallStep
+    }
+
+    private fun prepareQuickCallStep(
+        context: Context,
+        clean: String,
+        lower: String,
+        tamil: Boolean,
+        onBeforeCall: (() -> Unit)?,
+    ): PreparedCallStep? {
+        val hasCallVerb = lower.containsAny(
+            "call", "dial", "phone", "ring",
+            "கால்", "போன்", "அழை", "கூப்பிடு", "கூப்டு", "பேசு", "பேசணும்", "பேச",
+        ) || Regex("(?i)\\b(kal|kaal|cal|fone)\\b").containsMatchIn(lower)
+        if (!hasCallVerb) return null
         if (lower.containsAny("missed call", "whatsapp", "reminder", "history", "log", "வந்த கால்")) return null
 
         val digits = clean.filter { it.isDigit() || it == '+' }
         val directDigits = digits.takeIf { it.count(Char::isDigit) >= 7 }
         if (directDigits != null) {
             clearPendingCall()
-            return placePhoneCall(context, directDigits, directDigits to directDigits, tamil)
+            return PreparedCallStep.Done(placePhoneCall(context, directDigits, directDigits to directDigits, tamil, onBeforeCall))
         }
 
-        val candidate = extractCallTargetCandidate(clean)
-        if (candidate == null) {
-            return if (tamil) {
+        val variants = extractCallTargetVariants(clean)
+        if (variants.isEmpty()) {
+            val askWho = if (tamil) {
                 "யாருக்கு கால் செய்ய வேண்டும்? பெயர் அல்லது போன் நம்பரைச் சொல்லுங்கள்."
             } else {
                 "Who would you like to call? Please say their name or number."
             }
+            return PreparedCallStep.Done(CallExecutionResult(askWho))
         }
-        return when (val lookup = resolveContactLookup(context, candidate)) {
+        val queryLabel = variants.last()
+        return when (val lookup = resolveContactLookupVariants(context, variants)) {
             is ContactLookupResult.ExactUnique -> {
                 clearPendingCall()
-                placePhoneCall(context, candidate, lookup.displayName to lookup.number, tamil)
+                PreparedCallStep.Done(placePhoneCall(context, lookup.displayName, lookup.displayName to lookup.number, tamil, onBeforeCall))
             }
             is ContactLookupResult.Ambiguous -> {
-                val list = lookup.candidates.take(4)
-                pendingCallCandidates = list
-                pendingCallExpiresAtMs = System.currentTimeMillis() + 45_000L
+                PreparedCallStep.NeedDisambiguation(queryLabel, lookup.candidates.take(4))
+            }
+            ContactLookupResult.MissingPermission -> PreparedCallStep.Done(
+                CallExecutionResult(
+                    if (tamil) {
+                        "காண்டாக்ட்ஸ் அனுமதி (Contacts permission) இல்லாததால் $queryLabel-க்கு கால் செய்ய முடியவில்லை. Settings → Permissions Health சென்று Contacts அனுமதி கொடுங்கள்."
+                    } else {
+                        "Contacts permission is needed to find $queryLabel. Please enable it in Settings → Permissions Health."
+                    },
+                ),
+            )
+            ContactLookupResult.NotFound -> PreparedCallStep.Done(
+                CallExecutionResult(
+                    if (tamil) {
+                        "'$queryLabel' என்ற பெயரில் காண்டாக்ட் எதுவும் கிடைக்கவில்லை. யாருக்கு கால் செய்ய வேண்டும்? சரியான பெயர் அல்லது நம்பரைச் சொல்லுங்கள்."
+                    } else {
+                        "I couldn't find a contact named '$queryLabel'. Please tell me the exact name or phone number."
+                    },
+                ),
+            )
+        }
+    }
+
+    private fun tryQuickCall(
+        context: Context,
+        clean: String,
+        lower: String,
+        tamil: Boolean,
+        onBeforeCall: (() -> Unit)? = null,
+    ): CallExecutionResult? {
+        return when (val step = prepareQuickCallStep(context, clean, lower, tamil, onBeforeCall)) {
+            null -> null
+            is PreparedCallStep.Done -> step.result
+            is PreparedCallStep.NeedDisambiguation -> CallExecutionResult(
+                queueTextPendingDisambiguation(step.candidates, tamil),
+            )
+        }
+    }
+
+    private suspend fun tryQuickCallSuspending(
+        context: Context,
+        clean: String,
+        lower: String,
+        tamil: Boolean,
+        onBeforeCall: (() -> Unit)?,
+    ): CallExecutionResult? {
+        return when (val step = prepareQuickCallStep(context, clean, lower, tamil, onBeforeCall)) {
+            null -> null
+            is PreparedCallStep.Done -> step.result
+            is PreparedCallStep.NeedDisambiguation -> {
+                val list = step.candidates
+                val optionLabels = buildDisambiguatedOptionLabels(list)
+                val cancelLabel = if (tamil) "வேண்டாம்" else "Cancel"
+                val question: String
+                val options: List<String>
                 if (list.size == 1) {
                     val only = list[0].first
-                    if (tamil) {
-                        "'$only'-க்கு கால் செய்யட்டுமா? 'ஆம்' அல்லது 'இல்லை' என்று சொல்லுங்கள்."
+                    question = if (tamil) {
+                        "'$only'-க்கு கால் செய்யட்டுமா?"
                     } else {
-                        "Did you mean $only? Say yes to call or no to cancel."
+                        "Call $only?"
                     }
+                    options = listOf(optionLabels[0], cancelLabel)
                 } else {
-                    val numbered = list.mapIndexed { i, (name, _) -> "${i + 1}. $name" }.joinToString(", ")
-                    if (tamil) {
-                        "ஒன்றுக்கு மேற்பட்ட காண்டாக்டுகள் உள்ளன: $numbered. இதில் யாருக்கு கால் செய்ய வேண்டும்?"
+                    question = if (tamil) {
+                        "ஒன்றுக்கு மேற்பட்ட காண்டாக்டுகள் உள்ளன. யாருக்கு கால் செய்ய வேண்டும்?"
                     } else {
-                        "Multiple contacts found: $numbered. Who should I call?"
+                        "Multiple contacts found. Who should I call?"
+                    }
+                    options = optionLabels
+                }
+
+                when (val ans = AskUserBroker.shared.ask(question, options, timeoutMs = 45_000L)) {
+                    is AskUserAnswer.Answered -> {
+                        val trimmed = ans.text.trim()
+                        if (isCancelWord(trimmed.lowercase(Locale.ROOT))) {
+                            CallExecutionResult(if (tamil) "சரி, கால் செய்யவில்லை." else "Okay, call cancelled.")
+                        } else {
+                            val chosen = matchDisambiguatedCandidate(trimmed.lowercase(Locale.ROOT), list, optionLabels)
+                            if (chosen != null) {
+                                clearPendingCall()
+                                placePhoneCall(context, chosen.first, chosen, tamil, onBeforeCall)
+                            } else {
+                                CallExecutionResult(
+                                    if (tamil) {
+                                        "'$trimmed' புரியவில்லை. கால் ரத்து செய்யப்பட்டது."
+                                    } else {
+                                        "Cancelled call — '$trimmed' didn't match those contacts."
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    AskUserAnswer.Dismissed, AskUserAnswer.Timeout -> {
+                        CallExecutionResult(if (tamil) "சரி, கால் செய்யவில்லை." else "Okay, call cancelled.")
+                    }
+                    AskUserAnswer.Busy -> {
+                        CallExecutionResult(queueTextPendingDisambiguation(list, tamil))
                     }
                 }
             }
-            ContactLookupResult.MissingPermission -> if (tamil) {
-                "காண்டாக்ட்ஸ் அனுமதி (Contacts permission) இல்லாததால் $candidate-க்கு கால் செய்ய முடியவில்லை. Settings → Permissions Health சென்று Contacts அனுமதி கொடுங்கள்."
+        }
+    }
+
+    private fun queueTextPendingDisambiguation(
+        list: List<Pair<String, String>>,
+        tamil: Boolean,
+    ): String {
+        pendingCallCandidates = list
+        pendingCallExpiresAtMs = System.currentTimeMillis() + 45_000L
+        return if (list.size == 1) {
+            val only = list[0].first
+            if (tamil) {
+                "'$only'-க்கு கால் செய்யட்டுமா? 'ஆம்' அல்லது 'இல்லை' என்று சொல்லுங்கள்."
             } else {
-                "Contacts permission is needed to find $candidate. Please enable it in Settings → Permissions Health."
+                "Did you mean $only? Say yes to call or no to cancel."
             }
-            ContactLookupResult.NotFound -> if (tamil) {
-                "'$candidate' என்ற பெயரில் காண்டாக்ட் எதுவும் கிடைக்கவில்லை. யாருக்கு கால் செய்ய வேண்டும்? சரியான பெயர் அல்லது நம்பரைச் சொல்லுங்கள்."
+        } else {
+            val numbered = list.mapIndexed { i, (name, _) -> "${i + 1}. $name" }.joinToString(", ")
+            if (tamil) {
+                "ஒன்றுக்கு மேற்பட்ட காண்டாக்டுகள் உள்ளன: $numbered. இதில் யாருக்கு கால் செய்ய வேண்டும்?"
             } else {
-                "I couldn't find a contact named '$candidate'. Please tell me the exact name or phone number."
+                "Multiple contacts found: $numbered. Who should I call?"
             }
         }
+    }
+
+    private fun isCancelWord(lowerTrimmed: String): Boolean = lowerTrimmed in setOf(
+        "cancel", "no", "nope", "stop", "skip",
+        "vendam", "venam", "illa", "illai",
+        "வேண்டாம்", "வேணாம்", "இல்ல", "இல்லை", "நிறுத்து",
+    )
+
+    internal fun buildDisambiguatedOptionLabels(candidates: List<Pair<String, String>>): List<String> {
+        val counts = candidates.groupingBy { it.first.lowercase(Locale.ROOT) }.eachCount()
+        return candidates.map { (name, num) ->
+            if ((counts[name.lowercase(Locale.ROOT)] ?: 0) > 1) {
+                val tail = num.filter(Char::isDigit).takeLast(4)
+                if (tail.isNotEmpty()) "$name ($tail)" else name
+            } else {
+                name
+            }
+        }
+    }
+
+    internal fun matchDisambiguatedCandidate(
+        lowerTrimmed: String,
+        candidates: List<Pair<String, String>>,
+        optionLabels: List<String>,
+    ): Pair<String, String>? {
+        if (candidates.isEmpty() || lowerTrimmed.isBlank()) return null
+
+        val exactIdx = optionLabels.indexOfFirst { it.equals(lowerTrimmed, ignoreCase = true) }
+        if (exactIdx in candidates.indices) return candidates[exactIdx]
+
+        if (candidates.size == 1 && lowerTrimmed in setOf(
+                "yes", "yeah", "ok", "okay", "confirm", "call", "seri", "aama", "aamam",
+                "pannu", "panna", "pannunga", "ஆம்", "ஆமா", "சரி", "பண்ணு", "பண்ணுங்க", "ஓகே",
+            )
+        ) {
+            return candidates[0]
+        }
+
+        val ordinalIdx = when {
+            lowerTrimmed in setOf("1", "first", "one", "onnu", "முதல்", "ஒன்னு", "ஒன்று", "ஃபர்ஸ்ட்") -> 0
+            lowerTrimmed in setOf("2", "second", "two", "rendu", "ரெண்டு", "இரண்டு", "ரெண்டாவது") -> 1
+            lowerTrimmed in setOf("3", "third", "three", "moonu", "மூணு", "மூன்று", "மூன்றாவது") -> 2
+            lowerTrimmed in setOf("4", "fourth", "four", "naalu", "நாலு", "நான்கு", "நான்காவது") -> 3
+            else -> -1
+        }
+        if (ordinalIdx in candidates.indices) return candidates[ordinalIdx]
+
+        val queryDigits = lowerTrimmed.filter(Char::isDigit)
+        if (queryDigits.length >= 4) {
+            val byDigits = candidates.filter { (_, num) ->
+                num.filter(Char::isDigit).endsWith(queryDigits)
+            }
+            if (byDigits.size == 1) return byDigits[0]
+        }
+
+        val byName = candidates.filter { (name, _) ->
+            name.lowercase(Locale.ROOT).contains(lowerTrimmed) ||
+                lowerTrimmed.contains(name.lowercase(Locale.ROOT))
+        }
+        if (byName.size == 1) return byName[0]
+
+        return null
     }
 
     private suspend fun resolveCallNumberAsync(context: Context, rawTarget: String): Pair<String, String>? {
         val digits = rawTarget.filter { it.isDigit() || it == '+' }
         digits.takeIf { it.count(Char::isDigit) >= 7 }?.let { return it to it }
-        val candidate = extractCallTargetCandidate(rawTarget) ?: rawTarget.trim()
-        when (val lookup = resolveContactLookup(context, candidate)) {
+        val variants = extractCallTargetVariants(rawTarget).ifEmpty { listOf(rawTarget.trim()) }
+        when (val lookup = resolveContactLookupVariants(context, variants)) {
             is ContactLookupResult.ExactUnique -> return lookup.displayName to lookup.number
             is ContactLookupResult.Ambiguous -> if (lookup.candidates.size == 1) return lookup.candidates[0]
             else -> Unit
         }
+        val query = variants.last()
         return runCatching {
             withContext(Dispatchers.IO) {
-                val res = com.aura.aura_ui.mcp.bridge.AppContactsBridge(context).resolveContact(candidate)
+                val res = com.aura.aura_ui.mcp.bridge.AppContactsBridge(context).resolveContact(query)
                 if (res.candidates.size == 1) res.candidates[0].let { it.displayName to it.phoneNumber } else null
             }
         }.getOrNull()
@@ -567,22 +823,44 @@ object ZaraTamilCommandEngine {
         query: String,
         resolved: Pair<String, String>?,
         tamil: Boolean,
-    ): String {
+        onBeforeCall: (() -> Unit)? = null,
+    ): CallExecutionResult {
         if (resolved == null) {
-            return if (tamil) {
-                "'$query' என்ற பெயரில் காண்டாக்ட் கிடைக்கவில்லை."
-            } else {
-                "Could not find a contact matching '$query'."
-            }
+            return CallExecutionResult(
+                if (tamil) {
+                    "'$query' என்ற பெயரில் காண்டாக்ட் கிடைக்கவில்லை."
+                } else {
+                    "Could not find a contact matching '$query'."
+                },
+            )
         }
         val (displayLabel, rawNumber) = resolved
         val cleanNumber = normalizeDialableNumber(rawNumber).ifEmpty { rawNumber.trim() }
+        if (cleanNumber.isBlank()) {
+            return CallExecutionResult(
+                if (tamil) {
+                    "'$displayLabel' நம்பரை காண்டாக்ட்ஸில் கண்டுபிடிக்க முடியவில்லை."
+                } else {
+                    "Could not find a phone number for '$displayLabel'."
+                },
+            )
+        }
         val telUri = Uri.fromParts("tel", cleanNumber, null)
         val canCallDirect = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
+
+        // Minimize Zara's overlay BEFORE launching the foreground call trampoline so Android's
+        // Phone / Dual-SIM chooser UI renders cleanly in front without BAL suppression.
+        onBeforeCall?.let { runCatching { it() } }
+
+        val launchedViaTrampoline = CallLauncherActivity.launch(context, cleanNumber, directCall = canCallDirect)
         if (canCallDirect) {
-            // Prefer TelecomManager.placeCall directly at system level so Android 12+ Background
-            // Activity Launch (BAL) restrictions from Overlay Service never silently drop the call.
+            if (launchedViaTrampoline) {
+                return CallExecutionResult(
+                    if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel.",
+                    didPlaceCall = true,
+                )
+            }
             val placedTelecom = runCatching {
                 val tm = context.getSystemService(android.telecom.TelecomManager::class.java)
                 if (tm != null) {
@@ -595,7 +873,10 @@ object ZaraTamilCommandEngine {
                 Log.w(TAG, "TelecomManager.placeCall failed (${it.message}); falling back to ACTION_CALL")
             }.getOrDefault(false)
             if (placedTelecom) {
-                return if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel."
+                return CallExecutionResult(
+                    if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel.",
+                    didPlaceCall = true,
+                )
             }
             val startedActivity = runCatching {
                 context.startActivityAsAura(
@@ -605,23 +886,29 @@ object ZaraTamilCommandEngine {
                 Log.w(TAG, "ACTION_CALL activity launch failed: ${it.message}")
             }.isSuccess
             if (startedActivity) {
-                return if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel."
+                return CallExecutionResult(
+                    if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel.",
+                    didPlaceCall = true,
+                )
             }
         }
-        val dialed = runCatching {
+        val dialed = launchedViaTrampoline || runCatching {
             context.startActivityAsAura(
                 Intent(Intent.ACTION_DIAL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }.isSuccess
-        return if (dialed) {
-            if (tamil) {
-                "$displayLabel நம்பரை டயலரில் திறந்துள்ளேன். நேரடியாக கால் செய்ய Settings → Permissions சென்று Phone calls அனுமதி கொடுங்கள்."
+        return CallExecutionResult(
+            replyText = if (dialed) {
+                if (tamil) {
+                    "$displayLabel நம்பரை டயலரில் திறந்துள்ளேன். நேரடியாக கால் செய்ய Settings → Permissions சென்று Phone calls அனுமதி கொடுங்கள்."
+                } else {
+                    "Opened $displayLabel in the dialer. Grant Phone calls permission in Settings → Permissions to place calls directly."
+                }
             } else {
-                "Opened $displayLabel in the dialer. Grant Phone calls permission in Settings → Permissions to place calls directly."
-            }
-        } else {
-            if (tamil) "கால் செய்ய முடியவில்லை." else "Could not place the call."
-        }
+                if (tamil) "கால் செய்ய முடியவில்லை." else "Could not place the call."
+            },
+            didPlaceCall = dialed,
+        )
     }
 
     private fun openWhatsAppChat(context: Context, recipient: String, message: String, tamil: Boolean): String {
@@ -933,10 +1220,20 @@ object ZaraTamilCommandEngine {
         "பாட்டி" to listOf("Paati", "Grandma", "Grandmother"),
     )
 
-    internal fun extractCallTargetCandidate(clean: String): String? {
+    private val CALL_FILLER_TOKENS_EN = Regex(
+        "(?i)\\b(hey\\s+zara|zara|call|dial|phone|fone|ring|number|num|no|pannu|panna|pannunga|panra|panren|panunga|panu|panni|pannidu|podu|podunga|podra|sollu|sollunga|kudu|kudunga|sey|seyyunga|please|pls|to|a|the|ku|kku|ukku|vukku|kitta|oda|la)\\b",
+    )
+    private val CALL_FILLER_TOKENS_TA = Regex(
+        "அழைக்கவும்|அழை|கூப்பிடு|கூப்டு|பண்ணுங்க|பண்ணு|பண்ணா|பண்ண|பண்ற|பண்ணிடு|போடுங்க|போடு|செய்யுங்க|செய்|கால்|போன்|பேசணும்|பேசு|பேச|நம்பருக்கு|நம்பர்",
+    )
+    private val RELATION_HONORIFIC_TOKENS = Regex(
+        "(?i)(?:\\b(?:sister|sis|akka|thangachi|brother|bro|anna|annan|thambi|sir|madam|mam|ji|avargal)\\b|அக்கா|அண்ணா|அண்ணன்|தம்பி|தங்கை|சார்|மேடம்)",
+    )
+
+    internal fun extractCallTargetVariants(clean: String): List<String> {
         var candidate = clean
-            .replace(Regex("(?i)\\b(hey\\s+zara|zara|call|dial|phone|ring|number|pannu|pannunga|podu|podunga|please|pls|to|a)\\b"), " ")
-            .replace(Regex("அழைக்கவும்|அழை|கூப்பிடு|பண்ணுங்க|பண்ணு|போடுங்க|போடு|செய்யுங்க|செய்|கால்|போன்|பேசணும்|பேசு|நம்பருக்கு|நம்பர்"), " ")
+            .replace(CALL_FILLER_TOKENS_EN, " ")
+            .replace(CALL_FILLER_TOKENS_TA, " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         val dativeU = "\u0BC1\u0B95\u0BCD\u0B95\u0BC1"
@@ -958,8 +1255,19 @@ object ZaraTamilCommandEngine {
                 }
             }
         }
-        candidate = candidate.trim('-', '_', ' ', ',', '.')
-        return candidate.takeIf { it.length >= 2 }
+        val primary = candidate.trim('-', '_', ' ', ',', '.').takeIf { it.length >= 2 } ?: return emptyList()
+        val strippedHonorific = primary
+            .replace(RELATION_HONORIFIC_TOKENS, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim('-', '_', ' ', ',', '.')
+            .takeIf { it.length >= 2 && !it.equals(primary, ignoreCase = true) }
+
+        return if (strippedHonorific != null) listOf(primary, strippedHonorific) else listOf(primary)
+    }
+
+    internal fun extractCallTargetCandidate(clean: String): String? {
+        val variants = extractCallTargetVariants(clean)
+        return variants.lastOrNull()
     }
 
     internal fun transliterateTamilToLatin(text: String): String {
@@ -1038,9 +1346,9 @@ object ZaraTamilCommandEngine {
         return prev[b.length]
     }
 
-    private fun resolveContactLookup(context: Context, nameQuery: String): ContactLookupResult {
+    private fun loadContacts(context: Context): List<Pair<String, String>>? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return ContactLookupResult.MissingPermission
+            return null
         }
         val contacts = mutableListOf<Pair<String, String>>()
         runCatching {
@@ -1059,7 +1367,29 @@ object ZaraTamilCommandEngine {
                 }
             }
         }
+        return contacts
+    }
+
+    private fun resolveContactLookup(context: Context, nameQuery: String): ContactLookupResult {
+        val contacts = loadContacts(context) ?: return ContactLookupResult.MissingPermission
         return matchContactsFromList(nameQuery, contacts)
+    }
+
+    private fun resolveContactLookupVariants(context: Context, variants: List<String>): ContactLookupResult {
+        val contacts = loadContacts(context) ?: return ContactLookupResult.MissingPermission
+        return matchContactsFromVariants(variants, contacts)
+    }
+
+    internal fun matchContactsFromVariants(
+        variants: List<String>,
+        rawContacts: List<Pair<String, String>>,
+    ): ContactLookupResult {
+        if (variants.isEmpty()) return ContactLookupResult.NotFound
+        for (variant in variants) {
+            val exactRes = matchContactsFromList(variant, rawContacts, exactOnly = true)
+            if (exactRes !is ContactLookupResult.NotFound) return exactRes
+        }
+        return matchContactsFromList(variants.last(), rawContacts, exactOnly = false)
     }
 
     private fun resolveContactNumber(context: Context, nameQuery: String): Pair<String, String>? =
@@ -1070,12 +1400,15 @@ object ZaraTamilCommandEngine {
         }
 
     /**
-     * Pure JVM contact matcher with strict guards against short-token false positives (e.g. "Aa" / "A"
-     * must NEVER match "Amma") and multi-match disambiguation before dialing.
+     * Pure JVM contact matcher with strict exact-name-first priority:
+     * - Calling "Amma" with exact "Amma" + "Hari Amma" + "Frd Amma" dials "Amma" immediately.
+     * - Multiple contacts with identical display name (e.g. 2x "Amma") return [Ambiguous].
+     * - Partial word/prefix/fuzzy matches run ONLY when no exact full name exists and prompt for confirmation.
      */
     internal fun matchContactsFromList(
         nameQuery: String,
         rawContacts: List<Pair<String, String>>,
+        exactOnly: Boolean = false,
     ): ContactLookupResult {
         val cleanQ = nameQuery.trim()
         if (cleanQ.length < 2) return ContactLookupResult.NotFound
@@ -1101,24 +1434,37 @@ object ZaraTamilCommandEngine {
         val rawLowerTerms = searchTerms.map { it.lowercase(Locale.ROOT) }.toSet()
         val phoneticTerms = searchTerms.map(::phoneticNorm).filter { it.length >= 2 }.distinct()
 
-        // Tier 1: Exact full-name or exact whole-word match (tokens under 3 chars only match exact full names).
-        val exactMatches = mutableListOf<Pair<String, String>>()
+        // Tier 1A: Exact full-name match ONLY ("Amma" matches ONLY "Amma", never "Hari Amma").
+        val exactFullMatches = mutableListOf<Pair<String, String>>()
         for ((dName, num) in contacts) {
             val lowerName = dName.lowercase(Locale.ROOT)
             val normFull = phoneticNorm(dName)
-            val tokens = lowerName.split(Regex("[^\\p{L}\\p{N}]+")).map(::phoneticNorm).filter { it.length >= 3 }
             val isExactFull = lowerName in rawLowerTerms ||
                 (normFull.length >= 3 && phoneticTerms.any { it == normFull })
-            val isWholeWord = tokens.any { tok -> phoneticTerms.any { pq -> pq.length >= 3 && tok == pq } }
-            if (isExactFull || isWholeWord) {
-                exactMatches.add(dName to num)
+            if (isExactFull) {
+                exactFullMatches.add(dName to num)
             }
         }
-        if (exactMatches.size == 1) {
-            return ContactLookupResult.ExactUnique(exactMatches[0].first, exactMatches[0].second)
+        if (exactFullMatches.size == 1) {
+            return ContactLookupResult.ExactUnique(exactFullMatches[0].first, exactFullMatches[0].second)
         }
-        if (exactMatches.size > 1) {
-            return ContactLookupResult.Ambiguous(exactMatches.take(5))
+        if (exactFullMatches.size > 1) {
+            return ContactLookupResult.Ambiguous(exactFullMatches.take(5))
+        }
+        if (exactOnly) return ContactLookupResult.NotFound
+
+        // Tier 1B: Whole-word match (only reached when no exact full-name contact exists).
+        val wholeWordMatches = mutableListOf<Pair<String, String>>()
+        for ((dName, num) in contacts) {
+            val tokens = dName.lowercase(Locale.ROOT).split(Regex("[^\\p{L}\\p{N}]+"))
+                .map(::phoneticNorm).filter { it.length >= 3 }
+            val isWholeWord = tokens.any { tok -> phoneticTerms.any { pq -> pq.length >= 3 && tok == pq } }
+            if (isWholeWord) {
+                wholeWordMatches.add(dName to num)
+            }
+        }
+        if (wholeWordMatches.isNotEmpty()) {
+            return ContactLookupResult.Ambiguous(wholeWordMatches.take(5))
         }
 
         // Tier 2: Word-prefix match requiring BOTH query and target token >= 3 chars (never match 1-2 char names like "Aa").

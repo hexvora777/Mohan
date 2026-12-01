@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
-import android.media.AudioRecord
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
@@ -19,13 +19,11 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.aura.aura_ui.agent.voice.vad.SegmenterConfig
 import com.aura.aura_ui.agent.voice.vad.SpeechEvent
+import com.aura.aura_ui.zara.AudioTranscriber
 import com.aura.aura_ui.zara.ZaraConfigStore
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,16 +32,18 @@ import java.io.OutputStream
 import kotlin.coroutines.resume
 
 /**
- * Standby ("IDLE") wake-word listener supporting **ONLY "Hey Zara"** (and its direct Tamil STT
- * spellings such as "ஹே ஜாரா").
+ * Silent standby ("IDLE") wake-word listener accepting **ONLY "Hey Zara"** (and Tamil
+ * `ஹே ஜாரா` / `ஏய் ஜாரா`).
  *
- * Strategy to never clip the opening "Hey":
- * 1. On Android 13+ (API 33+), runs hardware NoiseSuppressor + Silero VAD (`VOICE_RECOGNITION`)
- *    keeping a 900 ms PCM circular pre-roll. When speech begins, streams the pre-roll + live
- *    audio into `SpeechRecognizer` via `RecognizerIntent.EXTRA_AUDIO_SOURCE` (`ParcelFileDescriptor`
- *    pipe) so "Hey..." is never lost during STT startup.
- * 2. If the OEM/device refuses `EXTRA_AUDIO_SOURCE` (or API < 33), falls back seamlessly to a
- *    quiet `SpeechRecognizer` Standby loop (UI stays calm in `IDLE` and only wakes on "Hey Zara").
+ * Zero-"toi toi" design:
+ * - Continuously monitors hardware-denoised `MicStream` (`VOICE_RECOGNITION` + 90 Hz HPF +
+ *   Silero VAD) completely silently — **never** polls Android `SpeechRecognizer.startListening()`
+ *   on the live microphone in a loop (which caused continuous system mic-open chimes).
+ * - Only after Silero VAD detects real human speech, buffers the 880 ms pre-roll + speech clip
+ *   (`<= 2.6 s`) and verifies "Hey Zara" via:
+ *   1. [AudioTranscriber.checkHeyZaraWake] when the user has a Gemini/Groq/OpenAI key & network,
+ *   2. [MoonshineStt] when installed offline in English mode, or
+ *   3. Android 13+ `EXTRA_AUDIO_SOURCE` pipe (`ParcelFileDescriptor`) when offline in Tamil.
  */
 class StandbyWakeListener(
     private val context: Context,
@@ -53,117 +53,166 @@ class StandbyWakeListener(
     data class WakeMatch(val trailingCommand: String?)
 
     @Volatile private var active = false
-    @Volatile private var loopJob: Job? = null
+    @Volatile private var verifyJob: Job? = null
     @Volatile private var mic: MicStream? = null
 
-    private val pipeLock = Any()
+    private val bufferLock = Any()
     @Volatile private var pipeOut: OutputStream? = null
     private val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_CHUNKS + 2)
+    private var clipBuf: ByteArrayOutputStream? = null
+    private var capturingClip = false
+    private var capturedMs = 0
 
     fun start(onWake: (trailingCommand: String?) -> Unit) {
         if (active) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) return
-        if (!SpeechRecognizer.isRecognitionAvailable(context) && !MoonshineStt.isAvailable(context)) return
+
+        val canTranscribe = AudioTranscriber.isAvailable(context)
+        val canMoonshine = !ZaraConfigStore.prefersTamil(context) && MoonshineStt.isAvailable(context)
+        val canPipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            pipeSupported && SpeechRecognizer.isRecognitionAvailable(context)
+        if (!canTranscribe && !canMoonshine && !canPipe) {
+            Log.d(TAG, "Standby wake not armed: no silent verifier available offline without API33 pipe")
+            return
+        }
 
         active = true
-        Log.i(TAG, "👂 Standby wake listener armed — ONLY \"Hey Zara\" (pipeSupported=$pipeSupported)")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && pipeSupported) {
-            armVadPipeLoop(onWake)
-        } else {
-            armQuietDirectLoop(onWake)
-        }
+        Log.i(TAG, "👂 Silent standby wake listener armed — ONLY \"Hey Zara\" (no mic chime loop)")
+        armSilentVadLoop(onWake)
     }
 
     fun stop() {
-        if (!active && mic == null && loopJob == null) return
+        if (!active && mic == null && verifyJob == null) return
         active = false
-        loopJob?.cancel()
-        loopJob = null
+        verifyJob?.cancel()
+        verifyJob = null
         closePipeOutput()
         mic?.stop()
         mic = null
-        synchronized(pipeLock) { preRoll.clear() }
+        resetBuffers()
         Log.d(TAG, "Standby wake listener stopped")
     }
 
     suspend fun stopAndAwaitRelease() {
         active = false
-        loopJob?.cancel()
-        loopJob = null
+        verifyJob?.cancel()
+        verifyJob = null
         closePipeOutput()
         val currentMic = mic
         mic = null
         currentMic?.stopAndAwaitRelease()
-        synchronized(pipeLock) { preRoll.clear() }
+        resetBuffers()
+    }
+
+    private fun resetBuffers() {
+        synchronized(bufferLock) {
+            preRoll.clear()
+            clipBuf = null
+            capturingClip = false
+            capturedMs = 0
+        }
     }
 
     private fun closePipeOutput() {
-        synchronized(pipeLock) {
+        synchronized(bufferLock) {
             runCatching { pipeOut?.close() }
             pipeOut = null
         }
     }
 
     private fun isEligibleToVerify(): Boolean {
-        if (!onlyWhenScreenUnlocked) return true
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
-        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
-        return pm?.isInteractive == true && km?.isKeyguardLocked == false
+        if (onlyWhenScreenUnlocked) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            if (pm?.isInteractive != true || km?.isKeyguardLocked == true) return false
+        }
+        val am = context.getSystemService(AudioManager::class.java)
+        if (am != null && (
+                am.mode == AudioManager.MODE_IN_CALL ||
+                    am.mode == AudioManager.MODE_RINGTONE ||
+                    am.mode == AudioManager.MODE_IN_COMMUNICATION
+                )
+        ) {
+            return false
+        }
+        return true
     }
 
-    private fun armVadPipeLoop(onWake: (String?) -> Unit) {
+    private fun armSilentVadLoop(onWake: (String?) -> Unit) {
         if (!active) return
-        var streamingPipe = false
-        var activeMs = 0
 
         val stream = MicStream(
             context = context,
             scope = scope,
             onChunk = { pcm, events, _ ->
                 if (!active) return@MicStream
-                for (event in events) when (event) {
-                    SpeechEvent.SpeechStart -> {
-                        if (!streamingPipe && isEligibleToVerify()) {
-                            streamingPipe = true
-                            activeMs = 0
-                            beginPipeVerification(onWake)
+                var finalizedClip: ByteArray? = null
+
+                synchronized(bufferLock) {
+                    val verifyingBusy = verifyJob?.isActive == true
+                    for (event in events) when (event) {
+                        SpeechEvent.SpeechStart -> {
+                            if (!capturingClip && !verifyingBusy && isEligibleToVerify()) {
+                                capturingClip = true
+                                capturedMs = 0
+                                if (shouldUseClipBuffer()) {
+                                    val out = ByteArrayOutputStream(MicStream.RATE * 4)
+                                    for (chunk in preRoll) out.write(chunk)
+                                    preRoll.clear()
+                                    clipBuf = out
+                                } else {
+                                    val preChunks = preRoll.toList()
+                                    preRoll.clear()
+                                    clipBuf = null
+                                    launchPipeVerification(preChunks, onWake)
+                                }
+                            }
+                        }
+                        SpeechEvent.SpeechEnd -> {
+                            if (capturingClip) {
+                                capturingClip = false
+                                finalizedClip = clipBuf?.toByteArray()
+                                clipBuf = null
+                                runCatching { pipeOut?.close() }
+                                pipeOut = null
+                            }
                         }
                     }
-                    SpeechEvent.SpeechEnd -> {
-                        if (streamingPipe) {
-                            streamingPipe = false
-                            closePipeOutput()
+
+                    if (capturingClip) {
+                        capturedMs += MicStream.CHUNK_MS
+                        val pipe = pipeOut
+                        if (pipe != null) {
+                            if (runCatching { pipe.write(pcm) }.isFailure || capturedMs >= MAX_PIPE_UTTERANCE_MS) {
+                                capturingClip = false
+                                runCatching { pipe.close() }
+                                pipeOut = null
+                            }
+                        } else if (clipBuf != null) {
+                            clipBuf?.write(pcm)
+                            if (capturedMs >= MAX_CLIP_UTTERANCE_MS) {
+                                capturingClip = false
+                                finalizedClip = clipBuf?.toByteArray()
+                                clipBuf = null
+                            }
                         }
-                    }
-                }
-                if (streamingPipe) {
-                    val failed = synchronized(pipeLock) {
-                        val out = pipeOut
-                        if (out == null) {
-                            true
-                        } else {
-                            runCatching { out.write(pcm) }.isFailure
-                        }
-                    }
-                    activeMs += MicStream.CHUNK_MS
-                    if (failed || activeMs >= MAX_PIPE_UTTERANCE_MS) {
-                        streamingPipe = false
-                        closePipeOutput()
-                    }
-                } else {
-                    synchronized(pipeLock) {
+                    } else {
                         preRoll.addLast(pcm)
                         while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
                     }
                 }
+
+                finalizedClip?.let { clip ->
+                    if (clip.isNotEmpty()) verifyBufferedClip(clip, onWake)
+                }
             },
             segmenterConfig = SegmenterConfig(
-                startThreshold = 0.45f,
-                endThreshold = 0.32f,
-                minSpeechMs = 64,
-                silenceEndMs = 520,
+                startThreshold = 0.50f,
+                endThreshold = 0.35f,
+                minSpeechMs = 96,
+                silenceEndMs = 460,
             ),
             audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION,
         )
@@ -171,37 +220,47 @@ class StandbyWakeListener(
         stream.start()
     }
 
-    private fun beginPipeVerification(onWake: (String?) -> Unit) {
-        if (loopJob?.isActive == true) return
-        loopJob = scope.launch(Dispatchers.IO) {
+    private fun shouldUseClipBuffer(): Boolean {
+        if (AudioTranscriber.isAvailable(context)) return true
+        if (!ZaraConfigStore.prefersTamil(context) && MoonshineStt.isAvailable(context)) return true
+        return false
+    }
+
+    private fun verifyBufferedClip(clipPcm: ByteArray, onWake: (String?) -> Unit) {
+        if (!active || verifyJob?.isActive == true) return
+        verifyJob = scope.launch(Dispatchers.IO) {
             if (!active) return@launch
-            val preChunks = synchronized(pipeLock) {
-                val copy = preRoll.toList()
-                preRoll.clear()
-                copy
+            var match: WakeMatch? = null
+
+            if (AudioTranscriber.isAvailable(context)) {
+                match = AudioTranscriber.checkHeyZaraWake(context, clipPcm)
             }
-            val prefersTamil = ZaraConfigStore.prefersTamil(context)
-            if (!prefersTamil && MoonshineStt.isAvailable(context)) {
-                val outBuf = ByteArrayOutputStream()
-                preChunks.forEach { outBuf.write(it) }
-                // Wait briefly up to 1.8s via buffer accumulation fallback if needed — Moonshine path
-                val heard = runCatching { MoonshineStt.transcribe(context, outBuf.toByteArray()) }.getOrNull()
-                val match = heard?.let(::extractWakeCommand)
-                if (match != null && active) {
-                    stopAndAwaitRelease()
-                    scope.launch(Dispatchers.Main) { onWake(match.trailingCommand) }
-                }
-                return@launch
+            if (match == null && !ZaraConfigStore.prefersTamil(context) && MoonshineStt.isAvailable(context)) {
+                val heard = runCatching { MoonshineStt.transcribe(context, clipPcm) }.getOrNull()
+                match = heard?.let(::extractWakeCommand)
             }
 
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@launch
+            if (match != null && active) {
+                Log.i(TAG, "⚡ Wake word matched (Silent Clip): trailing='${match.trailingCommand}'")
+                stopAndAwaitRelease()
+                scope.launch(Dispatchers.Main) { onWake(match.trailingCommand) }
+            }
+        }
+    }
+
+    private fun launchPipeVerification(preChunks: List<ByteArray>, onWake: (String?) -> Unit) {
+        if (!active || verifyJob?.isActive == true) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !pipeSupported) return
+
+        verifyJob = scope.launch(Dispatchers.IO) {
+            if (!active) return@launch
             val pipe = runCatching { ParcelFileDescriptor.createReliablePipe() }.getOrNull() ?: return@launch
             val readFd = pipe[0]
             val writeFd = pipe[1]
             val outStream = ParcelFileDescriptor.AutoCloseOutputStream(writeFd)
             val bufferedOk = runCatching {
                 for (chunk in preChunks) outStream.write(chunk)
-                synchronized(pipeLock) { pipeOut = outStream }
+                synchronized(bufferLock) { pipeOut = outStream }
             }.isSuccess
             if (!bufferedOk) {
                 runCatching { readFd.close() }
@@ -213,15 +272,8 @@ class StandbyWakeListener(
             closePipeOutput()
 
             if (pipeResult.pipeRejected) {
-                Log.w(TAG, "EXTRA_AUDIO_SOURCE rejected by device STT (err=${pipeResult.errorCode}); switching to direct quiet standby")
+                Log.w(TAG, "EXTRA_AUDIO_SOURCE rejected by device STT (err=${pipeResult.errorCode}); keeping mic silent (no chime polling)")
                 pipeSupported = false
-                if (active) {
-                    val m = mic
-                    mic = null
-                    m?.stopAndAwaitRelease()
-                    delay(80L)
-                    if (active) armQuietDirectLoop(onWake)
-                }
                 return@launch
             }
 
@@ -235,35 +287,6 @@ class StandbyWakeListener(
         }
     }
 
-    private fun armQuietDirectLoop(onWake: (String?) -> Unit) {
-        loopJob?.cancel()
-        loopJob = scope.launch(Dispatchers.IO) {
-            var emptyCycles = 0
-            while (isActive && active) {
-                if (!isEligibleToVerify()) {
-                    delay(600L)
-                    continue
-                }
-                val heard = verifyWakeDirectQuiet(context)
-                if (!active || !isActive) break
-                val match = heard?.let(::extractWakeCommand)
-                if (match != null) {
-                    Log.i(TAG, "⚡ Wake word matched (Direct Standby): \"$heard\"")
-                    active = false
-                    scope.launch(Dispatchers.Main) { onWake(match.trailingCommand) }
-                    return@launch
-                }
-                if (heard.isNullOrBlank()) {
-                    emptyCycles++
-                    delay(if (emptyCycles >= 3) 900L else 300L)
-                } else {
-                    emptyCycles = 0
-                    delay(200L)
-                }
-            }
-        }
-    }
-
     private data class PipeSttResult(
         val transcript: String?,
         val pipeRejected: Boolean = false,
@@ -273,6 +296,7 @@ class StandbyWakeListener(
     companion object {
         private const val TAG = "StandbyWakeListener"
         private const val PRE_ROLL_CHUNKS = 22 // ~880 ms pre-roll so "Hey" is never clipped
+        private const val MAX_CLIP_UTTERANCE_MS = 2_600
         private const val MAX_PIPE_UTTERANCE_MS = 3_400
         @Volatile var pipeSupported = true
 
@@ -378,7 +402,6 @@ class StandbyWakeListener(
                             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
                             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, MicStream.RATE)
                         r.startListening(intent)
-                        // Pipe reader fd has now been parcelled over Binder to the system STT service.
                         runCatching { readFd.close() }
                     }
                     cont.invokeOnCancellation {
@@ -386,84 +409,6 @@ class StandbyWakeListener(
                     }
                 }
             } ?: PipeSttResult(null)
-        }
-
-        private suspend fun verifyWakeDirectQuiet(context: Context): String? {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) return null
-            val main = Handler(Looper.getMainLooper())
-            return withTimeoutOrNull(5_500L) {
-                suspendCancellableCoroutine<String?> { cont ->
-                    var sr: SpeechRecognizer? = null
-                    var settled = false
-                    var latestPartial = ""
-                    var partialFlush: Runnable? = null
-
-                    fun finish(text: String?) {
-                        if (settled) return
-                        settled = true
-                        partialFlush?.let { main.removeCallbacks(it) }
-                        partialFlush = null
-                        sr?.let { runCatching { it.cancel(); it.destroy() } }
-                        sr = null
-                        if (cont.isActive) cont.resume(text)
-                    }
-
-                    main.post {
-                        if (!cont.isActive) return@post
-                        val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
-                        if (r == null) {
-                            finish(null)
-                            return@post
-                        }
-                        sr = r
-                        r.setRecognitionListener(object : RecognitionListener {
-                            override fun onReadyForSpeech(params: Bundle?) {}
-                            override fun onBeginningOfSpeech() {}
-                            override fun onRmsChanged(rmsdB: Float) {}
-                            override fun onBufferReceived(buffer: ByteArray?) {}
-                            override fun onEndOfSpeech() {}
-                            override fun onError(error: Int) {
-                                finish(latestPartial.takeIf { extractWakeCommand(it) != null })
-                            }
-                            override fun onResults(results: Bundle?) {
-                                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                    ?.firstOrNull()?.trim()
-                                    ?: latestPartial.takeIf { it.isNotBlank() }
-                                finish(text)
-                            }
-                            override fun onPartialResults(partialResults: Bundle?) {
-                                val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                    ?.firstOrNull()?.trim() ?: return
-                                if (p.isNotEmpty() && p != latestPartial) {
-                                    latestPartial = p
-                                    partialFlush?.let { main.removeCallbacks(it) }
-                                    val flush = Runnable {
-                                        if (!settled) runCatching { r.stopListening() }
-                                    }
-                                    partialFlush = flush
-                                    main.postDelayed(flush, 650L)
-                                }
-                            }
-                            override fun onEvent(eventType: Int, params: Bundle?) {}
-                        })
-
-                        val langTag = if (ZaraConfigStore.prefersTamil(context)) "ta-IN" else "en-IN"
-                        r.startListening(
-                            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
-                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
-                                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 350L)
-                                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 650L)
-                                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 500L),
-                        )
-                    }
-                    cont.invokeOnCancellation {
-                        main.post { finish(null) }
-                    }
-                }
-            }
         }
     }
 }

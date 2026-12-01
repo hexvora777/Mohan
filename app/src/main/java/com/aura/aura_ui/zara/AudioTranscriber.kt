@@ -1,0 +1,429 @@
+package com.aura.aura_ui.zara
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.provider.ContactsContract
+import android.util.Base64
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.aura.aura_ui.agent.conversation.BrainChat
+import com.aura.aura_ui.agent.llm.GeminiThinkingWire
+import com.aura.aura_ui.agent.llm.LlmEndpointCatalog
+import com.aura.aura_ui.mcp.bridge.ProviderKeyStore
+import com.aura.aura_ui.voice.MicStream
+import com.aura.aura_ui.voice.StandbyWakeListener
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * High-accuracy multimodal speech & wake-word transcriber for ZARA AI.
+ *
+ * Uses the user's own already-configured AI provider (Gemini native audio `generateContent`,
+ * Groq `whisper-large-v3-turbo`, or OpenAI `whisper-1`) on raw PCM audio captured silently by
+ * [MicStream] + Silero VAD, eliminating Google `SpeechRecognizer` system "toi toi" chimes and
+ * accurately recognizing Tamil (including colloquial பேச்சு வழக்கு), English, Tanglish, and saved
+ * contact display names.
+ */
+object AudioTranscriber {
+
+    private const val TAG = "AudioTranscriber"
+    private const val GEMINI_DEFAULT_AUDIO_MODEL = "gemini-2.5-flash"
+    private const val HINT_CACHE_TTL_MS = 60_000L
+    private const val MAX_CONTACT_HINTS = 80
+
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private val WAV_MEDIA = "audio/wav".toMediaType()
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(16, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private sealed interface AudioProvider {
+        data class Gemini(val apiKey: String, val modelId: String) : AudioProvider
+        data class Groq(val apiKey: String) : AudioProvider
+        data class OpenAi(val apiKey: String) : AudioProvider
+    }
+
+    @Volatile private var cachedHints: List<String> = emptyList()
+    @Volatile private var cachedHintsAtMs: Long = 0L
+
+    /** True when a multimodal STT backend key AND active internet connection are available. */
+    fun isAvailable(context: Context): Boolean =
+        resolveProvider(context) != null && hasNetwork(context)
+
+    private fun resolveProvider(context: Context): AudioProvider? = runCatching {
+        val brain = BrainChat.resolve(context)
+        if (brain != null && brain.apiKey.isNotBlank()) {
+            when (brain.endpoint.id) {
+                LlmEndpointCatalog.GEMINI_ID -> return AudioProvider.Gemini(brain.apiKey, brain.modelId)
+                LlmEndpointCatalog.GROQ_ID -> return AudioProvider.Groq(brain.apiKey)
+                LlmEndpointCatalog.OPENAI_ID -> return AudioProvider.OpenAi(brain.apiKey)
+            }
+        }
+        val store = ProviderKeyStore(context)
+        val geminiKey = store.getKey(LlmEndpointCatalog.GEMINI_ID)?.takeIf { it.isNotBlank() }
+        if (geminiKey != null) {
+            val savedModel = store.getSelectedModel(LlmEndpointCatalog.GEMINI_ID)
+                ?.takeIf { it.isNotBlank() } ?: GEMINI_DEFAULT_AUDIO_MODEL
+            return AudioProvider.Gemini(geminiKey, savedModel)
+        }
+        val groqKey = store.getKey(LlmEndpointCatalog.GROQ_ID)?.takeIf { it.isNotBlank() }
+        if (groqKey != null) return AudioProvider.Groq(groqKey)
+        val openAiKey = store.getKey(LlmEndpointCatalog.OPENAI_ID)?.takeIf { it.isNotBlank() }
+        if (openAiKey != null) return AudioProvider.OpenAi(openAiKey)
+        null
+    }.getOrNull()
+
+    private fun hasNetwork(context: Context): Boolean = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(true)
+
+    /**
+     * Reads ONLY saved contact display names (never phone numbers) as optional STT vocabulary hints
+     * so Indian/Tamil names like "Monisha", "Hari", "Amma" are transcribed accurately instead of
+     * being distorted into unrelated words.
+     */
+    fun safeContactNameHints(context: Context): List<String> {
+        val now = System.currentTimeMillis()
+        if (cachedHints.isNotEmpty() && now - cachedHintsAtMs < HINT_CACHE_TTL_MS) {
+            return cachedHints
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return emptyList()
+        }
+        val names = LinkedHashSet<String>()
+        runCatching {
+            val proj = arrayOf(ContactsContract.Contacts.DISPLAY_NAME)
+            context.contentResolver.query(ContactsContract.Contacts.CONTENT_URI, proj, null, null, null)
+                ?.use { cursor ->
+                    while (cursor.moveToNext() && names.size < MAX_CONTACT_HINTS) {
+                        val name = cursor.getString(0).orEmpty().trim()
+                        if (name.length in 2..36 && !name.all { it.isDigit() || it == '+' || it == ' ' }) {
+                            names.add(name)
+                        }
+                    }
+                }
+        }
+        return names.toList().also {
+            cachedHints = it
+            cachedHintsAtMs = now
+        }
+    }
+
+    /** Wrap mono 16-bit little-endian PCM bytes in a standard 44-byte RIFF/WAVE header. */
+    fun pcm16ToWav(pcm16Le: ByteArray, sampleRate: Int = MicStream.RATE): ByteArray {
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val blockAlign = channels * bitsPerSample / 8
+        val dataSize = pcm16Le.size
+        val chunkSize = 36 + dataSize
+
+        val out = ByteArrayOutputStream(44 + dataSize)
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put('R'.code.toByte()); put('I'.code.toByte()); put('F'.code.toByte()); put('F'.code.toByte())
+            putInt(chunkSize)
+            put('W'.code.toByte()); put('A'.code.toByte()); put('V'.code.toByte()); put('E'.code.toByte())
+            put('f'.code.toByte()); put('m'.code.toByte()); put('t'.code.toByte()); put(' '.code.toByte())
+            putInt(16) // PCM subchunk size
+            putShort(1.toShort()) // AudioFormat = PCM (1)
+            putShort(channels.toShort())
+            putInt(sampleRate)
+            putInt(byteRate)
+            putShort(blockAlign.toShort())
+            putShort(bitsPerSample.toShort())
+            put('d'.code.toByte()); put('a'.code.toByte()); put('t'.code.toByte()); put('a'.code.toByte())
+            putInt(dataSize)
+        }
+        out.write(header.array())
+        out.write(pcm16Le)
+        return out.toByteArray()
+    }
+
+    /**
+     * Transcribes one captured utterance ([pcm16]) accurately across spoken Tamil (`பேச்சு வழக்கு`),
+     * English, and Tanglish using the active configured provider. Returns null on network/API failure
+     * so callers can seamlessly fall back to offline `SpeechRecognizer` / Moonshine.
+     */
+    suspend fun transcribeSpeech(
+        context: Context,
+        pcm16: ByteArray,
+        contactHints: List<String> = emptyList(),
+    ): String? = withContext(Dispatchers.IO) {
+        if (pcm16.size < MicStream.RATE / 4) return@withContext null
+        val provider = resolveProvider(context) ?: return@withContext null
+        if (!hasNetwork(context)) return@withContext null
+
+        val wavBytes = pcm16ToWav(pcm16, MicStream.RATE)
+        val allHints = (listOf("Zara", "Mohanraj", "WhatsApp", "YouTube", "ChatGPT", "Chrome") + contactHints)
+            .distinct()
+            .take(85)
+        val hintsLine = allHints.joinToString(", ")
+
+        when (provider) {
+            is AudioProvider.Gemini -> {
+                val prompt = buildString {
+                    appendLine("Transcribe this audio accurately word-for-word.")
+                    appendLine("The speaker naturally mixes Tamil (including spoken colloquial Tamil / பேச்சு வழக்கு), English, and Tanglish (Tamil words spoken alongside English).")
+                    appendLine("Write Tamil words cleanly in Tamil script (or Tanglish/English names in Latin letters when appropriate, especially for person/app names).")
+                    appendLine("Output ONLY the exact transcript — no quotes, no commentary, no translation, no prefix.")
+                    appendLine("Prefer these exact spellings when names/apps match what is spoken: $hintsLine")
+                    append("If the audio contains only background noise or no clear human words, output NOTHING (empty response).")
+                }
+                callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 220)
+            }
+            is AudioProvider.Groq -> {
+                val hintPrompt = "Tamil, Tanglish, English speech. Names/terms: ${hintsLine.take(500)}"
+                callWhisperMultipart(
+                    url = "https://api.groq.com/openai/v1/audio/transcriptions",
+                    apiKey = provider.apiKey,
+                    modelId = "whisper-large-v3-turbo",
+                    wavBytes = wavBytes,
+                    hintPrompt = hintPrompt,
+                )
+            }
+            is AudioProvider.OpenAi -> {
+                val hintPrompt = "Tamil, Tanglish, English speech. Names/terms: ${hintsLine.take(500)}"
+                callWhisperMultipart(
+                    url = "https://api.openai.com/v1/audio/transcriptions",
+                    apiKey = provider.apiKey,
+                    modelId = "whisper-1",
+                    wavBytes = wavBytes,
+                    hintPrompt = hintPrompt,
+                )
+            }
+        }
+    }
+
+    /**
+     * Checks a short VAD-gated standby clip strictly for **"Hey Zara"** (or Tamil `ஹே ஜாரா`),
+     * optionally returning any trailing command spoken in the same breath.
+     */
+    suspend fun checkHeyZaraWake(
+        context: Context,
+        pcm16: ByteArray,
+    ): StandbyWakeListener.WakeMatch? = withContext(Dispatchers.IO) {
+        if (pcm16.size < MicStream.RATE / 3) return@withContext null
+        val provider = resolveProvider(context) ?: return@withContext null
+        if (!hasNetwork(context)) return@withContext null
+
+        val wavBytes = pcm16ToWav(pcm16, MicStream.RATE)
+        when (provider) {
+            is AudioProvider.Gemini -> {
+                val wakeModel = if (provider.modelId.contains("pro", ignoreCase = true)) {
+                    GEMINI_DEFAULT_AUDIO_MODEL
+                } else {
+                    provider.modelId
+                }
+                val prompt = """
+                    Listen carefully to this short voice clip.
+                    Does the speaker start with the wake phrase "Hey Zara" (English "Hey Zara" or Tamil "ஹே ஜாரா" / "ஏய் ஜாரா")?
+                    STRICT RULE: Reject bare "Zara", "Okay Zara", "Hi Zara", "Hey AURA", and unrelated speech.
+                    If YES, reply ONLY with: HEY_ZARA|<trailing command if spoken after Hey Zara, otherwise empty>
+                    Examples:
+                    - User says "Hey Zara" -> HEY_ZARA|
+                    - User says "Hey Zara Amma ku call pannu" -> HEY_ZARA|Amma ku call pannu
+                    If NO or unclear noise -> reply ONLY with: NO
+                """.trimIndent()
+                val raw = callGeminiAudio(provider.apiKey, wakeModel, wavBytes, prompt, maxTokens = 96)
+                    ?: return@withContext null
+                parseHeyZaraResponse(raw)
+            }
+            is AudioProvider.Groq, is AudioProvider.OpenAi -> {
+                val transcript = when (provider) {
+                    is AudioProvider.Groq -> callWhisperMultipart(
+                        url = "https://api.groq.com/openai/v1/audio/transcriptions",
+                        apiKey = provider.apiKey,
+                        modelId = "whisper-large-v3-turbo",
+                        wavBytes = wavBytes,
+                        hintPrompt = "Hey Zara. ஹே ஜாரா.",
+                    )
+                    is AudioProvider.OpenAi -> callWhisperMultipart(
+                        url = "https://api.openai.com/v1/audio/transcriptions",
+                        apiKey = provider.apiKey,
+                        modelId = "whisper-1",
+                        wavBytes = wavBytes,
+                        hintPrompt = "Hey Zara. ஹே ஜாரா.",
+                    )
+                    else -> null
+                } ?: return@withContext null
+                StandbyWakeListener.extractWakeCommand(transcript)
+            }
+        }
+    }
+
+    /** Pure JVM parser for Gemini's strict `HEY_ZARA|...` wake verification format. */
+    internal fun parseHeyZaraResponse(raw: String): StandbyWakeListener.WakeMatch? {
+        val clean = raw.trim().trim('`', '"', '\'').trim()
+        if (clean.isEmpty() || clean.equals("NO", ignoreCase = true)) return null
+        if (clean.startsWith("HEY_ZARA", ignoreCase = true)) {
+            val pipeIdx = clean.indexOf('|')
+            val trailing = if (pipeIdx >= 0) {
+                clean.substring(pipeIdx + 1).trim().takeIf { it.isNotEmpty() }
+            } else {
+                clean.removeRange(0, "HEY_ZARA".length).trim(' ', ':', '-', ',').takeIf { it.isNotEmpty() }
+            }
+            return StandbyWakeListener.WakeMatch(trailingCommand = trailing)
+        }
+        return StandbyWakeListener.extractWakeCommand(clean)
+    }
+
+    private fun callGeminiAudio(
+        apiKey: String,
+        modelId: String,
+        wavBytes: ByteArray,
+        prompt: String,
+        maxTokens: Int,
+    ): String? {
+        val cleanModel = modelId.removePrefix("models/").trim().ifEmpty { GEMINI_DEFAULT_AUDIO_MODEL }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        val audioB64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+
+        fun buildPayload(includeThinking: Boolean): String {
+            val genConfig = JSONObject().apply {
+                put("temperature", 0.0)
+                put("maxOutputTokens", maxTokens)
+                if (includeThinking) {
+                    val thinking = if (GeminiThinkingWire.usesThinkingLevel(cleanModel)) {
+                        JSONObject().put("thinkingLevel", "LOW")
+                    } else {
+                        JSONObject().put("thinkingBudget", 0)
+                    }
+                    put("thinkingConfig", thinking)
+                }
+            }
+            val parts = JSONArray()
+                .put(JSONObject().put("text", prompt))
+                .put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "audio/wav")
+                            .put("data", audioB64),
+                    ),
+                )
+            return JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put("generationConfig", genConfig)
+                .toString()
+        }
+
+        val firstAttempt = executeGeminiPost(url, apiKey, buildPayload(includeThinking = true))
+        val rawText = if (firstAttempt.httpCode == 400) {
+            Log.w(TAG, "Gemini audio HTTP 400 with thinkingConfig on $cleanModel; retrying cleanly")
+            executeGeminiPost(url, apiKey, buildPayload(includeThinking = false)).text
+        } else {
+            firstAttempt.text
+        }
+        return rawText?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("(empty)", ignoreCase = true)
+        }
+    }
+
+    private data class HttpTextResult(val httpCode: Int, val text: String?)
+
+    private fun executeGeminiPost(url: String, apiKey: String, payloadJson: String): HttpTextResult {
+        val started = System.currentTimeMillis()
+        val req = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .post(payloadJson.toRequestBody(JSON_MEDIA))
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("").take(200)
+                    Log.w(TAG, "Gemini audio HTTP ${resp.code}: $err")
+                    return@use HttpTextResult(resp.code, null)
+                }
+                val bodyStr = resp.body?.string().orEmpty()
+                val text = parseGeminiTextResponse(bodyStr)
+                Log.d(TAG, "Gemini audio transcribed (${text?.length ?: 0} chars) in ${System.currentTimeMillis() - started}ms")
+                HttpTextResult(resp.code, text)
+            }
+        }.getOrElse { err ->
+            Log.w(TAG, "Gemini audio call failed: ${err.message}")
+            HttpTextResult(0, null)
+        }
+    }
+
+    private fun parseGeminiTextResponse(jsonStr: String): String? = runCatching {
+        val root = JSONObject(jsonStr)
+        val candidates = root.optJSONArray("candidates") ?: return null
+        val parts = candidates.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts") ?: return null
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought", false)) continue
+            val t = part.optString("text", "")
+            if (t.isNotBlank()) sb.append(t)
+        }
+        sb.toString().trim().takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    private fun callWhisperMultipart(
+        url: String,
+        apiKey: String,
+        modelId: String,
+        wavBytes: ByteArray,
+        hintPrompt: String,
+    ): String? {
+        val started = System.currentTimeMillis()
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", "speech.wav", wavBytes.toRequestBody(WAV_MEDIA))
+            .addFormDataPart("model", modelId)
+            .addFormDataPart("prompt", hintPrompt)
+            .addFormDataPart("response_format", "json")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .post(body)
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("").take(200)
+                    Log.w(TAG, "Whisper HTTP ${resp.code}: $err")
+                    return@use null
+                }
+                val text = JSONObject(resp.body?.string().orEmpty())
+                    .optString("text", "")
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+                Log.d(TAG, "Whisper transcribed (${text?.length ?: 0} chars) in ${System.currentTimeMillis() - started}ms")
+                text
+            }
+        }.getOrElse { err ->
+            Log.w(TAG, "Whisper call failed: ${err.message}")
+            null
+        }
+    }
+}

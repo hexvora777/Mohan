@@ -67,19 +67,20 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.11
-          name: "Zara AI Assistant v1.0.11 (Real Telecom Call Fix, Improved Tamil/Tanglish STT, Strict 'Hey Zara' Only Standby Wake)"
+          tag_name: v1.0.12
+          name: "Zara AI Assistant v1.0.12 (Foreground Call Trampoline, Top Contact Picker Card, Zero-Beeps Hey Zara Wake & Colloquial Tamil/Tanglish Multimodal STT)"
           body: |
-            ### 📞 Zara AI Assistant v1.0.11 — Direct Telecom Calling, Clearer STT & Strict 'Hey Zara' Wake
+            ### 📞 Zara AI Assistant v1.0.12 — Real Foreground Calling, Top Contact Card, Zero "toi toi" Chimes & Colloquial Tamil/Tanglish Audio STT
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
             **Founder & Lead Architect**: MOHANRAJ (`@Hexvora777` • Pudukkottai, Tamil Nadu, India)  
             
-            #### 🚀 Fixes in v1.0.11:
-            - **Real Phone Calls Actually Connect**: Normalized formatted contact numbers (`+91...` / clean `Uri.fromParts("tel", ...)` instead of `Uri.encode` breaking `+` and spaces), switched `CALL_PHONE` dispatch to system `TelecomManager.placeCall` (with `ACTION_CALL` / `ACTION_DIAL` fallback) in both `ZaraTamilCommandEngine` and `AppSystemIntentBridge` so Background Activity Launch restrictions never silently drop calls.
-            - **Better Tamil & Mixed Tanglish Understanding**: Removed `EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE` on `ta-IN` so mixed English app/contact words (`ChatGPT`, `Call Amma`, `Hey Zara`) aren't garbled, and relaxed `PARTIAL_STABLE_MS` (`1250 ms`) & `COMPLETE_SILENCE` (`1050 ms`) so mid-sentence pauses aren't clipped.
-            - **Only "Hey Zara" Wake Word & Pre-Roll Pipe**: Removed all alternate wake phrases (`Okay Zara`, `Hey AURA`, bare `Zara`, etc.) so ONLY `"Hey Zara"` wakes Zara; added an 880 ms `VOICE_RECOGNITION` PCM pre-roll pipe (`EXTRA_AUDIO_SOURCE`) with automatic direct-quiet STT fallback so `"Hey"` is never clipped on wake.
+            #### 🚀 Fixes in v1.0.12:
+            - **Real Phone Calls Connect Unobstructed**: Added transparent 1-frame foreground `CallLauncherActivity` trampoline (`ACTION_CALL` / Dual-SIM chooser UI / `ACTION_DIAL`), minimized Zara's overlay (`onBeforeCall`) before dialing, and handed off via `VoiceLoop.After.CALL_HANDOFF` so outgoing calls connect cleanly without overlay or audio-focus interference.
+            - **Exact-Name-First Contact Matching & Top Selection Card (`QuestionCardOverlay`)**: `"Call Amma"` now dials exact `"Amma"` immediately without listing `"Hari Amma"` or `"Frd Amma"`; `"Call Hari Amma"` dials `"Hari Amma"` directly; colloquial fillers & honorifics (`Amma ku call panna`, `Monisha sister ku...`) resolve cleanly; genuine duplicates display interactive top QuestionCard chips selectable by touch or voice (`AskUserBroker`).
+            - **Zero `"toi toi"` Standby Wake ("Hey Zara" Only)**: Eliminated continuous `SpeechRecognizer.startListening()` mic polling chimes (`armQuietDirectLoop`); standby uses completely silent `VOICE_RECOGNITION` + Silero VAD + 880ms pre-roll and checks ONLY `"Hey Zara"` (`ஹே ஜாரா`).
+            - **Accurate Tamil (பேச்சு வழக்கு) / English / Tanglish Understanding**: Added `AudioTranscriber` (Gemini native audio / Groq Whisper / OpenAI Whisper with safe contact-name vocabulary hints, zero phone numbers leaked) + 5-best offline `RecognizerEars` fallback so Indian/Tamil contact names (`Monisha`), colloquial Tamil, and Tanglish are recognized accurately.
           files: |
             artifacts/Zara-release.apk
