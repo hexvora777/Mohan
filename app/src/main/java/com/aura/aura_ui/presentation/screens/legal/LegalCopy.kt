@@ -19,7 +19,8 @@ Last updated: 2026-11-06  (DRAFT — pending legal review)
 
 Who we are
 Zara AI is an on-device voice assistant that can see your screen and perform
-actions for you when you ask it to. It is built and run by Mohanraj (Hexvora).
+actions for you when you ask it to. It is built and run by Mohanraj (Hexvora —
+AI Developer, Founder & Lead Architect of ZARA AI, Pudukkottai, Tamil Nadu, India, @Hexvora777).
 
 No Zara AI server ever receives your content
 There is no Zara AI-operated server that receives, stores, or processes your voice,

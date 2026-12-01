@@ -60,6 +60,8 @@ class LocalVoice(
 
     private val preRoll = ArrayDeque<ByteArray>()
     private val utterance = ByteArrayOutputStream()
+    private val streamText = StringBuilder()
+    @Volatile private var streamStarted = false
     @Volatile private var inSpeech = false
     @Volatile private var utteranceMs = 0
 
@@ -85,6 +87,12 @@ class LocalVoice(
                     listener = listener,
                     shouldContinue = { listening && !speaking && !closed },
                     lastSpokenEndedAtMs = { lastSpokenEndedAtMs },
+                    onNoiseTimeout = {
+                        if (!closed && listening) {
+                            listening = false
+                            listener.onIdleNoiseTimeout()
+                        }
+                    },
                     onFatalError = { listening = false },
                 ).also { it.start() }
             } else {
@@ -179,7 +187,42 @@ class LocalVoice(
         }
     }
 
+    override fun sayChunk(text: String, flush: Boolean) {
+        if (closed || text.isBlank()) return
+        if (flush) {
+            stopSpeaking()
+            speaking = true
+            speakingSinceMs = System.currentTimeMillis()
+            streamStarted = true
+            synchronized(streamText) { streamText.setLength(0) }
+            if (useMoonshine) CommAudio.enter(context)
+        } else if (!speaking) {
+            return
+        }
+        val combined = synchronized(streamText) {
+            if (streamText.isNotEmpty()) streamText.append(' ')
+            streamText.append(text.trim())
+            streamText.toString()
+        }
+        listener.onSpeaking(combined)
+        systemTts.speakChunk(text, voice.id, flush = flush)
+    }
+
+    override fun finishSayStream() {
+        if (closed || !speaking || !streamStarted) return
+        streamStarted = false
+        systemTts.finishChunkStream {
+            if (speaking) {
+                speaking = false
+                lastSpokenEndedAtMs = System.currentTimeMillis()
+                listener.onLevel(0f)
+                listener.onSpoken(true)
+            }
+        }
+    }
+
     override fun stopSpeaking() {
+        streamStarted = false
         if (!speaking) return
         speaking = false
         lastSpokenEndedAtMs = System.currentTimeMillis()
@@ -216,12 +259,29 @@ private class RecognizerEars(
     private val listener: VoiceIo.Listener,
     private val shouldContinue: () -> Boolean,
     private val lastSpokenEndedAtMs: () -> Long,
+    private val onNoiseTimeout: () -> Unit,
     private val onFatalError: () -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var sr: SpeechRecognizer? = null
     @Volatile private var stopped = false
     private var retryCount = 0
+    private var consecutiveNoMatch = 0
+    private var latestPartial = ""
+    private var heardSpeechInTurn = false
+    private var partialFlushed = false
+    private var partialFlushRunnable: Runnable? = null
+    private var noiseWatchdogRunnable: Runnable? = null
+
+    private fun clearTurnTimers() {
+        partialFlushRunnable?.let { main.removeCallbacks(it) }
+        noiseWatchdogRunnable?.let { main.removeCallbacks(it) }
+        partialFlushRunnable = null
+        noiseWatchdogRunnable = null
+        partialFlushed = false
+        latestPartial = ""
+        heardSpeechInTurn = false
+    }
 
     fun start() = main.post {
         if (stopped || !shouldContinue()) return@post
@@ -232,6 +292,7 @@ private class RecognizerEars(
             scheduleRestart(SPEAKER_TAIL_SETTLE_MS - sinceSpoken)
             return@post
         }
+        clearTurnTimers()
         sr?.let { runCatching { it.cancel(); it.destroy() } }
         sr = null
 
@@ -244,18 +305,47 @@ private class RecognizerEars(
         r.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 retryCount = 0
+                noiseWatchdogRunnable?.let { main.removeCallbacks(it) }
+                val watchdog = Runnable {
+                    if (!stopped && !heardSpeechInTurn && latestPartial.isBlank()) {
+                        Log.i("RecognizerEars", "No human speech within ${MAX_NO_SPEECH_TURN_MS}ms — entering standby")
+                        clearTurnTimers()
+                        runCatching { r.cancel() }
+                        onNoiseTimeout()
+                    }
+                }
+                noiseWatchdogRunnable = watchdog
+                main.postDelayed(watchdog, MAX_NO_SPEECH_TURN_MS)
             }
-            override fun onBeginningOfSpeech() = listener.onUserSpeech(true)
+            override fun onBeginningOfSpeech() {
+                heardSpeechInTurn = true
+                noiseWatchdogRunnable?.let { main.removeCallbacks(it) }
+                listener.onUserSpeech(true)
+            }
             override fun onRmsChanged(rmsdB: Float) = listener.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() = listener.onUserSpeech(false)
             override fun onError(error: Int) {
                 listener.onLevel(0f)
+                val hadSpeech = heardSpeechInTurn || latestPartial.isNotBlank()
+                clearTurnTimers()
                 if (stopped) return
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                    -> scheduleRestart(220L)
+                    -> {
+                        if (!hadSpeech) {
+                            consecutiveNoMatch++
+                            if (consecutiveNoMatch >= MAX_CONSECUTIVE_NO_MATCH) {
+                                Log.i("RecognizerEars", "Ambient noise without human speech ($consecutiveNoMatch cycles) — entering standby")
+                                onNoiseTimeout()
+                                return
+                            }
+                        } else {
+                            consecutiveNoMatch = 0
+                        }
+                        scheduleRestart(180L)
+                    }
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                     SpeechRecognizer.ERROR_CLIENT,
                     SpeechRecognizer.ERROR_AUDIO,
@@ -279,17 +369,39 @@ private class RecognizerEars(
             }
             override fun onResults(results: Bundle?) {
                 listener.onLevel(0f)
+                clearTurnTimers()
                 if (stopped) return
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
                 if (!text.isNullOrBlank()) {
+                    consecutiveNoMatch = 0
                     listener.onHeard(text)
                 } else {
-                    scheduleRestart(220L)
+                    consecutiveNoMatch++
+                    if (consecutiveNoMatch >= MAX_CONSECUTIVE_NO_MATCH) {
+                        onNoiseTimeout()
+                    } else {
+                        scheduleRestart(180L)
+                    }
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {
-                partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    ?.let(listener::onHearing)
+                val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: return
+                listener.onHearing(p)
+                if (p.length >= 2 && p != latestPartial) {
+                    latestPartial = p
+                    heardSpeechInTurn = true
+                    consecutiveNoMatch = 0
+                    noiseWatchdogRunnable?.let { main.removeCallbacks(it) }
+                    partialFlushRunnable?.let { main.removeCallbacks(it) }
+                    val flush = Runnable {
+                        if (!stopped && !partialFlushed && latestPartial == p) {
+                            partialFlushed = true
+                            runCatching { r.stopListening() }
+                        }
+                    }
+                    partialFlushRunnable = flush
+                    main.postDelayed(flush, PARTIAL_STABLE_MS)
+                }
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
@@ -301,9 +413,9 @@ private class RecognizerEars(
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 650L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 350L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
                 .putExtra(RecognizerIntent.EXTRA_MASK_OFFENSIVE_WORDS, false)
                 .apply {
                     if (useTamilStt) {
@@ -326,6 +438,7 @@ private class RecognizerEars(
 
     fun stop() {
         stopped = true
+        clearTurnTimers()
         main.removeCallbacksAndMessages(null)
         main.post {
             sr?.let { runCatching { it.cancel(); it.destroy() } }
@@ -334,6 +447,9 @@ private class RecognizerEars(
     }
 
     private companion object {
-        const val SPEAKER_TAIL_SETTLE_MS = 550L
+        const val SPEAKER_TAIL_SETTLE_MS = 280L
+        const val PARTIAL_STABLE_MS = 650L
+        const val MAX_NO_SPEECH_TURN_MS = 8_500L
+        const val MAX_CONSECUTIVE_NO_MATCH = 3
     }
 }

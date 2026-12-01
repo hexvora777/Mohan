@@ -15,8 +15,9 @@ object SpeechDetectorFactory {
         neuralScorerProvider: (Context?) -> FrameScorer = {
             SileroVadScorer(requireNotNull(it) { "context required for neural VAD" })
         },
+        config: SegmenterConfig = SegmenterConfig(),
     ): SpeechSegmenter = try {
-        SpeechSegmenter(neuralScorerProvider(context), SegmenterConfig())
+        SpeechSegmenter(neuralScorerProvider(context), config)
     } catch (t: Throwable) {
         Log.w(TAG, "Neural VAD unavailable (${t.message}) — falling back to energy VAD")
         SpeechSegmenter(EnergyScorer(), EnergyScorer.LEGACY_CONFIG)

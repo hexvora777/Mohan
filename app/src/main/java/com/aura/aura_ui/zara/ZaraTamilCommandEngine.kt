@@ -26,11 +26,17 @@ import com.aura.aura_ui.agentcore.ToolOrigin
 import com.aura.aura_ui.agentcore.ToolRisk
 import com.aura.aura_ui.agentcore.ToolSpec
 import com.aura.aura_ui.services.startActivityAsAura
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.regex.Pattern
 
@@ -64,8 +70,18 @@ object ZaraTamilCommandEngine {
         val lower = clean.lowercase(Locale.ROOT)
         val tamil = ZaraConfigStore.prefersTamil(context)
 
-        // 0. Creator & Identity ("Unna yaaru create pannanga?", "Who created you?")
+        // 0. Creator & Identity ("Unna yaaru create pannanga?", "Who created you?", "Mohanraj bio")
         tryCreatorIdentityQuestion(lower, tamil)?.let { msg ->
+            return DirectResult(handled = true, replyText = msg, summaryTitle = "Zara AI")
+        }
+
+        // 0b. Instant offline Time / Date / Day replies (<1 ms latency)
+        tryTimeDateReply(lower, tamil)?.let { msg ->
+            return DirectResult(handled = true, replyText = msg, summaryTitle = "Time / Date")
+        }
+
+        // 0c. Instant offline short greetings / gratitude
+        tryGreetingOrThanks(clean, lower, tamil)?.let { msg ->
             return DirectResult(handled = true, replyText = msg, summaryTitle = "Zara AI")
         }
 
@@ -243,7 +259,30 @@ object ZaraTamilCommandEngine {
             }
         }
 
-        return listOf(flashlightTool, volumeTool, deviceStatusTool, youtubeTool, whatsappTool)
+        val callTool = NativeTool(
+            spec(
+                ToolDescriptor(
+                    name = "zara_call_contact",
+                    description = "Place a direct phone call (ACTION_CALL when permitted, else pre-filled dialer) to a contact name, Tamil relation (Amma/Appa), or phone number.",
+                    requiredParameters = listOf(
+                        ToolParameterDescriptor("target", "Contact name, relation, or phone number", ToolParameterType.String),
+                    ),
+                    optionalParameters = emptyList(),
+                ),
+                risk = ToolRisk.ACT,
+            ),
+        ) { args, _ ->
+            val target = args.str("target")
+            if (target.isBlank()) {
+                SourceResult("Contact name or number is required.", isError = true)
+            } else {
+                val tamil = ZaraConfigStore.prefersTamil(app)
+                val resolved = resolveCallNumberAsync(app, target)
+                SourceResult(placePhoneCall(app, target, resolved, tamil))
+            }
+        }
+
+        return listOf(flashlightTool, volumeTool, deviceStatusTool, youtubeTool, whatsappTool, callTool)
     }
 
     private fun toggleFlashlight(context: Context, on: Boolean, tamil: Boolean): String {
@@ -357,36 +396,90 @@ object ZaraTamilCommandEngine {
     }
 
     private fun tryQuickCall(context: Context, clean: String, lower: String, tamil: Boolean): String? {
-        if (!lower.containsAny("call", "dial", "அழை", "கூப்பிடு")) return null
-        if (lower.containsAny("missed call", "whatsapp", "reminder", "history")) return null
+        if (!lower.containsAny("call", "dial", "phone", "ring", "கால்", "போன்", "அழை", "கூப்பிடு", "பேசு", "பேசணும்")) {
+            return null
+        }
+        if (lower.containsAny("missed call", "whatsapp", "reminder", "history", "log", "வந்த கால்")) return null
 
         val digits = clean.filter { it.isDigit() || it == '+' }
-        var targetNumber: String? = digits.takeIf { it.length >= 7 }
-        var displayLabel = targetNumber
-
-        if (targetNumber == null) {
-            var candidate = clean
-                .replace(Regex("(?i)\\b(hey\\s+zara|zara|call|dial|phone|number|pannu|pannunga|to)\\b"), " ")
-                .replace(Regex("அழை|கூப்பிடு|பண்ணு|போன்"), " ")
-                .trim()
-            for (suffix in listOf("-ukku", "ukku", "-kku", "kku", "-ku", "ku", "க்கு", "கு")) {
-                if (candidate.endsWith(suffix, ignoreCase = true) && candidate.length > suffix.length + 1) {
-                    candidate = candidate.substring(0, candidate.length - suffix.length).trim()
-                    break
-                }
-            }
-            if (candidate.length < 2) return null
-            val resolved = resolveContactNumber(context, candidate) ?: return null
-            targetNumber = resolved.second
-            displayLabel = resolved.first
+        val directDigits = digits.takeIf { it.count(Char::isDigit) >= 7 }
+        if (directDigits != null) {
+            return placePhoneCall(context, directDigits, directDigits to directDigits, tamil)
         }
 
+        val candidate = extractCallTargetCandidate(clean) ?: return null
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return if (tamil) {
+                "காண்டாக்ட்ஸ் அனுமதி (Contacts permission) இல்லாததால் $candidate-க்கு கால் செய்ய முடியவில்லை. Settings → Permissions Health சென்று Contacts அனுமதி கொடுங்கள்."
+            } else {
+                "Contacts permission is needed to find $candidate. Please enable it in Settings → Permissions Health."
+            }
+        }
+        val resolved = resolveContactNumber(context, candidate)
+        if (resolved == null) {
+            return if (tamil) {
+                "'$candidate' என்ற பெயரில் காண்டாக்ட் எதுவும் கிடைக்கவில்லை. சரியான பெயர் அல்லது போன் நம்பரைச் சொல்லுங்கள்."
+            } else {
+                "I couldn't find a contact matching '$candidate'. Please try the exact name or phone number."
+            }
+        }
+        return placePhoneCall(context, candidate, resolved, tamil)
+    }
+
+    private suspend fun resolveCallNumberAsync(context: Context, rawTarget: String): Pair<String, String>? {
+        val digits = rawTarget.filter { it.isDigit() || it == '+' }
+        digits.takeIf { it.count(Char::isDigit) >= 7 }?.let { return it to it }
+        val candidate = extractCallTargetCandidate(rawTarget) ?: rawTarget.trim()
+        resolveContactNumber(context, candidate)?.let { return it }
+        return runCatching {
+            withContext(Dispatchers.IO) {
+                val res = com.aura.aura_ui.mcp.bridge.AppContactsBridge(context).resolveContact(candidate)
+                res.candidates.firstOrNull()?.let { it.displayName to it.phoneNumber }
+            }
+        }.getOrNull()
+    }
+
+    private fun placePhoneCall(
+        context: Context,
+        query: String,
+        resolved: Pair<String, String>?,
+        tamil: Boolean,
+    ): String {
+        if (resolved == null) {
+            return if (tamil) {
+                "'$query' என்ற பெயரில் காண்டாக்ட் கிடைக்கவில்லை."
+            } else {
+                "Could not find a contact matching '$query'."
+            }
+        }
+        val (displayLabel, targetNumber) = resolved
         val canCallDirect = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
-        val action = if (canCallDirect) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(action, Uri.parse("tel:${Uri.encode(targetNumber)}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivityAsAura(intent) }
-        return if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel."
+        val telUri = Uri.parse("tel:${Uri.encode(targetNumber)}")
+        if (canCallDirect) {
+            val started = runCatching {
+                context.startActivityAsAura(
+                    Intent(Intent.ACTION_CALL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.isSuccess
+            if (started) {
+                return if (tamil) "$displayLabel-க்கு கால் செய்கிறேன்." else "Calling $displayLabel."
+            }
+        }
+        val dialed = runCatching {
+            context.startActivityAsAura(
+                Intent(Intent.ACTION_DIAL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.isSuccess
+        return if (dialed) {
+            if (tamil) {
+                "$displayLabel நம்பரை டயலரில் திறந்துள்ளேன். நேரடியாக கால் செய்ய Settings → Permissions சென்று Phone calls அனுமதி கொடுங்கள்."
+            } else {
+                "Opened $displayLabel in the dialer. Grant Phone calls permission in Settings → Permissions to place calls directly."
+            }
+        } else {
+            if (tamil) "கால் செய்ய முடியவில்லை." else "Could not place the call."
+        }
     }
 
     private fun openWhatsAppChat(context: Context, recipient: String, message: String, tamil: Boolean): String {
@@ -455,14 +548,49 @@ object ZaraTamilCommandEngine {
         "open", "launch", "start", "run", "திற", "ஓபன்", "திறக்க", "ஆன்",
     )
 
+    val CREATOR_FULL_BIO = """
+        THE CREATOR BEHIND ZARA AI
+
+        MOHANRAJ
+        AI Developer | Independent Creator | Technology Innovator
+        Pudukkottai, Tamil Nadu, India
+
+        "Rooted in Tamil Heritage. Driven by Innovation. Built for the Future."
+
+        I am Mohanraj, a Computer Science and Engineering graduate and independent technology developer from Pudukkottai, Tamil Nadu, India.
+
+        Proud of my Tamil roots and inspired by the endless possibilities of technology, I believe that great innovations can emerge from anywhere in the world.
+
+        My passion lies in Artificial Intelligence, intelligent automation, Android development, and next-generation digital experiences.
+
+        As the creator and lead architect of ZARA AI, I aim to build an intelligent personal assistant that brings together voice technology, AI intelligence, automation, and seamless human interaction.
+
+        I don't believe innovation belongs to a particular city, country, or technology hub. It begins with curiosity, grows through dedication, and becomes reality through creation.
+
+        I carry the identity of my homeland while building technology with a global vision.
+
+        My Roots: Pudukkottai, Tamil Nadu.
+        My Language: Tamil.
+        My Vision: Innovation Without Boundaries.
+
+        MY SIGNATURE
+        "From Tamil soil to a world of possibilities. My journey, my vision, my creation."
+
+        MOHANRAJ
+        Founder & Lead Architect – ZARA AI
+        GitHub: @Hexvora777
+
+        தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.
+    """.trimIndent()
+
     /**
-     * Creator identity responder so asking who created/built Zara AI always answers cleanly
-     * in Tamil (even offline or on any backend model).
+     * Creator identity responder so asking who created/built Zara AI or asking about Mohanraj
+     * always answers proudly in Tamil (even offline or on any backend model).
      */
     internal fun tryCreatorIdentityQuestion(lower: String, tamil: Boolean): String? {
         val asksCreator = lower.containsAny(
             "who created", "who made", "who built", "who developed", "who designed",
-            "your creator", "your developer", "your maker", "your founder",
+            "your creator", "your developer", "your maker", "your founder", "creator behind",
             "yaaru create", "yaru create", "yaar create", "yaaru build", "yaru build",
             "yaaru make", "yaru make", "create pannathu", "create pannanga", "create panna",
             "create panni", "pannathu yaaru", "pannathu yaru", "pannanga yaaru", "pannanga yaru",
@@ -470,12 +598,63 @@ object ZaraTamilCommandEngine {
             "uruvakiyathu", "uruvakkina", "uruvakina",
             "உருவாக்கினா", "உருவாக்கினார்", "உருவாக்கியது", "உன்னை யார்", "உன்னை யாரு",
             "செய்தது யார்", "கிரியேட்டர்", "டெவலப்பர்",
+            "about mohanraj", "who is mohanraj", "mohanraj paththi", "mohanraj pathi",
+            "மோகன்ராஜ் பற்றி", "மோகன்ராஜ் யார்", "hexvora777",
         )
         if (!asksCreator) return null
+        val wantsDetailedBio = lower.containsAny(
+            "full", "detail", "details", "bio", "story", "profile", "about mohanraj",
+            "who is mohanraj", "paththi", "pathi", "பற்றி", "விவரம்", "முழு", "signature",
+        )
+        if (wantsDetailedBio) return CREATOR_FULL_BIO
         return if (tamil) {
-            "என்னை மோகன்ராஜ் (Hexvora) உருவாக்கினார். நான் உங்கள் தமிழ் மற்றும் Tanglish AI உதவியாளர் ஜாரா (Zara AI). சொல்லுங்க, என்ன உதவி செய்யட்டும்?"
+            "என்னை மோகன்ராஜ் (Hexvora) உருவாக்கினார்! அவர் தமிழ்நாடு, புதுக்கோட்டையைச் சேர்ந்த CSE பட்டதாரி, AI Developer மற்றும் ZARA AI-யின் Founder & Lead Architect (GitHub: @Hexvora777). 'தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.' முழு விவரத்தையும் Settings → About → The Creator (Mohanraj) பகுதியில் பார்க்கலாம்."
         } else {
-            "I was created and built by Mohanraj (Hexvora). I am Zara AI, your personal assistant."
+            "I was created by Mohanraj (Hexvora), a Computer Science and Engineering graduate, AI Developer, and Founder & Lead Architect of ZARA AI from Pudukkottai, Tamil Nadu, India (GitHub: @Hexvora777). 'From Tamil soil to a world of possibilities. My journey, my vision, my creation.'"
+        }
+    }
+
+    internal fun tryTimeDateReply(lower: String, tamil: Boolean): String? {
+        val asksTime = lower.containsAny(
+            "what time", "current time", "time now", "ippo time", "time enna", "mani enna",
+            "என்ன மணி", "மணி என்ன", "நேரம் என்ன", "இப்போ நேரம்",
+        ) && !lower.containsAny("alarm", "timer", "reminder", "அலாரம்")
+        if (asksTime) {
+            val now = LocalTime.now()
+            val formatted = now.format(DateTimeFormatter.ofPattern("h:mm a", Locale.US))
+            return if (tamil) "இப்போது நேரம் $formatted." else "The current time is $formatted."
+        }
+        val asksDate = lower.containsAny(
+            "what date", "today date", "today's date", "innaikku date", "innaikku enna date",
+            "what day is it", "today day", "இன்னைக்கு தேதி", "இன்று என்ன தேதி", "என்ன கிழமை",
+        ) && !lower.containsAny("calendar", "meeting", "schedule")
+        if (asksDate) {
+            val today = LocalDate.now()
+            val dateStr = today.format(DateTimeFormatter.ofPattern("dd MMMM yyyy", Locale.US))
+            val tamilDay = when (today.dayOfWeek) {
+                DayOfWeek.SUNDAY -> "ஞாயிற்றுக்கிழமை"
+                DayOfWeek.MONDAY -> "திங்கட்கிழமை"
+                DayOfWeek.TUESDAY -> "செவ்வாய்க்கிழமை"
+                DayOfWeek.WEDNESDAY -> "புதன்கிழமை"
+                DayOfWeek.THURSDAY -> "வியாழக்கிழமை"
+                DayOfWeek.FRIDAY -> "வெள்ளிக்கிழமை"
+                DayOfWeek.SATURDAY -> "சனிக்கிழமை"
+            }
+            return if (tamil) "இன்று $tamilDay, $dateStr." else "Today is ${today.dayOfWeek.name.lowercase().replaceFirstChar { it.uppercase() }}, $dateStr."
+        }
+        return null
+    }
+
+    internal fun tryGreetingOrThanks(clean: String, lower: String, tamil: Boolean): String? {
+        val trimmed = lower.replace(Regex("[.!?,\\s]+"), " ").trim()
+        return when (trimmed) {
+            "hi", "hello", "hey", "hey zara", "zara", "vanakkam", "வணக்கம்", "ஹாய்", "ஹலோ" ->
+                if (tamil) "வணக்கம்! நான் ஜாரா. சொல்லுங்க, என்ன உதவி செய்யட்டும்?" else "Hello! I'm Zara AI. How can I help you?"
+            "how are you", "epdi irukka", "eppadi irukka", "epdi irukinga", "எப்படி இருக்க", "எப்படி இருக்கீங்க" ->
+                if (tamil) "நான் ரொம்ப நன்றாக இருக்கிறேன்! உங்களுக்கு என்ன உதவி செய்யட்டும்?" else "I'm doing great! What can I help you with?"
+            "thanks", "thank you", "nandri", "நன்றி", "ரொம்ப நன்றி" ->
+                if (tamil) "பரவாயில்லை! எப்போது வேண்டுமானாலும் கூப்பிடுங்கள்." else "You're welcome! Let me know whenever you need help."
+            else -> null
         }
     }
 
@@ -580,31 +759,185 @@ object ZaraTamilCommandEngine {
         return if (tamil) "$label திறக்கப்பட்டது." else "Opened $label."
     }
 
+    private val TAMIL_CONTACT_ALIASES = mapOf(
+        "அம்மா" to listOf("Amma", "Mom", "Mother", "Mummy", "Ammi"),
+        "amma" to listOf("Amma", "Mom", "Mother", "Mummy"),
+        "அப்பா" to listOf("Appa", "Dad", "Father", "Daddy"),
+        "appa" to listOf("Appa", "Dad", "Father", "Daddy"),
+        "அண்ணா" to listOf("Anna", "Brother", "Bro"),
+        "அண்ணன்" to listOf("Annan", "Anna", "Brother", "Bro"),
+        "தம்பி" to listOf("Thambi", "Brother"),
+        "அக்கா" to listOf("Akka", "Sister", "Sis"),
+        "தங்கை" to listOf("Thangai", "Sister"),
+        "மாமா" to listOf("Mama", "Uncle"),
+        "அத்தை" to listOf("Athai", "Aunty", "Aunt"),
+        "தாத்தா" to listOf("Thatha", "Grandpa", "Grandfather"),
+        "பாட்டி" to listOf("Paati", "Grandma", "Grandmother"),
+    )
+
+    internal fun extractCallTargetCandidate(clean: String): String? {
+        var candidate = clean
+            .replace(Regex("(?i)\\b(hey\\s+zara|zara|call|dial|phone|ring|number|pannu|pannunga|podu|podunga|please|pls|to|a)\\b"), " ")
+            .replace(Regex("அழைக்கவும்|அழை|கூப்பிடு|பண்ணுங்க|பண்ணு|போடுங்க|போடு|செய்யுங்க|செய்|கால்|போன்|பேசணும்|பேசு|நம்பருக்கு|நம்பர்"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (candidate.endsWith("\u0BC1\u0B95\u0BCD\u0B95\u0BC1") && candidate.length > 5 &&
+            !candidate.endsWith("வுக்கு")
+        ) {
+            // Morphology: e.g. "மோகனுக்கு" -> strip "ுக்கு" and restore virama "்" -> "மோகன்"
+            candidate = candidate.dropLast(4) + "\u0BCD"
+        } else {
+            val suffixes = listOf(
+                "-vukku", "vukku", "-ukku", "ukku", "-kku", "kku", "-ku", "ku",
+                "-kitta", "kitta", "-oda", "oda",
+                "விற்கு", "வுக்கு", "ிற்கு", "உக்கு", "இக்கு", "க்கு", "கு", "கிட்ட", "உடன்",
+            )
+            for (suffix in suffixes) {
+                if (candidate.endsWith(suffix, ignoreCase = true) && candidate.length > suffix.length + 1) {
+                    candidate = candidate.substring(0, candidate.length - suffix.length).trim()
+                    break
+                }
+            }
+        }
+        candidate = candidate.trim('-', '_', ' ', ',', '.')
+        return candidate.takeIf { it.length >= 2 }
+    }
+
+    internal fun transliterateTamilToLatin(text: String): String {
+        val vowelIndep = mapOf(
+            'அ' to "a", 'ஆ' to "aa", 'இ' to "i", 'ஈ' to "ee",
+            'உ' to "u", 'ஊ' to "oo", 'எ' to "e", 'ஏ' to "e",
+            'ஐ' to "ai", 'ஒ' to "o", 'ஓ' to "o", 'ஔ' to "au", 'ஃ' to "h",
+        )
+        val consonants = mapOf(
+            'க' to "k", 'ங' to "ng", 'ச' to "s", 'ஞ' to "nj", 'ட' to "t",
+            'ண' to "n", 'த' to "th", 'ந' to "n", 'ப' to "p", 'ம' to "m",
+            'ய' to "y", 'ர' to "r", 'ல' to "l", 'வ' to "v", 'ழ' to "zh",
+            'ள' to "l", 'ற' to "r", 'ன' to "n", 'ஜ' to "j", 'ஷ' to "sh",
+            'ஸ' to "s", 'ஹ' to "h", 'ஶ' to "sh",
+        )
+        val vowelSigns = mapOf(
+            'ா' to "a", 'ி' to "i", 'ீ' to "ee", 'ு' to "u", 'ூ' to "oo",
+            'ெ' to "e", 'ே' to "e", 'ை' to "ai", 'ொ' to "o", 'ோ' to "o",
+            'ௌ' to "au", '்' to "",
+        )
+        val sb = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            val cons = consonants[ch]
+            if (cons != null) {
+                sb.append(cons)
+                val next = text.getOrNull(i + 1)
+                val sign = if (next != null) vowelSigns[next] else null
+                if (sign != null) {
+                    sb.append(sign)
+                    i += 2
+                } else {
+                    sb.append('a')
+                    i += 1
+                }
+            } else {
+                sb.append(vowelIndep[ch] ?: ch)
+                i += 1
+            }
+        }
+        return sb.toString().lowercase(Locale.ROOT)
+    }
+
+    private fun phoneticNorm(s: String): String = s.lowercase(Locale.ROOT)
+        .replace("ph", "f")
+        .replace("bh", "b")
+        .replace("dh", "d")
+        .replace("th", "t")
+        .replace("kh", "k")
+        .replace("gh", "g")
+        .replace("sh", "s")
+        .replace("zh", "l")
+        .replace("aa", "a")
+        .replace("ee", "i")
+        .replace("oo", "u")
+        .replace("k", "g") // Tamil intervocalic 'க' maps closely to 'g'/'h'
+        .replace(Regex("[^a-z0-9]"), "")
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
+    }
+
     private fun resolveContactNumber(context: Context, nameQuery: String): Pair<String, String>? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             return null
         }
+        val cleanQ = nameQuery.trim()
+        val transliterated = if (cleanQ.any { it in '\u0B80'..'\u0BFF' }) transliterateTamilToLatin(cleanQ) else ""
+        val aliasList = TAMIL_CONTACT_ALIASES[cleanQ.lowercase(Locale.ROOT)].orEmpty()
+        val searchTerms = (listOf(cleanQ, transliterated) + aliasList)
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .distinct()
+
         return runCatching {
             val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
             val proj = arrayOf(
                 ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                 ContactsContract.CommonDataKinds.Phone.NUMBER,
             )
-            context.contentResolver.query(
-                uri,
-                proj,
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                arrayOf("%$nameQuery%"),
-                null,
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val dName = cursor.getString(0).orEmpty()
-                    val num = cursor.getString(1).orEmpty()
-                    if (num.isNotBlank()) dName to num else null
-                } else {
-                    null
+            // Fast LIKE lookup across query, transliteration, and relation aliases.
+            for (term in searchTerms) {
+                context.contentResolver.query(
+                    uri,
+                    proj,
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                    arrayOf("%$term%"),
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val dName = cursor.getString(0).orEmpty()
+                        val num = cursor.getString(1).orEmpty()
+                        if (num.isNotBlank()) return@runCatching dName to num
+                    }
                 }
             }
+            // Fuzzy fallback scan for phonetic Tamil->English variations (e.g. "மோகன்" / "mokan" -> "Mohan").
+            val phoneticTerms = searchTerms.map(::phoneticNorm).filter { it.length >= 2 }
+            var bestScore = Int.MAX_VALUE
+            var bestPair: Pair<String, String>? = null
+            context.contentResolver.query(uri, proj, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val dName = cursor.getString(0).orEmpty().trim()
+                    val num = cursor.getString(1).orEmpty().trim()
+                    if (dName.isEmpty() || num.isEmpty()) continue
+                    val normFull = phoneticNorm(dName)
+                    val tokens = dName.lowercase(Locale.ROOT).split(Regex("[^\\p{L}\\p{N}]+")).map(::phoneticNorm).filter { it.isNotEmpty() }
+                    for (pq in phoneticTerms) {
+                        if (normFull == pq || tokens.any { it == pq || it.startsWith(pq) || pq.startsWith(it) }) {
+                            return@runCatching dName to num
+                        }
+                        val minTokDist = (listOf(normFull) + tokens).minOf { tok -> levenshtein(pq, tok) }
+                        val maxAllowed = (pq.length / 3).coerceAtLeast(1)
+                        if (minTokDist <= maxAllowed && minTokDist < bestScore) {
+                            bestScore = minTokDist
+                            bestPair = dName to num
+                        }
+                    }
+                }
+            }
+            bestPair
         }.getOrNull()
     }
 

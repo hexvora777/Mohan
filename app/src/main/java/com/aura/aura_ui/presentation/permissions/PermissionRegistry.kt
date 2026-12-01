@@ -119,6 +119,15 @@ object PermissionRegistry {
             isGranted = { it.has(Manifest.permission.READ_CONTACTS) },
         ),
         AuraPermission(
+            id = "phone_calls",
+            title = "Phone calls",
+            why = "Place phone calls directly when you ask Zara AI to call a contact or number.",
+            tier = 2,
+            kind = PermissionKind.RUNTIME,
+            runtimePermissions = listOf(Manifest.permission.CALL_PHONE),
+            isGranted = { it.has(Manifest.permission.CALL_PHONE) },
+        ),
+        AuraPermission(
             id = "files",
             title = "Photos, media & files",
             why = "Search and open your files when you ask (\"open the PDF I downloaded\").",

@@ -421,9 +421,23 @@ object SafetyGate {
         return call.tool.substringBefore("__") + ":" + connectorActions(call).map { it.uppercase() }.sorted().joinToString("+")
     }
 
-    /** A gesture on a button that commits the user is a commit, whatever the tool is called. */
-    internal fun effectiveRisk(call: ToolCallRequest): ToolRisk =
-        if (call.risk == ToolRisk.ACT && CommitLabels.isCommit(call.targetLabel)) ToolRisk.COMMIT else call.risk
+    /** A gesture on a button that commits the user is a commit — except sending prompts/queries in browsers & AI chat apps. */
+    internal fun effectiveRisk(call: ToolCallRequest): ToolRisk {
+        if (call.risk == ToolRisk.ACT && CommitLabels.isCommit(call.targetLabel)) {
+            if (isNonCommitSearchOrAiSend(call.appLabel, call.targetLabel)) return ToolRisk.ACT
+            return ToolRisk.COMMIT
+        }
+        return call.risk
+    }
+
+    private fun isNonCommitSearchOrAiSend(appLabel: String?, targetLabel: String?): Boolean {
+        val app = appLabel?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+        if (NON_COMMIT_SEARCH_OR_AI_APPS.none { app.contains(it) }) return false
+        val tokens = targetLabel?.trim()?.lowercase()?.split(Regex("[^a-z]+"))?.filter { it.isNotEmpty() }.orEmpty()
+        return tokens.isNotEmpty() &&
+            tokens.any { it == "send" || it == "submit" } &&
+            tokens.all { it in SEARCH_PROMPT_SAFE_TOKENS }
+    }
 
     /**
      * The card's title: what will happen, where. "Send in WhatsApp?", "Place order in Zomato?".
@@ -503,6 +517,15 @@ object SafetyGate {
     private val GRANTABLE = setOf(CommitKind.SEND, CommitKind.POST)
     private const val PHONE_TAIL = 10
     private const val MIN_DENY_DIGITS = 6
+
+    private val NON_COMMIT_SEARCH_OR_AI_APPS = setOf(
+        "chatgpt", "claude", "gemini", "perplexity", "copilot", "meta ai", "poe",
+        "chrome", "google", "firefox", "brave", "edge", "samsung internet", "safari",
+        "youtube", "maps", "google maps", "play store",
+    )
+    private val SEARCH_PROMPT_SAFE_TOKENS = setOf(
+        "send", "submit", "prompt", "query", "message", "search", "ask", "arrow", "button", "now",
+    )
 
     private val OPENS_SOMETHING = setOf("launch_app", "open_deeplink", "system_intent", "open_file", "notification_action")
 }

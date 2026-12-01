@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Security
@@ -170,6 +171,10 @@ fun MonoSettingsScreen(onOpen: (String) -> Unit, debug: Boolean = false) {
         AuraSection(title = "About") {
             val version = remember { appVersion(context) }
             AuraRow("Version", icon = Icons.Outlined.Info, value = version)
+            AuraDivider(ICON_INSET)
+            AuraRow("The Creator — Mohanraj", icon = Icons.Outlined.Person, value = "@Hexvora777", onClick = {
+                onOpen(AuraRoutes.SETTINGS_CREATOR)
+            })
             AuraDivider(ICON_INSET)
             AuraRow("Join the Discord", icon = Icons.Outlined.Forum, onClick = {
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DISCORD_INVITE)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }

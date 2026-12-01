@@ -132,6 +132,12 @@ class VoiceLoop(
             Log.w(TAG, message)
             _trouble.value = message
         }
+
+        override fun onIdleNoiseTimeout() {
+            scope.launch {
+                if (_phase.value == Phase.LISTENING && _hearing.value.isBlank()) quiet()
+            }
+        }
     }
 
     /**
@@ -210,6 +216,40 @@ class VoiceLoop(
         }
         ControlLockStore.shared.userWithAura = true
         voice.say(text)
+    }
+
+    /** Stream one sentence chunk of a conversational reply so TTS begins immediately. */
+    fun replyChunk(chunk: String, isFirst: Boolean, fullSoFar: String, then: After) {
+        val voice = io ?: return
+        if (chunk.isBlank()) return
+        after = then
+        lastSpokenText = fullSoFar
+        lastSpokenAtMs = System.currentTimeMillis()
+        if (isFirst) {
+            windowJob?.cancel()
+            idleJob?.cancel()
+            setPhase(Phase.SPEAKING, chunk.take(40))
+            if (voice.supportsBargeIn) {
+                if (!voice.listening) voice.listen(true)
+            } else {
+                if (voice.listening) voice.listen(false)
+            }
+            ControlLockStore.shared.userWithAura = true
+        }
+        voice.sayChunk(chunk, flush = isFirst)
+    }
+
+    /** Finish a streamed reply so follow-up listening resumes right after queued chunks complete. */
+    fun finishStreamReply(fullText: String, then: After) {
+        val voice = io ?: return
+        after = then
+        if (fullText.isBlank()) {
+            applyAfter(then)
+            return
+        }
+        lastSpokenText = fullText
+        lastSpokenAtMs = System.currentTimeMillis()
+        voice.finishSayStream()
     }
 
     /** A short line while the brain works ("On it"), only if nobody is talking. */

@@ -32,8 +32,51 @@ class MicStream(
     private val context: Context,
     private val scope: CoroutineScope,
     private val onChunk: (pcm: ByteArray, events: List<SpeechEvent>, level: Float) -> Unit,
+    private val segmenterConfig: com.aura.aura_ui.agent.voice.vad.SegmenterConfig =
+        com.aura.aura_ui.agent.voice.vad.SegmenterConfig(
+            startThreshold = 0.60f,
+            endThreshold = 0.42f,
+            minSpeechMs = 128,
+            silenceEndMs = 520,
+        ),
 ) {
-    private val segmenter by lazy { SpeechDetectorFactory.create(context) }
+    private val segmenter by lazy {
+        SpeechDetectorFactory.create(context, config = segmenterConfig)
+    }
+    @Volatile private var aec: AcousticEchoCanceler? = null
+    @Volatile private var ns: android.media.audiofx.NoiseSuppressor? = null
+    @Volatile private var agc: android.media.audiofx.AutomaticGainControl? = null
+    private var hpPrevIn = 0f
+    private var hpPrevOut = 0f
+
+    private fun releaseAudioEffects() {
+        runCatching { aec?.release() }
+        runCatching { ns?.release() }
+        runCatching { agc?.release() }
+        aec = null
+        ns = null
+        agc = null
+    }
+
+    /** Single-pole 90 Hz high-pass filter at 16 kHz to remove fan/AC/wind rumble before VAD. */
+    private fun highPassFilterPcmInPlace(buf: ByteArray, bytesRead: Int) {
+        val alpha = 0.965f
+        var prevIn = hpPrevIn
+        var prevOut = hpPrevOut
+        var i = 0
+        while (i + 1 < bytesRead) {
+            val sample = ((buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)).toShort().toFloat()
+            val y = alpha * (prevOut + sample - prevIn)
+            prevIn = sample
+            prevOut = y
+            val clamped = kotlin.math.round(y).toInt().coerceIn(-32768, 32767)
+            buf[i] = (clamped and 0xFF).toByte()
+            buf[i + 1] = ((clamped ushr 8) and 0xFF).toByte()
+            i += 2
+        }
+        hpPrevIn = prevIn
+        hpPrevOut = prevOut
+    }
     private var job: Job? = null
 
     @Volatile
@@ -56,7 +99,16 @@ class MicStream(
             record?.release()
             return
         }
-        if (AcousticEchoCanceler.isAvailable()) runCatching { AcousticEchoCanceler.create(record.audioSessionId)?.enabled = true }
+        releaseAudioEffects()
+        if (AcousticEchoCanceler.isAvailable()) runCatching {
+            aec = AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true }
+        }
+        if (android.media.audiofx.NoiseSuppressor.isAvailable()) runCatching {
+            ns = android.media.audiofx.NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true }
+        }
+        if (android.media.audiofx.AutomaticGainControl.isAvailable()) runCatching {
+            agc = android.media.audiofx.AutomaticGainControl.create(record.audioSessionId)?.apply { enabled = true }
+        }
         runCatching { record.startRecording() }.onFailure {
             Log.w(TAG, "startRecording failed: ${it.message}")
             record.release()
@@ -67,11 +119,18 @@ class MicStream(
         job = scope.launch(Dispatchers.IO) {
             val buf = ByteArray(chunkBytes)
             try {
-                while (isActive && running) {
-                    val n = record.read(buf, 0, buf.size)
-                    if (n <= 0) continue
-                    val events = segmenter.acceptPcm(buf, n)
-                    onChunk(buf.copyOf(n), events, level(buf, n))
+                hpPrevIn = 0f
+                hpPrevOut = 0f
+                try {
+                    while (isActive && running) {
+                        val n = record.read(buf, 0, buf.size)
+                        if (n <= 0) continue
+                        highPassFilterPcmInPlace(buf, n)
+                        val events = segmenter.acceptPcm(buf, n)
+                        onChunk(buf.copyOf(n), events, level(buf, n))
+                    }
+                } finally {
+                    releaseAudioEffects()
                 }
             } finally {
                 runCatching { record.stop() }

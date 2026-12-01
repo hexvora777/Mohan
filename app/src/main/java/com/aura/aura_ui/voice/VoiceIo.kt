@@ -32,6 +32,9 @@ interface VoiceIo {
 
         /** Something the person should know (no connection, model missing). The voice stays usable when it can. */
         fun onTrouble(message: String) {}
+
+        /** Prolonged ambient noise with no real speech detected — listener should return to standby. */
+        fun onIdleNoiseTimeout() {}
     }
 
     /** Connect or load. False when this voice cannot work now; [Listener.onTrouble] says why. */
@@ -47,6 +50,12 @@ interface VoiceIo {
 
     /** Speak [text]. A reply already playing is replaced. */
     fun say(text: String)
+
+    /** Queue a streamed sentence chunk; flush=true replaces current speech, flush=false appends cleanly. */
+    fun sayChunk(text: String, flush: Boolean) = say(text)
+
+    /** Signal end of a streamed chunk reply so [Listener.onSpoken] fires once all chunks finish. */
+    fun finishSayStream() {}
 
     fun stopSpeaking()
 

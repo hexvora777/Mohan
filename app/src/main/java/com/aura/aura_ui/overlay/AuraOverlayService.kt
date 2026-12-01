@@ -752,15 +752,83 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             }
         }
 
+        var userLogged = false
+        if (source == "voice" && com.aura.aura_ui.zara.VoiceFastBrain.isPureConversationalQuery(text)) {
+            val recentTurns = conversationViewModel.messages.value
+                .filter { !it.isPartial && it.text.isNotBlank() }
+                .takeLast(4)
+                .map { (if (it.isUser) "user" else "assistant") to it.text }
+            conversationViewModel.clearAgentOutputs()
+            conversationViewModel.clearAgentSteps()
+            conversationViewModel.addUserMessage(text)
+            userLogged = true
+            conversationViewModel.updatePhase(ConversationPhase.THINKING)
+            com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
+
+            val fastStartedAt = System.currentTimeMillis()
+            var streamedAny = false
+            val streamTts = voiceOn && !voiceLoop.usesLive
+            val fastReply = try {
+                com.aura.aura_ui.zara.VoiceFastBrain.streamReply(
+                    context = this@AuraOverlayService,
+                    userText = text,
+                    recentTurns = recentTurns,
+                    onChunk = { chunk, isFirst, fullSoFar ->
+                        if (streamTts) {
+                            streamedAny = true
+                            withContext(Dispatchers.Main) {
+                                if (isFirst) {
+                                    com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, "Zara AI")
+                                }
+                                voiceLoop.replyChunk(chunk, isFirst, fullSoFar, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
+                            }
+                        }
+                    },
+                )
+            } catch (ce: CancellationException) {
+                if (streamTts && streamedAny) {
+                    withContext(NonCancellable + Dispatchers.Main) { voiceLoop.stopSpeaking() }
+                }
+                withContext(NonCancellable) {
+                    com.aura.aura_ui.agent.AgentRunBridge.publishCancelled(text)
+                }
+                throw ce
+            }
+
+            if (fastReply != null) {
+                com.aura.aura_ui.telemetry.AuraAnalytics.agentTask(
+                    this, source, "done", 0, 0, System.currentTimeMillis() - fastStartedAt,
+                )
+                conversationViewModel.addAssistantMessage(fastReply)
+                com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(fastReply)
+                com.aura.aura_ui.agent.AgentRunBridge.publish(
+                    com.aura.aura_ui.agent.AgentRunBridge.Outcome(goal = text, reply = fastReply, error = null),
+                )
+                if (streamTts && streamedAny) {
+                    agentDriving = false
+                    hitlAwaitingInput = false
+                    if (_isMinimized.value) restoreOverlay() else setOverlayTouchable(true)
+                    voiceLoop.finishStreamReply(fastReply, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
+                } else {
+                    finishRun(fastReply, null)
+                }
+                return
+            } else if (streamTts && streamedAny) {
+                voiceLoop.stopSpeaking()
+            }
+        }
+
         lock.noteTaskStarted(text)
 
         val remember = harnessTaskText != text
         if (!remember) harnessTaskText = null
 
-        conversationViewModel.clearAgentOutputs()
-        conversationViewModel.clearAgentSteps()
-        conversationViewModel.addUserMessage(text)
-        conversationViewModel.updatePhase(ConversationPhase.THINKING)
+        if (!userLogged) {
+            conversationViewModel.clearAgentOutputs()
+            conversationViewModel.clearAgentSteps()
+            conversationViewModel.addUserMessage(text)
+            conversationViewModel.updatePhase(ConversationPhase.THINKING)
+        }
         com.aura.aura_ui.services.StepPill.resetTrail()
         com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
         // Kept so the run's outcome can be reported as an ERROR rather than as a reply that

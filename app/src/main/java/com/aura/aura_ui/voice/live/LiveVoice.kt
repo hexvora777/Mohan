@@ -88,6 +88,10 @@ class LiveVoice(
     private val heard = StringBuilder()
     @Volatile private var partial = ""
     private var settleJob: Job? = null
+    private var noiseIdleJob: Job? = null
+    private var maxSpeechJob: Job? = null
+    private val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_CHUNKS + 1)
+    @Volatile private var speechActive = false
     @Volatile private var speechEnded = false
 
     override suspend fun open(): Boolean {
@@ -202,13 +206,29 @@ class LiveVoice(
         if (!answering) listener.onLevel(level)
         for (e in events) when (e) {
             SpeechEvent.SpeechStart -> {
+                speechActive = true
                 speechEnded = false
                 settleJob?.cancel()
+                noiseIdleJob?.cancel()
+                armMaxSpeech()
                 listener.onUserSpeech(true)
                 // The person talking over AURA. Echo of AURA's own first syllable is ignored.
                 if (answering && System.currentTimeMillis() - playbackStartedAtMs > AEC_SETTLE_MS) cutReply()
+                if (listening) {
+                    val buffered = synchronized(preRoll) {
+                        val copy = preRoll.toList()
+                        preRoll.clear()
+                        copy
+                    }
+                    for (chunk in buffered) {
+                        ws?.send(LiveWire.audio(Base64.encodeToString(chunk, Base64.NO_WRAP)))
+                        sentAudio = true
+                    }
+                }
             }
             SpeechEvent.SpeechEnd -> {
+                speechActive = false
+                maxSpeechJob?.cancel()
                 listener.onUserSpeech(false)
                 speechEnded = true
                 // Hybrid detection: close the turn on the server now rather than after its own silence.
@@ -220,8 +240,42 @@ class LiveVoice(
             }
         }
         if (!listening) return
+        if (!speechActive) {
+            // Buffer a short pre-roll for attack syllables, without streaming ambient noise to Gemini Live.
+            synchronized(preRoll) {
+                preRoll.addLast(pcm)
+                while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
+            }
+            return
+        }
         ws?.send(LiveWire.audio(Base64.encodeToString(pcm, Base64.NO_WRAP)))
         sentAudio = true
+    }
+
+    private fun armMaxSpeech() {
+        maxSpeechJob?.cancel()
+        maxSpeechJob = scope.launch {
+            delay(MAX_SPEECH_MS)
+            if (speechActive && listening) {
+                Log.w(TAG, "Max speech duration reached in noisy env; closing turn")
+                speechActive = false
+                speechEnded = true
+                listener.onUserSpeech(false)
+                ws?.send(LiveWire.audioStreamEnd())
+                armSettle()
+            }
+        }
+    }
+
+    private fun armNoiseIdle() {
+        noiseIdleJob?.cancel()
+        noiseIdleJob = scope.launch {
+            delay(NOISE_IDLE_TIMEOUT_MS)
+            if (listening && !speechActive && !answering && !closed) {
+                Log.i(TAG, "No human speech within ${NOISE_IDLE_TIMEOUT_MS}ms; entering standby")
+                listener.onIdleNoiseTimeout()
+            }
+        }
     }
 
     /** Finalize the utterance once transcripts have stopped arriving. */
@@ -243,9 +297,17 @@ class LiveVoice(
         if (closed || on == listening) return
         listening = on
         if (on) {
+            speechActive = false
+            speechEnded = false
+            synchronized(preRoll) { preRoll.clear() }
             CommAudio.enter(context)
             mic.start()
+            armNoiseIdle()
         } else {
+            noiseIdleJob?.cancel()
+            maxSpeechJob?.cancel()
+            speechActive = false
+            synchronized(preRoll) { preRoll.clear() }
             mic.stop()
             settleJob?.cancel()
             synchronized(heard) { heard.setLength(0) }
@@ -364,6 +426,8 @@ class LiveVoice(
         generation.incrementAndGet()
         listening = false
         mic.stop()
+        noiseIdleJob?.cancel()
+        maxSpeechJob?.cancel()
         settleJob?.cancel()
         sayWatchdog?.cancel()
         if (answering) cutReply(notify = false)
@@ -375,8 +439,11 @@ class LiveVoice(
     private companion object {
         const val TAG = "LiveVoice"
         const val SETUP_TIMEOUT_MS = 8_000L
-        const val SETTLE_MS = 550L
-        const val STREAM_END_DELAY_MS = 250L
+        const val SETTLE_MS = 280L
+        const val STREAM_END_DELAY_MS = 140L
+        const val PRE_ROLL_CHUNKS = 8
+        const val NOISE_IDLE_TIMEOUT_MS = 9_000L
+        const val MAX_SPEECH_MS = 12_000L
         const val SAY_TIMEOUT_MS = 8_000L
         const val AEC_SETTLE_MS = 500L
         const val POLL_MS = 15L

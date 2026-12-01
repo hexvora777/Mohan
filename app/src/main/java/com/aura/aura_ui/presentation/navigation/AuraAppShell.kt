@@ -156,6 +156,7 @@ object AuraRoutes {
     const val SETTINGS_PRIVACY = "settings/privacy"
     const val SETTINGS_TERMS = "settings/terms"
     const val SETTINGS_LICENSES = "settings/licenses"
+    const val SETTINGS_CREATOR = "settings/creator"
 
     /**
      * Debug-only eval cockpit. Registered behind `BuildConfig.DEBUG` below, so in a release build
@@ -322,6 +323,9 @@ fun AuraAppShell(
             }
             composable(AuraRoutes.SETTINGS_LICENSES) {
                 LicensesScreen(onNavigateBack = { navController.navigateUp() })
+            }
+            composable(AuraRoutes.SETTINGS_CREATOR) {
+                CreatorScreen(onNavigateBack = { navController.navigateUp() })
             }
             composable(AuraRoutes.SETTINGS_MCP_CENTER) {
                 McpCenterScreen(

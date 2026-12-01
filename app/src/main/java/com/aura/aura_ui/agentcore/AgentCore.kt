@@ -100,6 +100,10 @@ class AgentCore private constructor(private val app: Context) {
 
     /** What the user attached, read for the model ([AttachmentReader]). */
     private val files = AttachmentReader(app)
+    private val cachedDeeplinkCatalog: String by lazy {
+        runCatching { app.assets.open(AppDeepLinkBridge.CATALOG_ASSET).bufferedReader().use { it.readText() } }
+            .getOrDefault("")
+    }
     val telemetry = AgentTelemetry(File(root, "traces"), BuildConfig.VERSION_NAME, keepDays = { LogKeep.days(app) })
 
     /** Each app's map from earlier runs; see [AppMaps]. */
@@ -150,7 +154,12 @@ class AgentCore private constructor(private val app: Context) {
         broker = broker,
         targetLabel = phone::targetLabel,
         journal = telemetry.journal,
-        settings = { SafetySettings(approvalMode, deniedApps, deniedContacts) },
+        settings = {
+            val userRestricted = com.aura.aura_ui.mcp.AppRestrictedApps.get(app).entries.value
+                .flatMap { listOf(it.packageName, it.label) }
+                .filter { it.isNotBlank() }
+            SafetySettings(approvalMode, deniedApps + userRestricted, deniedContacts)
+        },
         appLabel = { AppDeviceBridge(app).run { foregroundPackage()?.takeIf { it != app.packageName }?.let(::appLabelFor) } },
         appFor = ::appFor,
         findTarget = phone::idsFor,
@@ -295,7 +304,10 @@ class AgentCore private constructor(private val app: Context) {
 
     val ambient = AmbientCoordinator(
         prefs = { TriagePrefs() },
-        isSensitivePackage = { SensitivePolicy.screenPackage(it) is SensitivePolicy.Decision.Block },
+        isSensitivePackage = { pkg ->
+            SensitivePolicy.screenPackage(pkg) is SensitivePolicy.Decision.Block ||
+                com.aura.aura_ui.mcp.AppRestrictedApps.get(app).isRestricted(pkg)
+        },
         notifyDigest = ::showDigest,
     )
 
@@ -528,8 +540,7 @@ class AgentCore private constructor(private val app: Context) {
         val target = runCatching { ResearchText.matchApp(request, TaskResearch.launcherApps(app)) }.getOrNull()
         val links = runCatching {
             target?.let {
-                val catalog = app.assets.open(AppDeepLinkBridge.CATALOG_ASSET).bufferedReader().use { it.readText() }
-                AppLinksPreamble.forApp(it.label, AppLinksPreamble.catalogEntries(catalog, it.packageName))
+                AppLinksPreamble.forApp(it.label, AppLinksPreamble.catalogEntries(cachedDeeplinkCatalog, it.packageName))
             }
         }.getOrNull()
         // Only a pointer: the map itself costs nothing until the agent asks for it.

@@ -298,4 +298,17 @@ class SafetyGateTest {
         val sms = ToolCallRequest("system_intent", ToolRisk.ACT, ToolOrigin.PHONE, """{"action":"sendto","data":"smsto:+919876543210"}""")
         assertTrue(SafetyGate.evaluate(sms, RunMode.FOREGROUND, TurnTaint(), s) is Verdict.Deny)
     }
+
+    @Test
+    fun `search and AI prompt sends in ChatGPT or Chrome are allowed while deletes or WhatsApp sends still ask`() {
+        val chatGptSend = call(ToolRisk.ACT, label = "Send prompt").copy(appLabel = "ChatGPT")
+        val chromeSubmit = call(ToolRisk.ACT, label = "Submit").copy(appLabel = "Chrome")
+        val chatGptDelete = call(ToolRisk.ACT, label = "Delete").copy(appLabel = "ChatGPT")
+        val whatsappSend = call(ToolRisk.ACT, label = "Send").copy(appLabel = "WhatsApp")
+
+        assertEquals(Verdict.Allow, verdict(chatGptSend))
+        assertEquals(Verdict.Allow, verdict(chromeSubmit))
+        assertTrue(verdict(chatGptDelete) is Verdict.Ask)
+        assertTrue(verdict(whatsappSend) is Verdict.Ask)
+    }
 }

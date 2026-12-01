@@ -27,8 +27,12 @@ class AuraTTSManager(context: Context) {
 
     private val TAG = "AuraTTSManager"
     private var tts: TextToSpeech? = null
-    private var isReady = false
+    @Volatile private var isReady = false
     private val pendingCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    @Volatile private var cachedTamilVoice: Voice? = null
+    private val cachedVoiceById = ConcurrentHashMap<String, Voice>()
+    @Volatile private var streamToken: Long = 0L
+    private val streamSpoken = StringBuilder()
 
     // (locale, gender, index-within-gender) per edge-tts voice ID
     private data class VoiceProfile(val locale: Locale, val gender: String, val index: Int)
@@ -46,6 +50,8 @@ class AuraTTSManager(context: Context) {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 isReady = true
+                cachedTamilVoice = null
+                cachedVoiceById.clear()
                 applyAudioRouting()
                 if (com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) {
                     applyTamilVoice()
@@ -124,6 +130,75 @@ class AuraTTSManager(context: Context) {
         tts!!.speak(safeText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
     }
 
+    /**
+     * Queue a streamed sentence chunk onto Android TTS for instant first-sentence playback.
+     * Call [finishChunkStream] once the LLM stream terminates to receive playback completion.
+     */
+    fun speakChunk(
+        text: String,
+        voiceId: String,
+        flush: Boolean,
+        onStart: () -> Unit = {},
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val containsTamilScript = trimmed.any { it in '\u0B80'..'\u0BFF' }
+        val preferTamilLocale = containsTamilScript || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)
+        val safeText = if (preferTamilLocale && containsForeignIndicScript(trimmed)) {
+            Log.w(TAG, "Blocked non-Tamil Indic script from streamed TTS chunk")
+            "மன்னிக்கவும்."
+        } else {
+            trimmed
+        }
+        if (flush) {
+            streamToken = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
+            ) {
+                PiperSpeaker.stop()
+                tts?.stop()
+            }
+            PiperSpeaker.stop()
+            tts?.stop()
+            synchronized(streamSpoken) { streamSpoken.setLength(0) }
+            onStart()
+        }
+        val combined = synchronized(streamSpoken) {
+            if (streamSpoken.isNotEmpty()) streamSpoken.append(' ')
+            streamSpoken.append(safeText)
+            streamSpoken.toString()
+        }
+        com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(combined)
+        if (!isReady || tts == null) {
+            Log.w(TAG, "TTS not ready, skipping streamed chunk")
+            return
+        }
+        if (preferTamilLocale) applyTamilVoice() else applyVoice(voiceId)
+        val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        tts!!.speak(safeText, mode, null, "chunk-${UUID.randomUUID()}")
+    }
+
+    /** Enqueue an end-of-stream marker so [onComplete] runs strictly after all queued chunks finish. */
+    fun finishChunkStream(onComplete: () -> Unit) {
+        val tok = streamToken
+        streamToken = 0L
+        val releaseAndComplete: () -> Unit = {
+            if (tok != 0L) {
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(tok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
+            }
+            onComplete()
+        }
+        if (!isReady || tts == null) {
+            releaseAndComplete()
+            return
+        }
+        val markerId = "stream-end-${UUID.randomUUID()}"
+        pendingCallbacks[markerId] = releaseAndComplete
+        val status = tts!!.playSilentUtterance(5L, TextToSpeech.QUEUE_ADD, markerId)
+        if (status == TextToSpeech.ERROR) {
+            fireCallback(markerId)
+        }
+    }
+
     private fun containsForeignIndicScript(text: String): Boolean = text.any { ch ->
         // Devanagari (\u0900-\u097F), Bengali (\u0980-\u09FF), Gurmukhi (\u0A00-\u0A7F),
         // Gujarati (\u0A80-\u0AFF), Oriya (\u0B00-\u0B7F), Telugu (\u0C00-\u0C7F),
@@ -143,6 +218,12 @@ class AuraTTSManager(context: Context) {
 
     /** Stop any ongoing utterance and clear pending callbacks. */
     fun stop() {
+        val tok = streamToken
+        streamToken = 0L
+        if (tok != 0L) {
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.release(tok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
+        }
+        synchronized(streamSpoken) { streamSpoken.setLength(0) }
         PiperSpeaker.stop()
         tts?.stop()
         pendingCallbacks.clear()
@@ -154,11 +235,18 @@ class AuraTTSManager(context: Context) {
         tts?.shutdown()
         tts = null
         isReady = false
+        cachedTamilVoice = null
+        cachedVoiceById.clear()
     }
 
     // ─── Voice selection ──────────────────────────────────────────────────────
 
     private fun applyTamilVoice() {
+        val cached = cachedTamilVoice
+        if (cached != null) {
+            tts?.voice = cached
+            return
+        }
         val taLocale = Locale("ta", "IN")
         runCatching { tts?.setLanguage(taLocale) }
         val allVoices = tts?.voices
@@ -173,6 +261,7 @@ class AuraTTSManager(context: Context) {
             )
             ?.firstOrNull()
         if (chosen != null) {
+            cachedTamilVoice = chosen
             tts?.voice = chosen
             Log.d(TAG, "Tamil voice selected: ${chosen.name} (${chosen.locale}) quality=${chosen.quality}")
         } else {
@@ -182,6 +271,11 @@ class AuraTTSManager(context: Context) {
     }
 
     private fun applyVoice(voiceId: String) {
+        val cached = cachedVoiceById[voiceId]
+        if (cached != null) {
+            tts?.voice = cached
+            return
+        }
         val profile = voiceProfiles[voiceId] ?: VoiceProfile(Locale.US, "female", 0)
         val allVoices = tts?.voices
         if (allVoices.isNullOrEmpty()) {
@@ -213,6 +307,7 @@ class AuraTTSManager(context: Context) {
         val chosen = pool.getOrElse(profile.index) { pool.firstOrNull() }
 
         if (chosen != null) {
+            cachedVoiceById[voiceId] = chosen
             tts?.voice = chosen
             Log.d(TAG, "Voice: ${chosen.name} quality=${chosen.quality} for $voiceId")
         } else {
