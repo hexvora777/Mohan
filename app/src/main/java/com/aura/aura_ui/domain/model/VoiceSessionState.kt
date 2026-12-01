@@ -95,6 +95,6 @@ fun VoiceSessionState.getDisplayText(): String {
         is VoiceSessionState.Responding -> "Responding..."
         is VoiceSessionState.Error -> "Error: $error"
         is VoiceSessionState.Initializing -> "Initializing..."
-        is VoiceSessionState.Connecting -> "Connecting to AURA..."
+        is VoiceSessionState.Connecting -> "Connecting to Zara AI..."
     }
 }

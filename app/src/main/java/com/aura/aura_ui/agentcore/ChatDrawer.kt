@@ -71,7 +71,7 @@ fun ChatDrawer(
     Column(Modifier.fillMaxSize().background(aura.surfaceStrong).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             AuraMark(size = 26.dp)
-            Text("AURA", Modifier.padding(start = 10.dp).weight(1f), style = AuraType.title, color = aura.label)
+            Text("Zara AI", Modifier.padding(start = 10.dp).weight(1f), style = AuraType.title, color = aura.label)
         }
         LazyColumn(Modifier.weight(1f).padding(horizontal = 8.dp)) {
             item { NavRow("On-device agent", Icons.Outlined.Psychology) { go(AuraRoutes.AGENT) } }

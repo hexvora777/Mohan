@@ -191,7 +191,7 @@ fun McpCenterScreen(
                     NavRow(
                         icon = Icons.Filled.Block,
                         title = "Restricted Apps",
-                        subtitle = "Apps AURA declines to act in — banking, payments, auth",
+                        subtitle = "Apps Zara AI declines to act in — banking, payments, auth",
                         onClick = onOpenRestrictedApps,
                     )
                     HorizontalDivider(modifier = Modifier.padding(start = 56.dp))
@@ -362,7 +362,7 @@ private fun ServerCard(
                 )
                 CopyableCode(
                     text = "npm install -g aura-mcp-connect@latest",
-                    clipLabel = "AURA Install Command",
+                    clipLabel = "Zara AI Install Command",
                     cs = cs,
                 )
                 StepText("It takes about a minute — it downloads around 50 MB.", cs)
@@ -380,21 +380,21 @@ private fun ServerCard(
                 )
                 CopyableCode(
                     text = "aura-mcp pair ${health.webRtcPin.orEmpty()}",
-                    clipLabel = "AURA Pair Command",
+                    clipLabel = "Zara AI Pair Command",
                     cs = cs,
                     caption = "The PIN works once and changes after each pairing",
                 )
                 if (address != null) {
                     CopyableCode(
                         text = "aura-mcp pair ${health.webRtcPin.orEmpty()} --host=$address",
-                        clipLabel = "AURA Pair Command",
+                        clipLabel = "Zara AI Pair Command",
                         cs = cs,
                         caption = "If your computer can't find the phone, name its address",
                     )
                 }
 
                 Spacer(Modifier.height(8.dp))
-                StepLabel("STEP 3 · ADD AURA TO YOUR AI APP (ONE TIME)", cs)
+                StepLabel("STEP 3 · ADD ZARA AI TO YOUR AI APP (ONE TIME)", cs)
                 StepText(
                     "Open your AI app's MCP settings and paste this in " +
                         "(Claude Desktop: Settings → Developer → Edit Config). " +
@@ -410,11 +410,11 @@ private fun ServerCard(
                 """.trimIndent()
                 CopyableCode(
                     text = config,
-                    clipLabel = "AURA MCP Config",
+                    clipLabel = "Zara AI MCP Config",
                     cs = cs,
                 )
                 StepText(
-                    "Windows: if AURA doesn't show up in your app, change the aura line to " +
+                    "Windows: if Zara AI doesn't show up in your app, change the aura line to " +
                         "\"command\": \"cmd\", \"args\": [\"/c\", \"aura-mcp\"]",
                     cs,
                 )
@@ -422,7 +422,7 @@ private fun ServerCard(
                 // it after a reboot — so it's the advanced option, said plainly.
                 CopyableCode(
                     text = "http://127.0.0.1:4816/mcp",
-                    clipLabel = "AURA Daemon URL",
+                    clipLabel = "Zara AI Daemon URL",
                     cs = cs,
                     caption = "Advanced — connect by URL instead. Only works while " +
                         "`aura-mcp daemon` is running in a terminal; start it again " +
@@ -614,8 +614,8 @@ private fun KeepAliveCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text("Keep Alive", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    if (enabled) "Stays connected when you leave the AURA app."
-                    else "Turn on to stay connected when you leave the AURA app.",
+                    if (enabled) "Stays connected when you leave the Zara AI app."
+                    else "Turn on to stay connected when you leave the Zara AI app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -712,7 +712,7 @@ private fun AdbToolCard(cs: CapsuleScheme) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "To arm it every time your editor starts AURA instead, add this " +
+                "To arm it every time your editor starts Zara AI instead, add this " +
                     "to that client's MCP config for the aura server:",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -730,7 +730,7 @@ private fun AdbToolCard(cs: CapsuleScheme) {
                     "can't be armed, so stop it before starting the new one.\n\n" +
                     "Runs on your computer, not this phone. It uses your computer's own " +
                     "adb against a device already paired there over USB or Wireless " +
-                    "debugging — separate from AURA's PIN pairing. Because the phone " +
+                    "debugging — separate from Zara AI's PIN pairing. Because the phone " +
                     "is not in that path, this switch only shows these notes; the " +
                     "tool is armed on the computer.",
                 style = MaterialTheme.typography.bodySmall,

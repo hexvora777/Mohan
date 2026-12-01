@@ -197,7 +197,7 @@ fun attachmentTools(reader: AttachmentReader, threads: ThreadStore): List<Native
                 "No file named \"$name\" is attached in this chat. Attached: ${files.joinToString { it.displayName }.ifBlank { "none" }}.",
                 isError = true,
             )
-            chunk == null -> SourceResult("\"$name\" has no text AURA can read.", isError = true)
+            chunk == null -> SourceResult("\"$name\" has no text Zara AI can read.", isError = true)
             else -> SourceResult(
                 "Characters ${chunk.offset + 1} to ${chunk.end} of ${chunk.total ?: "more than ${chunk.end}"}:\n${chunk.text}" +
                     if (chunk.more) "" else "\n[end of file]",

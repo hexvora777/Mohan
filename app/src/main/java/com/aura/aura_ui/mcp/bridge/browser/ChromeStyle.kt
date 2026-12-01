@@ -149,7 +149,7 @@ internal object ChromeStyle {
         scaleType = ImageView.ScaleType.FIT_CENTER
         scaleX = 1.28f
         scaleY = 1.28f
-        contentDescription = "AURA"
+        contentDescription = "Zara AI"
         layoutParams = LinearLayout.LayoutParams(context.dp(sizeDp), context.dp(sizeDp))
     }
 

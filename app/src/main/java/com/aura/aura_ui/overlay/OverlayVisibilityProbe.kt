@@ -17,13 +17,13 @@ enum class OverlayVerdict(val isSuccess: Boolean, val userMessage: String) {
     /** The standard Android "Display over other apps" toggle is off. */
     PERMISSION_MISSING(
         false,
-        "AURA needs \"Display over other apps\" to show the assistant bubble.",
+        "Zara AI needs \"Display over other apps\" to show the assistant bubble.",
     ),
 
     /** WindowManager.addView() threw — bad token, bad type, or no window service. */
     ADD_FAILED(
         false,
-        "AURA couldn't attach the assistant bubble to the screen. Restarting the app usually fixes this.",
+        "Zara AI couldn't attach the assistant bubble to the screen. Restarting the app usually fixes this.",
     ),
 
     /**
@@ -32,14 +32,14 @@ enum class OverlayVerdict(val isSuccess: Boolean, val userMessage: String) {
      */
     OEM_SUPPRESSED(
         false,
-        "Your phone is blocking AURA's bubble with an extra manufacturer permission. " +
+        "Your phone is blocking Zara AI's bubble with an extra manufacturer permission. " +
             "One more toggle and it will appear.",
     ),
 
     /** Same signature on a device with no known vendor gate. Genuinely unexplained. */
     NOT_DRAWN(
         false,
-        "AURA's bubble was created but never appeared on screen. Try toggling " +
+        "Zara AI's bubble was created but never appeared on screen. Try toggling " +
             "\"Display over other apps\" off and on again.",
     ),
 

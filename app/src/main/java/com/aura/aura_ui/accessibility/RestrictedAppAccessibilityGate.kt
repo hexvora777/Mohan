@@ -179,7 +179,7 @@ object RestrictedAppAccessibilityGate {
                     "Accessibility auto-disabled",
                     NotificationManager.IMPORTANCE_HIGH,
                 ).apply {
-                    description = "Alerts you when AURA turns off its own accessibility for a restricted app"
+                    description = "Alerts you when Zara AI turns off its own accessibility for a restricted app"
                 },
             )
         }
@@ -193,12 +193,12 @@ object RestrictedAppAccessibilityGate {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("AURA's Accessibility turned off")
-            .setContentText("$appName is restricted — tap to re-enable AURA when you're done.")
+            .setContentTitle("Zara AI's Accessibility turned off")
+            .setContentText("$appName is restricted — tap to re-enable Zara AI when you're done.")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "$appName requires Accessibility to be off, so AURA turned itself off " +
-                        "automatically. AURA's gestures and voice automation won't work again " +
+                    "$appName requires Accessibility to be off, so Zara AI turned itself off " +
+                        "automatically. Zara AI's gestures and voice automation won't work again " +
                         "until you turn Accessibility back on — tap here when you're done.",
                 ),
             )

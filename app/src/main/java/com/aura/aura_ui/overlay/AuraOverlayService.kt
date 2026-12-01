@@ -722,7 +722,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         if (lock.isPausedByHuman) lock.resume()
 
         // Zara AI Fast-Path: instant execution for clear Tamil/Tanglish direct commands
-        // (Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
+        // (Creator Q&A, Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
         val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommand(this@AuraOverlayService, text)
         if (direct != null) {
             conversationViewModel.clearAgentOutputs()
@@ -733,6 +733,23 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(direct.replyText)
             finishRun(direct.replyText, null)
             return
+        }
+
+        // Guard against noisy voice transcriptions (e.g. "Morphe") accidentally triggering launch_app
+        // when the user never asked to open any app.
+        if (source == "voice") {
+            val unrequestedApp = com.aura.aura_ui.zara.ZaraTamilCommandEngine.findUnrequestedBareAppMatch(this@AuraOverlayService, text)
+            if (unrequestedApp != null) {
+                val confirmReply = if (com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(this@AuraOverlayService)) {
+                    "நீங்கள் '$unrequestedApp' ஆப்பைத் திறக்கச் சொன்னீர்களா? திறக்க '$unrequestedApp open pannu' என்று சொல்லுங்கள். இல்லை என்றால் வேறு என்ன செய்ய வேண்டும் என்று சொல்லுங்கள்."
+                } else {
+                    "Did you want to open $unrequestedApp? Say \"Open $unrequestedApp\" to launch it, or tell me what you need."
+                }
+                conversationViewModel.addUserMessage(text)
+                conversationViewModel.addAssistantMessage(confirmReply)
+                finishRun(confirmReply, null)
+                return
+            }
         }
 
         lock.noteTaskStarted(text)
@@ -1022,7 +1039,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 conversationViewModel.completeAgentStep(event.tool, "")
             is AgentStreamEvent.ToolFailed ->
                 conversationViewModel.failAgentStep(event.tool, event.error)
-            is AgentStreamEvent.Narration -> conversationViewModel.addAgentOutput("AURA", event.text)
+            is AgentStreamEvent.Narration -> conversationViewModel.addAgentOutput("Zara AI", event.text)
             is AgentStreamEvent.Plan -> conversationViewModel.addAgentOutput(
                 "Plan",
                 event.steps.mapIndexed { index, step -> (if (index < event.done) "✓ " else "○ ") + step }.joinToString("\n"),
@@ -1873,6 +1890,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         "VERIFIER"   -> "Confirming"
         "RESPONDER"  -> "Crafting"
         "AURA"       -> "Weaving"
+        "ZARA"       -> "Weaving"
         else         -> "Working"
     }
 
@@ -1994,7 +2012,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         )
 
         val indeterminate = stepTotal <= 0
-        val title = if (_workingGoal.isNotEmpty()) "AURA \u2014 $_workingGoal" else "AURA"
+        val title = if (_workingGoal.isNotEmpty()) "Zara AI \u2014 $_workingGoal" else "Zara AI"
 
         // The overlay's automation pill is live \u2014 the AssistantForegroundService
         // status chip yields (ChipVisibilityPolicy) so the notch shows ONE pill.
@@ -2133,7 +2151,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     @Suppress("NewApi")
     private fun promoteIfSupported(
         notification: Notification,
-        chipText: String = "AURA",
+        chipText: String = "Zara AI",
         max: Int = 0,
         progress: Int = 0,
         indeterminate: Boolean = false
@@ -2182,7 +2200,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
             // Build notification with direct API calls
             val builder = Notification.Builder(this, CHANNEL_ID_WORKING)
-                .setContentTitle(notification.extras.getString(Notification.EXTRA_TITLE) ?: "AURA")
+                .setContentTitle(notification.extras.getString(Notification.EXTRA_TITLE) ?: "Zara AI")
                 .setContentText(notification.extras.getString(Notification.EXTRA_TEXT) ?: "")
                 .setSmallIcon(R.drawable.ic_notification)
                 .setOngoing(true)

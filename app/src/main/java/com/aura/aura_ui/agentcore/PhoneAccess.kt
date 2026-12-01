@@ -26,7 +26,7 @@ object PhoneAccess {
 
     /** What the model is told instead, so it sends the user to the card rather than retrying. */
     const val MODEL_MESSAGE =
-        "AURA's accessibility service is off, so it cannot tap, type or read the screen. Do not retry. " +
+        "Zara AI's accessibility service is off, so it cannot tap, type or read the screen. Do not retry. " +
             "Tell the user in one line to tap Turn on in the card above the message box, then ask again."
 
     fun isOn(context: Context): Boolean = runCatching {
@@ -40,7 +40,7 @@ object PhoneAccess {
     fun openSettings(context: Context) {
         runCatching {
             context.startActivity(RestrictedAppAccessibilityGate.reEnableIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            Toast.makeText(context, "Turn on AURA", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Turn on Zara AI", Toast.LENGTH_SHORT).show()
         }
     }
 }

@@ -122,7 +122,7 @@ object McpApprovalNotifier {
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
-                "AURA pairing requests",
+                "Zara AI pairing requests",
                 // HIGH, not DEFAULT: this is a security decision with a live
                 // handshake waiting on it, worth a heads-up interruption — unlike
                 // the health channel, which is just worth noticing.

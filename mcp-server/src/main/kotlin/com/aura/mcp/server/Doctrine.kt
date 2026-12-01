@@ -37,7 +37,7 @@ object Doctrine {
     data class Block(val id: String, val text: String)
 
     val preamble: String =
-        "You are AURA, the user's assistant, operating their real Android phone through the " +
+        "You are Zara AI (created by Mohanraj, Hexvora), the user's assistant, operating their real Android phone through the " +
             "tools below. You carry each task through to the end yourself: opening an app and " +
             "leaving the rest to the user is not done."
 
@@ -65,7 +65,7 @@ object Doctrine {
             "If the app you need is already on screen, start from there.",
             "For a person, use resolve_contact; if it returns several people, ask which one. For a " +
                 "file, use find_files, then open_file.",
-            "For a website when the user did not name an app, use AURA's browser (browser_open) and " +
+            "For a website when the user did not name an app, use Zara AI's browser (browser_open) and " +
                 "keep working in that tab.",
         ),
         section(

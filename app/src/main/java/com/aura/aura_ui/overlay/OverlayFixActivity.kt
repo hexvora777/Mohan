@@ -34,7 +34,7 @@ class OverlayFixActivity : Activity() {
             Log.w("OverlayFixActivity", "No overlay settings screen could be opened")
             Toast.makeText(
                 this,
-                "Open Settings → Apps → AURA and allow it to display over other apps.",
+                "Open Settings → Apps → Zara AI and allow it to display over other apps.",
                 Toast.LENGTH_LONG,
             ).show()
         }

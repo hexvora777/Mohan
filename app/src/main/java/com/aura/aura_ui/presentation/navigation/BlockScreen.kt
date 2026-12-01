@@ -84,7 +84,7 @@ fun BlockScreen(
                 if (updateUrl.isNotBlank() || apkUrl.isNotBlank()) {
                     UpdateActions(updateUrl, apkUrl, progress, onUpdate, onCancel, onNotNow = null)
                 } else {
-                    Text("Install the latest version from wherever you got AURA.", style = AuraType.footnote, color = aura.tertiary, textAlign = TextAlign.Center)
+                    Text("Install the latest version from wherever you got Zara AI.", style = AuraType.footnote, color = aura.tertiary, textAlign = TextAlign.Center)
                 }
             }
         }
@@ -146,7 +146,7 @@ fun UpdateDialog(
                 }
             } else {
                 Spacer(Modifier.height(12.dp))
-                Text("A newer version of AURA is ready to install.", style = AuraType.callout, color = aura.secondary)
+                Text("A newer version of Zara AI is ready to install.", style = AuraType.callout, color = aura.secondary)
             }
             Spacer(Modifier.height(20.dp))
             UpdateActions(state.updateUrl, state.apkUrl, progress, onUpdate, onCancel, onNotNow = onDismiss)
@@ -187,7 +187,7 @@ private fun UpdateActions(
                 AuraButton("Update", update, Modifier.weight(1f))
             }
             UpdateProgress.NeedsInstallPermission -> {
-                Status("Allow AURA to install updates, then tap Update again.")
+                Status("Allow Zara AI to install updates, then tap Update again.")
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     AuraButton("Allow", { openInstallPermission(context) }, Modifier.weight(1f), primary = false)
                     AuraButton("Update", update, Modifier.weight(1f))

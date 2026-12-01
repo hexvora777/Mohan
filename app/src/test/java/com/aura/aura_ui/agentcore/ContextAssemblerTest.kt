@@ -125,7 +125,7 @@ class ContextAssemblerTest {
     @Test
     fun `the system prompt carries the profile and the toolset menu`() {
         val built = SystemPrompt.build(profile = "Name: Dinesh", toolsetMenu = "screen: tap, read_screen")
-        assertTrue(built.startsWith("You are AURA"))
+        assertTrue(built.startsWith("You are Zara AI"))
         assertTrue(built.contains("<user_profile>\nName: Dinesh\n</user_profile>"))
         assertTrue(built.contains("<toolsets>\nscreen: tap, read_screen\n</toolsets>"))
         assertFalse(SystemPrompt.build(null, "").contains("<user_profile>"))

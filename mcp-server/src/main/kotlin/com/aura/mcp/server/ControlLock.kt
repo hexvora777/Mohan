@@ -57,7 +57,7 @@ internal object ControlLock {
      * clients still see this string, and it must not send them into the same spiral.
      */
     private const val PAUSED_MESSAGE =
-        "The user has taken their phone back, so AURA has stepped aside. Do NOT retry this " +
+        "The user has taken their phone back, so Zara AI has stepped aside. Do NOT retry this " +
             "call and do not try another route — nothing will work until they hand control " +
             "back. Stop here; work resumes on its own when they are done."
 

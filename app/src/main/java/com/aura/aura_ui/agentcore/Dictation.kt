@@ -46,6 +46,8 @@ fun rememberDictation(onText: (String) -> Unit): Dictation {
     val scope = rememberCoroutineScope()
     val deliver by rememberUpdatedState(onText)
     val stt = remember { LocalSttController(context.applicationContext) }
+    val prefersTamil = remember { com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(context) }
+    val useMoonshine = !prefersTamil && stt.isModelReady()
     val dictation = remember { Dictation() }
     DisposableEffect(stt) { onDispose { stt.cancel() } }
 
@@ -74,19 +76,26 @@ fun rememberDictation(onText: (String) -> Unit): Dictation {
         }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startLocal() else toast("AURA needs the microphone to type by voice.")
+        if (granted) startLocal() else toast("Zara AI needs the microphone to type by voice.")
     }
 
     dictation.onToggle = {
         when {
             dictation.listening -> finish()
-            stt.isModelReady() && !stt.hasMicPermission() -> permission.launch(Manifest.permission.RECORD_AUDIO)
-            stt.isModelReady() -> startLocal()
+            useMoonshine && !stt.hasMicPermission() -> permission.launch(Manifest.permission.RECORD_AUDIO)
+            useMoonshine -> startLocal()
             else -> runCatching {
                 recognizer.launch(
                     Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                         .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true),
+                        .apply {
+                            if (prefersTamil) {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ta-IN")
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ta-IN")
+                            } else {
+                                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                            }
+                        },
                 )
             }.onFailure { toast("Voice typing is not available on this phone.") }
         }

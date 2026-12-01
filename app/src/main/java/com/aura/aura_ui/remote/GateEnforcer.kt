@@ -92,7 +92,7 @@ object GateEnforcer {
             )
         }.isSuccess
         if (!ok) {
-            val msg = RemoteGateManager.blockMessage() ?: "AURA is currently unavailable."
+            val msg = RemoteGateManager.blockMessage() ?: "Zara AI is currently unavailable."
             Handler(Looper.getMainLooper()).post {
                 Toast.makeText(context.applicationContext, msg, Toast.LENGTH_LONG).show()
             }
@@ -103,14 +103,14 @@ object GateEnforcer {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "AURA availability", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "Tells you when AURA needs an update or has been turned off."
+                NotificationChannel(CHANNEL_ID, "Zara AI availability", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Tells you when Zara AI needs an update or has been turned off."
                 },
             )
         }
         val state = RemoteGateManager.latestState
-        val title = if (state is GateState.VersionBlocked) "Update AURA to keep using it" else "AURA is turned off"
-        val body = state.blockMessageOrNull() ?: "AURA is currently unavailable."
+        val title = if (state is GateState.VersionBlocked) "Update Zara AI to keep using it" else "Zara AI is turned off"
+        val body = state.blockMessageOrNull() ?: "Zara AI is currently unavailable."
         val open = PendingIntent.getActivity(
             context,
             0,

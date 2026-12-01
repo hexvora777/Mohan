@@ -167,7 +167,7 @@ internal fun captureContent(capture: BrowserCapture) = buildList {
 private fun Server.registerBrowserHandoff(bridge: BrowserBridge, sessions: BrowserSessions) = scopedTool(
     name = "browser_handoff",
     description = "Hand the page to the user for a step only they can do — signing in, a one-time code, a " +
-        "CAPTCHA, choosing an address, paying. AURA's browser is never signed in, so do not retry " +
+        "CAPTCHA, choosing an address, paying. Zara AI's browser is never signed in, so do not retry " +
         "login forms, and never ask the user for a password. After handing off, the task is not " +
         "over: every following call must be browser_handoff with check=true until it returns " +
         "handed_off=false — then read the page and carry on.",
@@ -189,7 +189,7 @@ private fun Server.registerBrowserHandoff(bridge: BrowserBridge, sessions: Brows
         bridge.guarded(mode) { it.handoffState(mode) }
     } else {
         val prompt = args?.stringArg("prompt")?.trim().orEmpty()
-            .ifBlank { "AURA needs you to finish this step." }
+            .ifBlank { "Zara AI needs you to finish this step." }
         bridge.guarded(mode) { it.handoff(mode, prompt) }
     }
 
@@ -353,7 +353,7 @@ private fun Server.registerBrowserUpload(bridge: BrowserBridge, sessions: Browse
 
 private fun Server.registerBrowserOpen(bridge: BrowserBridge, sessions: BrowserSessions) = scopedTool(
     name = "browser_open",
-    description = "Open a web page in AURA's browser and get its text plus numbered elements (el_id) to act " +
+    description = "Open a web page in Zara AI's browser and get its text plus numbered elements (el_id) to act " +
         "on. For websites when the user did not name an app or a browser app. It reuses one tab: " +
         "keep working with browser_read, browser_find and browser_act; open a second tab with " +
         "browser_tabs only to compare pages. session scratch (default) is signed into nothing; if " +

@@ -306,7 +306,7 @@ private fun Server.registerClipboard(bridge: DeviceBridge) {
             "read" -> {
                 val text = bridge.readClipboard()
                     ?: return@scopedTool errorResult(
-                        "The clipboard is empty, holds something marked sensitive, or Android does not let AURA " +
+                        "The clipboard is empty, holds something marked sensitive, or Android does not let Zara AI " +
                             "read it from the background on this phone.",
                     )
                 // The same screen a write gets: a copied code, password or card must not leave the phone.

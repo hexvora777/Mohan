@@ -346,7 +346,7 @@ fun AuraHint(text: String, modifier: Modifier = Modifier) {
 fun AuraMark(modifier: Modifier = Modifier, size: Dp = 24.dp, tint: Color = LocalAura.current.label) {
     Image(
         painter = painterResource(R.drawable.aura_mark),
-        contentDescription = "AURA",
+        contentDescription = "Zara AI",
         modifier = modifier.size(size),
         colorFilter = ColorFilter.tint(tint),
     )

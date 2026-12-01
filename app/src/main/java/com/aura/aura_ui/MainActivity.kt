@@ -127,7 +127,7 @@ class MainActivity : FragmentActivity() {
                             
                             android.widget.Toast.makeText(
                                 this,
-                                "Screen capture enabled - AURA can now capture screenshots",
+                                "Screen capture enabled - Zara AI can now capture screenshots",
                                 android.widget.Toast.LENGTH_LONG,
                             ).show()
                         } else {
@@ -181,7 +181,7 @@ class MainActivity : FragmentActivity() {
                 
                 android.widget.Toast.makeText(
                     this,
-                    "Screen capture disabled. AURA will use UI-only mode (no screenshots).",
+                    "Screen capture disabled. Zara AI will use UI-only mode (no screenshots).",
                     android.widget.Toast.LENGTH_LONG,
                 ).show()
             }
@@ -435,13 +435,13 @@ class MainActivity : FragmentActivity() {
                         verticalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = "Unlock to talk to AURA",
+                            text = "Unlock to talk to Zara AI",
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = "AURA heard you. Unlock your phone and it will start listening.",
+                            text = "Zara AI heard you. Unlock your phone and it will start listening.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                             textAlign = TextAlign.Center
@@ -498,7 +498,7 @@ class MainActivity : FragmentActivity() {
     private fun fixFirstBrokenPermission() {
         when {
             !checkAccessibilityService() -> {
-                Toast.makeText(this, "Enable AURA in Accessibility settings", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Enable Zara AI in Accessibility settings", Toast.LENGTH_LONG).show()
                 try {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 } catch (e: Exception) {
@@ -675,7 +675,7 @@ class MainActivity : FragmentActivity() {
                 Log.w(TAG, "Accessibility service not enabled - cannot request screen capture")
                 android.widget.Toast.makeText(
                     this,
-                    "Please enable Accessibility Service first:\nSettings → Accessibility → AURA",
+                    "Please enable Accessibility Service first:\nSettings → Accessibility → Zara AI",
                     android.widget.Toast.LENGTH_LONG,
                 ).show()
 

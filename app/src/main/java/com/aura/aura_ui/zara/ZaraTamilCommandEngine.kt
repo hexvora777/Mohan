@@ -64,6 +64,11 @@ object ZaraTamilCommandEngine {
         val lower = clean.lowercase(Locale.ROOT)
         val tamil = ZaraConfigStore.prefersTamil(context)
 
+        // 0. Creator & Identity ("Unna yaaru create pannanga?", "Who created you?")
+        tryCreatorIdentityQuestion(lower, tamil)?.let { msg ->
+            return DirectResult(handled = true, replyText = msg, summaryTitle = "Zara AI")
+        }
+
         // 1. Flashlight / Torch
         if (lower.containsAny("torch", "flashlight", "flash light", "விளக்கு", "டார்ச்", "ஃப்ளாஷ்")) {
             val turnOff = lower.containsAny("off", "stop", "close", "disable", "ஆஃப்", "நிறுத்து", "அணை", "moodu")
@@ -440,23 +445,132 @@ object ZaraTamilCommandEngine {
         return if (tamil) "$hhmm-க்கு அலாரம் செட் செய்யப்பட்டது." else "Alarm set for $hhmm."
     }
 
+    private val NON_APP_FILLERS = setOf(
+        "app", "the", "this", "that", "one", "for", "and", "or", "in", "on", "to", "it",
+        "is", "me", "my", "we", "he", "she", "no", "ok", "okay", "hey", "zara", "aura",
+        "ஒரு", "இந்த", "அந்த", "ஆப்", "என்", "நான்", "நீ",
+    )
+
+    private val EXPLICIT_OPEN_VERBS = setOf(
+        "open", "launch", "start", "run", "திற", "ஓபன்", "திறக்க", "ஆன்",
+    )
+
+    /**
+     * Creator identity responder so asking who created/built Zara AI always answers cleanly
+     * in Tamil (even offline or on any backend model).
+     */
+    internal fun tryCreatorIdentityQuestion(lower: String, tamil: Boolean): String? {
+        val asksCreator = lower.containsAny(
+            "who created", "who made", "who built", "who developed", "who designed",
+            "your creator", "your developer", "your maker", "your founder",
+            "yaaru create", "yaru create", "yaar create", "yaaru build", "yaru build",
+            "yaaru make", "yaru make", "create pannathu", "create pannanga", "create panna",
+            "create panni", "pannathu yaaru", "pannathu yaru", "pannanga yaaru", "pannanga yaru",
+            "yaaru pannanga", "yaru pannanga", "yaaru senja", "yaru senja", "senjathu yaaru",
+            "uruvakiyathu", "uruvakkina", "uruvakina",
+            "உருவாக்கினா", "உருவாக்கினார்", "உருவாக்கியது", "உன்னை யார்", "உன்னை யாரு",
+            "செய்தது யார்", "கிரியேட்டர்", "டெவலப்பர்",
+        )
+        if (!asksCreator) return null
+        return if (tamil) {
+            "என்னை மோகன்ராஜ் (Hexvora) உருவாக்கினார். நான் உங்கள் தமிழ் மற்றும் Tanglish AI உதவியாளர் ஜாரா (Zara AI). சொல்லுங்க, என்ன உதவி செய்யட்டும்?"
+        } else {
+            "I was created and built by Mohanraj (Hexvora). I am Zara AI, your personal assistant."
+        }
+    }
+
+    /**
+     * Guard against spurious voice transcriptions (e.g., Android STT mishearing background noise
+     * or Tamil speech as "Morphe") accidentally triggering `launch_app` inside the LLM agent.
+     *
+     * Returns the matched installed app label if the voice utterance is an ambiguous bare app-name
+     * hallucination without an explicit open/action intent; null otherwise.
+     */
+    fun findUnrequestedBareAppMatch(context: Context, rawText: String): String? {
+        val clean = rawText.trim()
+        if (clean.isBlank()) return null
+        val lower = clean.lowercase(Locale.ROOT)
+        // If user explicitly asked to open/launch/use/search something, allow normal handling.
+        if (hasExplicitOpenVerb(lower)) return null
+        val words = lower.split(Regex("[\\s.,!?]+")).filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 3) return null
+
+        val hasActionIntent = lower.containsAny(
+            "call", "dial", "message", "whatsapp", "play", "song", "video", "alarm", "timer",
+            "battery", "storage", "torch", "flash", "volume", "wifi", "bluetooth", "weather",
+            "time", "date", "what", "who", "how", "why", "when", "where", "tell", "check",
+            "find", "search", "read", "send", "make", "set", "turn",
+            "பண்ணு", "போடு", "சொல்லு", "காட்டு", "என்ன", "எவ்வளவு", "யார்", "எங்கே", "எப்போது",
+        )
+        if (hasActionIntent) return null
+
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching { pm.queryIntentActivities(mainIntent, 0) }.getOrDefault(emptyList())
+
+        // Known STT phonetic hallucinations for "Morphe" or similar bare 1-2 word app-name hits.
+        if (isMorpheNoiseWords(words)) {
+            val morpheApp = apps.firstOrNull {
+                val label = it.loadLabel(pm).toString()
+                label.contains("morph", ignoreCase = true) ||
+                    it.activityInfo.packageName.contains("morph", ignoreCase = true)
+            }
+            return morpheApp?.loadLabel(pm)?.toString() ?: "Morphe"
+        }
+
+        // For any single bare word matching an installed launcher app (except Zara AI itself),
+        // avoid auto-opening unless user actually says "open".
+        if (words.size == 1 && words[0].length >= 3 && words[0] !in NON_APP_FILLERS) {
+            val bare = words[0]
+            val hit = apps.firstOrNull {
+                it.activityInfo.packageName != context.packageName &&
+                    it.loadLabel(pm).toString().trim().equals(bare, ignoreCase = true)
+            }
+            if (hit != null) {
+                return hit.loadLabel(pm).toString()
+            }
+        }
+        return null
+    }
+
+    internal fun isMorpheNoiseWords(words: List<String>): Boolean =
+        words.any {
+            it in setOf("morphe", "morph", "morf", "morfi", "morphi", "morfy", "morphy", "மோர்ஃப்", "மோர்ஃபே", "மார்பு", "மோர்ஃபி")
+        }
+
+    internal fun hasExplicitOpenVerb(lower: String): Boolean {
+        if (lower.contains("?")) return true
+        val words = lower.split(Regex("[\\s.,!?]+")).filter { it.isNotBlank() }
+        return words.any { it in EXPLICIT_OPEN_VERBS } ||
+            lower.containsAny("திற", "ஓபன்", "திறக்க")
+    }
+
     private fun tryOpenAppFromUtterance(context: Context, clean: String, lower: String, tamil: Boolean): String? {
-        val isOpen = lower.endsWith("open pannu") || lower.endsWith("open") ||
-            lower.startsWith("open ") || lower.contains("திற")
-        if (!isOpen || clean.split(" ").size > 5) return null
+        val isOpen = lower.endsWith("open pannu") || lower.endsWith("open pannunga") ||
+            lower.endsWith(" open") || lower.startsWith("open ") ||
+            lower.startsWith("launch ") || lower.contains("திற") || lower.contains("ஓபன்")
+        if (!isOpen || clean.split(Regex("\\s+")).size > 5) return null
 
         val targetName = clean
-            .replace(Regex("(?i)\\b(hey\\s+zara|zara|open|launch|start|pannu|pannunga|app)\\b"), " ")
+            .replace(Regex("(?i)\\b(hey\\s+zara|zara|open|launch|start|pannu|pannunga|app|please)\\b"), " ")
             .replace("திற", " ")
+            .replace("ஓபன்", " ")
+            .replace("பண்ணு", " ")
             .trim()
-        if (targetName.length < 2) return null
+        if (targetName.length < 3 || targetName.lowercase(Locale.ROOT) in NON_APP_FILLERS) return null
 
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, 0)
+        // Prefer exact match, then word/prefix match (>= 4 chars) — NEVER blind middle substring
+        // matching (e.g. "or" matching inside "Morphe").
         val match = apps.firstOrNull {
-            val label = it.loadLabel(pm).toString()
-            label.equals(targetName, ignoreCase = true) || label.contains(targetName, ignoreCase = true)
+            it.loadLabel(pm).toString().trim().equals(targetName, ignoreCase = true)
+        } ?: apps.firstOrNull {
+            val label = it.loadLabel(pm).toString().trim()
+            val labelWords = label.lowercase(Locale.ROOT).split(Regex("[^\\p{L}\\p{N}]+"))
+            labelWords.any { w -> w == targetName.lowercase(Locale.ROOT) } ||
+                (targetName.length >= 4 && label.startsWith(targetName, ignoreCase = true))
         } ?: return null
 
         val pkg = match.activityInfo.packageName

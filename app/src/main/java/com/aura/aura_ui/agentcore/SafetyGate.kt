@@ -170,7 +170,7 @@ object SafetyGate {
                 return Verdict.Deny("policy_blocked: private content was read this turn, so nothing may be sent out.")
             }
             return Verdict.Ask(
-                "AURA has read private content in this task. ${spoken(call.tool).replaceFirstChar { it.uppercase() }} sends text off this phone. Allow it for this task?",
+                "Zara AI has read private content in this task. ${spoken(call.tool).replaceFirstChar { it.uppercase() }} sends text off this phone. Allow it for this task?",
                 unlocksEgress = true,
             )
         }
@@ -192,10 +192,10 @@ object SafetyGate {
         val opener = call.tool in OPENS_SOMETHING
         settings.deniedApps.firstOrNull { app ->
             mentions(call.appLabel, app) || (opener && mentions(call.argsText, app))
-        }?.let { return "policy_blocked: the user does not let AURA use $it. Tell them you cannot do this there." }
+        }?.let { return "policy_blocked: the user does not let Zara AI use $it. Tell them you cannot do this there." }
         settings.deniedContacts.firstOrNull { who ->
             mentions(call.argsText, who) || (CommitLabels.isCommit(call.targetLabel) && mentions(call.screenTitle, who))
-        }?.let { return "policy_blocked: the user does not let AURA message $it. Tell them you cannot send this." }
+        }?.let { return "policy_blocked: the user does not let Zara AI message $it. Tell them you cannot send this." }
         return null
     }
 
@@ -431,7 +431,9 @@ object SafetyGate {
      */
     internal fun commitQuestion(call: ToolCallRequest): String {
         val label = call.targetLabel ?: return fallbackQuestion(call)
-        val app = call.appLabel?.takeIf { it.isNotBlank() && !it.equals("AURA", ignoreCase = true) }
+        val app = call.appLabel?.takeIf {
+            it.isNotBlank() && !it.equals("AURA", ignoreCase = true) && !it.equals("Zara AI", ignoreCase = true)
+        }
         val (verb, preposition) = when (CommitLabels.kind(label)) {
             CommitKind.SEND -> "Send" to "in"
             CommitKind.POST -> "Post" to "on"
@@ -456,7 +458,7 @@ object SafetyGate {
         "cancel_schedule" -> arg(call, "id")?.let { "Cancel scheduled task $it?" }
         "notification_action" -> if (arg(call, "reply_text") != null) "Send this reply from the notification?" else "Press this button on the notification?"
         else -> null
-    } ?: "AURA wants to use ${spoken(call.tool)}: ${SecretPatterns.redact(call.argsText).take(MAX_ARGS_IN_QUESTION)}. Allow?"
+    } ?: "Zara AI wants to use ${spoken(call.tool)}: ${SecretPatterns.redact(call.argsText).take(MAX_ARGS_IN_QUESTION)}. Allow?"
 
     /** One string argument of [call], trimmed; null when absent, blank or the arguments are not JSON. */
     private fun arg(call: ToolCallRequest, key: String): String? = runCatching {

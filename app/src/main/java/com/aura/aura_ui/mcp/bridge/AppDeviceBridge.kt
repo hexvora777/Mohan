@@ -210,7 +210,7 @@ class AppDeviceBridge(
             // Still no editable node (React Native / Flutter / canvas field) → IME channel.
             // The tap above focused the field, so the AURA keyboard can commit into it.
             if (!typed) {
-                AgentLogger.Auto.i("type_text: no editable node after tap; trying AURA keyboard (IME)")
+                AgentLogger.Auto.i("type_text: no editable node after tap; trying Zara AI keyboard (IME)")
                 typed = runBlocking { svc.typeViaIme(text) } == AuraAccessibilityService.ImeTypeOutcome.SUCCESS
             }
             typed
@@ -232,7 +232,7 @@ class AppDeviceBridge(
 
     override fun writeClipboard(text: String): Boolean = runCatching {
         runBlocking(Dispatchers.Main) {
-            clipboard()?.let { it.setPrimaryClip(ClipData.newPlainText("AURA", text)); true } ?: false
+            clipboard()?.let { it.setPrimaryClip(ClipData.newPlainText("Zara AI", text)); true } ?: false
         }
     }.getOrDefault(false)
 

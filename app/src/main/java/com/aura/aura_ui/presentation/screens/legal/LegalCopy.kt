@@ -14,38 +14,37 @@ object LegalCopy {
 
     // DRAFT — legal review pending.
     val PRIVACY = """
-AURA — Privacy Policy
+Zara AI — Privacy Policy
 Last updated: 2026-11-06  (DRAFT — pending legal review)
 
 Who we are
-AURA is an on-device voice assistant that can see your screen and perform
-actions for you when you ask it to. It is built and run by one person, Dinesh
-Kumar C.
+Zara AI is an on-device voice assistant that can see your screen and perform
+actions for you when you ask it to. It is built and run by Mohanraj (Hexvora).
 
-No AURA server ever receives your content
-There is no AURA-operated server that receives, stores, or processes your voice,
-screen content, messages, or files. Everything AURA does runs directly on your
+No Zara AI server ever receives your content
+There is no Zara AI-operated server that receives, stores, or processes your voice,
+screen content, messages, or files. Everything Zara AI does runs directly on your
 phone, or is sent directly from your phone to the services listed below, mainly
 an AI provider YOU choose and configure with YOUR OWN API key ("Bring Your Own
 Key").
 
-AURA does operate one small backend, on Google Firebase, and it holds no content.
+Zara AI does operate one small backend, on Google Firebase, and it holds no content.
 It is not anonymous: it holds your Google sign-in, including your email address,
 and a record of each install: which phone model and Android version it is running
-on, which AURA version, and when it last ran. It exists so we know which devices
+on, which Zara AI version, and when it last ran. It exists so we know which devices
 a fix has reached and which ones a change would break, and so abuse can be
 blocked. It is described in full below. Most of it is on by default and you can
 switch it off, but your sign-in stays until you ask us to delete it.
 
-What AURA processes, and where it goes
+What Zara AI processes, and where it goes
 • Voice: if you turn the wake word on, listening for it happens on your phone and
   that audio is not sent anywhere. With the on-device voice model, your speech is
-  transcribed on your phone too. Without it, AURA uses Android's speech recognizer:
+  transcribed on your phone too. Without it, Zara AI uses Android's speech recognizer:
   on the phone where that is available, otherwise your phone's default speech
   service, which may send your audio to its maker (often Google). In live
   conversation mode your audio goes to your AI provider. Spoken replies use the
   on-device voice or your phone's text-to-speech service.
-• Screen content: while running a task, AURA reads on-screen elements and can take
+• Screen content: while running a task, Zara AI reads on-screen elements and can take
   screenshots to decide what to tap or type. Known banking, payment and
   authenticator apps are blocked. That list cannot cover every app, and you can
   add your own restricted apps.
@@ -60,10 +59,10 @@ What AURA processes, and where it goes
   <name>", and your contact list is never uploaded. The names and numbers of the
   contacts that match are sent to the AI doing the task, so it can fill in the
   call or message.
-• Memory: what AURA remembers about you, and what it learns about apps, is stored
+• Memory: what Zara AI remembers about you, and what it learns about apps, is stored
   encrypted on your phone, with obvious personal details removed on a best-effort
   basis. The relevant parts are sent to your AI provider during a task.
-• Web research: to learn how a task is done on your phone, AURA may search the web
+• Web research: to learn how a task is done on your phone, Zara AI may search the web
   (Google, or DuckDuckGo or Bing) in a hidden browser with a short "how do I…"
   question, and read the official help pages it finds. The question contains the
   task in general terms, your phone model, Android version, and the app's name
@@ -75,7 +74,7 @@ What AURA processes, and where it goes
 • Computers you pair (only if you use the MCP server): they reach the phone
   directly over your local network (the same Wi-Fi, or a private VPN you set
   up), encrypted end to end. Nothing about that connection passes through any
-  AURA server. A paired computer receives what its tools return, including screen
+  Zara AI server. A paired computer receives what its tools return, including screen
   content, notifications and contact matches, and so does whatever AI it runs.
 • MCP servers you add (only if you add one): the requests the agent makes to that
   server go straight to it, along with the token you gave it.
@@ -85,48 +84,48 @@ What AURA processes, and where it goes
 Apart from the services named above, voice, screen content and app names go ONLY
 to the AI provider (e.g. Google Gemini, Groq, OpenAI, Anthropic, OpenRouter, or a
 custom endpoint) that YOU configured with YOUR OWN key, and only while carrying
-out something you asked for. None of it is copied to any AURA server.
+out something you asked for. None of it is copied to any Zara AI server.
 
-On your phone, AURA keeps session logs of what each task did, including the tool
+On your phone, Zara AI keeps session logs of what each task did, including the tool
 calls, the screenshots taken and what was sent to the AI, for 30 days by default.
 You can change that or delete them. They stay on your phone unless you choose to
 share them.
 
 Third-party AI providers — your key, their responsibility
 Entering an API key creates a DIRECT relationship between your device and that
-provider; AURA is not a party to it. That provider's own privacy policy and
+provider; Zara AI is not a party to it. That provider's own privacy policy and
 terms govern what they do with anything you send them (retention, training use,
-regional storage, etc.), and AURA has no visibility into or control over their
+regional storage, etc.), and Zara AI has no visibility into or control over their
 practices. Choose your provider carefully and review their policy before use.
-AURA is not responsible for a third-party provider's handling of your data —
-that risk sits between you and the provider you selected, not with AURA.
+Zara AI is not responsible for a third-party provider's handling of your data —
+that risk sits between you and the provider you selected, not with Zara AI.
 
 Keys & secrets
 Provider API keys you enter are stored in Android's encrypted, on-device
 preferences (EncryptedSharedPreferences) and are sent only to the provider you
-configured — never to AURA or anyone else. If a phone's encrypted storage fails,
-AURA falls back to private app storage that is not encrypted.
+configured — never to Zara AI or anyone else. If a phone's encrypted storage fails,
+Zara AI falls back to private app storage that is not encrypted.
 
 Diagnostics — the complete list
-AURA uses Firebase Crashlytics and Analytics for crashes and feature usage, and
+Zara AI uses Firebase Crashlytics and Analytics for crashes and feature usage, and
 records one row per install so we can see the fleet. These are on by default.
 Together they collect, exhaustively:
-• the Google account email you sign in with, and the name you told AURA to call
-  you. AURA requires you to sign in with Google; the email is how an install is
+• the Google account email you sign in with, and the name you told Zara AI to call
+  you. Zara AI requires you to sign in with Google; the email is how an install is
   tied to a real person, and it is the only thing here that is directly about you
   rather than about your phone.
 • a random per-install ID that resets when you uninstall
 • a one-way hash of your device's Android ID — never the ID itself. It is the
-  only device identifier here that survives reinstalling AURA, and it exists for
-  one reason: so a device that abuses AURA can be blocked and cannot simply
+  only device identifier here that survives reinstalling Zara AI, and it exists for
+  one reason: so a device that abuses Zara AI can be blocked and cannot simply
   reinstall or sign in with another account to get back in. It is salted so it
   cannot be matched against any other app's view of your device.
 • phone make, model and Android version
-• AURA's version, and whether it is a debug or release build
+• Zara AI's version, and whether it is a debug or release build
 • your language and time zone
-• when AURA was installed, how many times the app has been launched, and when
+• when Zara AI was installed, how many times the app has been launched, and when
   it last ran
-• usage counts: how AURA was opened (app, wake word, volume keys, assist
+• usage counts: how Zara AI was opened (app, wake word, volume keys, assist
   gesture); for each task, whether it finished, failed or was cancelled, how many
   steps it took, how many tool calls failed, a rough duration (such as "10-30s"),
   a failure category (such as "network" or "rate limit"), and which built-in AI
@@ -141,22 +140,22 @@ Together they collect, exhaustively:
   your IP address. Firebase services see your IP address, as any server does.
 
 That is everything. Never your task content, screen content, tool arguments,
-tool results, messages, contacts, files, or precise location. AURA asks Google
+tool results, messages, contacts, files, or precise location. Zara AI asks Google
 only for your identity — never for access to Gmail, Drive, Calendar or your
 contacts. There is no advertising ID, no IMEI, no serial number, and no ID that
 tracks you across other apps. The device hash above is the one device identifier
-that survives a reinstall, and it is useless outside AURA.
+that survives a reinstall, and it is useless outside Zara AI.
 
 Turn it off with Settings → Privacy & Data → "Share diagnostics". That stops the
 install row, Analytics and crash reports. Three things keep running either way:
 • Your sign-in: Firebase Authentication keeps your Google account's email, name
   and profile photo link, which is what signing in means.
-• A block check: about once a day AURA asks our backend whether this device or
+• A block check: about once a day Zara AI asks our backend whether this device or
   account has been blocked. It sends the device hash above, a hash of your account
   ID, and the account ID itself to read your own row, and records nothing.
-• A settings check: at most every 15 minutes AURA fetches shutdown, minimum
+• A settings check: at most every 15 minutes Zara AI fetches shutdown, minimum
   version and update notices from Firebase Remote Config, which sends a Firebase
-  installation ID, AURA's version and standard request details such as language,
+  installation ID, Zara AI's version and standard request details such as language,
   time zone and Android version.
 
 How long we keep it
@@ -168,12 +167,12 @@ because an app that could delete them could also be made to delete someone else'
 
 What we publish
 The website's download page shows totals worked out from those rows: how many
-phones run AURA and how many are in each country, judged from time zone or
+phones run Zara AI and how many are in each country, judged from time zone or
 language. It publishes only totals, never anything about one install, though a
 country's total can be as low as one.
 
 Data we sell
-None. AURA does not sell your data, and never will.
+None. Zara AI does not sell your data, and never will.
 
 Your controls
 Revoke any permission in Android Settings at any time. Clear stored memory,
@@ -181,7 +180,7 @@ learnings and activity logs from within the app. Remove a provider key at any
 time to stop that provider from receiving anything further.
 
 This website
-The AURA website uses Vercel Web Analytics to count page visits. Its fonts load
+The Zara AI website uses Vercel Web Analytics to count page visits. Its fonts load
 from Google Fonts, and its home and download pages ask GitHub for the latest
 release and download numbers, so those services see your IP address.
 
@@ -191,44 +190,44 @@ Questions? Email $CONTACT_EMAIL.
 
     // DRAFT — legal review pending.
     val TERMS = """
-AURA — Terms of Service
+Zara AI — Terms of Service
 Last updated: 2026-11-06  (DRAFT — pending legal review)
 
 Acceptable use
-Use AURA only for lawful purposes and only to automate things you are allowed to
-do on your own device and accounts. Do not use AURA to bypass security controls
+Use Zara AI only for lawful purposes and only to automate things you are allowed to
+do on your own device and accounts. Do not use Zara AI to bypass security controls
 or to access accounts that are not yours.
 
 Google sign-in
-AURA requires you to sign in with a Google account during setup. The privacy
+Zara AI requires you to sign in with a Google account during setup. The privacy
 policy says what is kept and how to have it deleted.
 
 You bring your own AI provider
-AURA requires you to configure your own API key with a third-party AI provider
+Zara AI requires you to configure your own API key with a third-party AI provider
 (e.g. Google Gemini). That provider's terms of service and privacy policy apply
-to everything they receive from your device through AURA, in addition to these
+to everything they receive from your device through Zara AI, in addition to these
 terms. You are solely responsible for choosing a provider, complying with their
-terms, and any cost, quota, or data-handling consequences of that choice. AURA
+terms, and any cost, quota, or data-handling consequences of that choice. Zara AI
 has no relationship with, and exercises no control over, your chosen provider.
 
 AI can make mistakes
-AURA is powered by AI and can misunderstand instructions or act incorrectly.
+Zara AI is powered by AI and can misunderstand instructions or act incorrectly.
 Always review important or irreversible actions. Sensitive actions ask for your
 confirmation before proceeding, and known banking and payment apps are blocked by
-AURA's own safety rules. Those rules are not an operating-system guarantee and
+Zara AI's own safety rules. Those rules are not an operating-system guarantee and
 cannot cover every app.
 
 Blocking and required updates
-The developer can block a device or account that abuses AURA, stop AURA for
+The developer can block a device or account that abuses Zara AI, stop Zara AI for
 everyone, or require an update before it keeps working. While any of these
-applies, AURA will not run.
+applies, Zara AI will not run.
 
 No warranty, limitation of liability
-AURA is provided "AS IS", without warranties of any kind, express or implied. To
+Zara AI is provided "AS IS", without warranties of any kind, express or implied. To
 the maximum extent permitted by law, the developer is not liable for any direct,
 indirect, incidental, or consequential damages arising from your use of the app,
-from any action AURA takes on your instruction, or from any third-party AI
-provider's handling of data you sent them. You use AURA, and any provider you
+from any action Zara AI takes on your instruction, or from any third-party AI
+provider's handling of data you sent them. You use Zara AI, and any provider you
 configure, entirely at your own risk.
 
 Changes

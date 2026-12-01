@@ -39,13 +39,13 @@ class AssistantRepositoryImpl
 
         override suspend fun processTextCommand(text: String) {
             logger.d(TAG, "Processing text command: $text")
-            _voiceSessionState.value = VoiceSessionState.Processing("Sending command to AURA backend")
+            _voiceSessionState.value = VoiceSessionState.Processing("Sending command to Zara AI backend")
 
             val currentState = connectionManager.state.value
             if (currentState !is ConnectionState.Connected) {
                 logger.w(TAG, "Cannot send command: not connected (state=$currentState)")
                 _voiceSessionState.value = VoiceSessionState.Error(
-                    "Not connected to AURA backend",
+                    "Not connected to Zara AI backend",
                     canRetry = true,
                 )
                 delay(2000)
@@ -76,14 +76,14 @@ class AssistantRepositoryImpl
             when (val state = connectionManager.state.value) {
                 is ConnectionState.Connected -> {
                     logger.d(TAG, "Connected to ${state.serverUrl}")
-                    _voiceSessionState.value = VoiceSessionState.Responding("Connected to AURA backend")
+                    _voiceSessionState.value = VoiceSessionState.Responding("Connected to Zara AI backend")
                     delay(1500)
                     _voiceSessionState.value = VoiceSessionState.Idle
                 }
                 else -> {
                     logger.d(TAG, "Awaiting connection (state=$state)")
                     _voiceSessionState.value = VoiceSessionState.Error(
-                        "Connecting to AURA backend…",
+                        "Connecting to Zara AI backend…",
                         canRetry = true,
                     )
                     delay(2000)

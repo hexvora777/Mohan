@@ -467,7 +467,7 @@ private fun LiveModelRow(scheme: MonoScheme, modifier: Modifier = Modifier) {
     Column(modifier) {
         Text("Gemini 3.8 Live", style = MaterialTheme.typography.bodyLarge, color = scheme.textPrimary)
         Text(
-            "Speech in and out only; AURA's agent does the thinking.",
+            "Speech in and out only; Zara AI's agent does the thinking.",
             style = MaterialTheme.typography.bodySmall,
             color = scheme.textSecondary,
         )

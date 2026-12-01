@@ -33,24 +33,24 @@ internal object QuestionNotification {
     fun show(context: Context, question: PendingQuestion) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "AURA questions", NotificationManager.IMPORTANCE_HIGH)
-                .apply { description = "A question AURA needs answered before it goes on" },
+            NotificationChannel(CHANNEL_ID, "Zara AI questions", NotificationManager.IMPORTANCE_HIGH)
+                .apply { description = "A question Zara AI needs answered before it goes on" },
         )
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("AURA is waiting for you")
+            .setContentTitle("Zara AI is waiting for you")
             .setContentText(question.question)
             .setStyle(NotificationCompat.BigTextStyle().bigText(question.question))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setOnlyAlertOnce(true)
             .setAutoCancel(true)
-            // The question can name a person or a message: only "AURA is waiting" on the lock screen.
+            // The question can name a person or a message: only "Zara AI is waiting" on the lock screen.
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(
                 NotificationCompat.Builder(context, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle("AURA is waiting for you")
+                    .setContentTitle("Zara AI is waiting for you")
                     .build(),
             )
         question.options.take(MAX_BUTTONS).forEachIndexed { i, option ->

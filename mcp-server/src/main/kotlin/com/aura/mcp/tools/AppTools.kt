@@ -192,7 +192,7 @@ private fun Server.registerTypeText(bridge: DeviceBridge, perceptionCache: Perce
             "opens it and types there. After a search box or address bar, call press_enter. In fields " +
             "that show suggestions as you type (recipients, people, places), tap the matching " +
             "suggestion — typed text alone does not count. A hidden keyboard afterwards is normal. " +
-            "Works in apps without a standard text field via the AURA Keyboard; error " +
+            "Works in apps without a standard text field via the Zara AI Keyboard; error " +
             "keyboard_not_enabled means the user must turn it on in Settings — tell them, do not " +
             "retry.",
         inputSchema = ToolSchema(
@@ -270,11 +270,11 @@ private fun Server.registerTypeText(bridge: DeviceBridge, perceptionCache: Perce
                         "error" to ResourceRequired.ERROR_CODE,
                         "resource" to ResourceRequired.Resource.AURA_KEYBOARD,
                         "fixable_by" to ResourceRequired.Fixer.USER.id,
-                        "hint" to "This app has no standard text field, so AURA must type with its " +
-                            "own keyboard — but the AURA keyboard is not enabled yet. Only the user " +
+                        "hint" to "This app has no standard text field, so Zara AI must type with its " +
+                            "own keyboard — but the Zara AI keyboard is not enabled yet. Only the user " +
                             "can turn it on, so do not retry. Tell them to enable it once: " +
-                            "Settings → Permissions/Setup → AURA Keyboard (or system Languages & " +
-                            "input → On-screen keyboards → enable AURA Keyboard). " +
+                            "Settings → Permissions/Setup → Zara AI Keyboard (or system Languages & " +
+                            "input → On-screen keyboards → enable Zara AI Keyboard). " +
                             "After that, type_text will work in every app.",
                     )
                 } else {

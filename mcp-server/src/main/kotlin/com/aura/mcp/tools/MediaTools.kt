@@ -32,7 +32,7 @@ private fun mediaAccessDisabledResult(toolName: String): CallToolResult = jsonOk
         put(
             "hint",
             "Media control needs the same 'Notification access' grant as the notification tools. " +
-                "Ask the user to enable it: Settings → Notifications → Device & app notifications → AURA.",
+                "Ask the user to enable it: Settings → Notifications → Device & app notifications → Zara AI.",
         )
     },
     success = false,

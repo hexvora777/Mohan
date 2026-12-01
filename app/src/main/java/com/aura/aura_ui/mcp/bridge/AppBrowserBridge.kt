@@ -701,7 +701,7 @@ class AppBrowserBridge(
                 if (!shown) {
                     return@withContext BrowserResult.Failure(
                         BrowserErrorKind.UNAVAILABLE,
-                        "Could not show the browser window — AURA needs the 'display over " +
+                        "Could not show the browser window — Zara AI needs the 'display over " +
                             "other apps' permission. Ask the user to grant it, or ask them " +
                             "to do this step in their own browser.",
                     )

@@ -454,7 +454,7 @@ fun OnboardingScreen(
                                 6 -> "Next"
                                 7 -> "Next"
                                 8 -> if (keyVerified) "Next" else "Verify Key"
-                                else -> "Launch AURA"
+                                else -> "Launch Zara AI"
                             },
                             style = AuraType.headline,
                             color = pillFg,
@@ -835,7 +835,7 @@ private fun UserProfileAndOAuthStep(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.Center,
     ) {
-        StepHeader("Personalize your AURA", "Sign in with Google to use AURA, and tell it what to call you.")
+        StepHeader("Personalize your Zara AI", "Sign in with Google to use Zara AI, and tell it what to call you.")
         Spacer(modifier = Modifier.height(14.dp))
 
         // Profile Input Card

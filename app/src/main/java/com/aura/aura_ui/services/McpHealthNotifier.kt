@@ -74,7 +74,7 @@ object McpHealthNotifier {
 
         return Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("AURA server stopped")
+            .setContentTitle("Zara AI server stopped")
             .setContentText(reason)
             // The reason can be long ("Port 8765 already in use by ..."), and a
             // truncated cause is a support ticket. Let it expand.
@@ -93,13 +93,13 @@ object McpHealthNotifier {
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
-                "AURA server health",
+                "Zara AI server health",
                 // DEFAULT, not HIGH: worth noticing, not worth interrupting. Its own
                 // channel means a user who finds it noisy can mute exactly this
                 // without losing the status chip.
                 NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
-                description = "Tells you when the AURA MCP server stops working unexpectedly."
+                description = "Tells you when the Zara AI MCP server stops working unexpectedly."
             },
         )
     }

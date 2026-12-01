@@ -49,9 +49,9 @@ class McpLogPdfExporter(private val context: Context) {
 
     private fun targetFile(session: SessionLog): File {
         val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AURA logs")
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Zara AI logs")
         } else {
-            File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "AURA logs")
+            File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Zara AI logs")
         }
         dir.mkdirs()
         val safeStamp = session.startedAtMillis.toString()
@@ -84,7 +84,7 @@ class McpLogPdfExporter(private val context: Context) {
         }
         val divider = Paint().apply { color = Color.LTGRAY; strokeWidth = 1f }
 
-        canvas.drawText("AURA MCP session log", MARGIN.toFloat(), y, titlePaint); y += 24
+        canvas.drawText("Zara AI MCP session log", MARGIN.toFloat(), y, titlePaint); y += 24
         canvas.drawText("Started: ${dateFormat.format(Date(session.startedAtMillis))}", MARGIN.toFloat(), y, bodyPaint); y += 14
         canvas.drawText("Agent: ${session.agentLabel ?: "(unknown)"}", MARGIN.toFloat(), y, bodyPaint); y += 14
         canvas.drawText("Session: ${session.sessionId}", MARGIN.toFloat(), y, bodyPaint); y += 14
@@ -100,7 +100,7 @@ class McpLogPdfExporter(private val context: Context) {
         for (u in session.utterances) {
             val who = when (u.speaker) {
                 "user" -> "You"
-                "aura" -> "AURA"
+                "aura" -> "Zara AI"
                 else -> "System"
             }
             val suffix = if (u.kind == "speech") "" else "  [${u.kind}]"

@@ -406,7 +406,7 @@ private fun ReadScreenImageRow(scheme: MonoScheme) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = "Always send the screenshot. Off: AURA asks for one only when text is not enough. " +
+            text = "Always send the screenshot. Off: Zara AI asks for one only when text is not enough. " +
                 "On: every look carries it, which is slower and uses more tokens.",
             style = MaterialTheme.typography.bodySmall,
             color = scheme.textSecondary,

@@ -74,8 +74,8 @@ internal fun Server.registerContactTools(bridge: ContactsBridge) {
                             "names only, never the numbers), then use that " +
                             "candidate's phone_number."
                     ContactResolution.STATUS_PERMISSION_DENIED ->
-                        "Tell the user AURA needs Contacts permission (Settings > " +
-                            "Apps > AURA > Permissions > Contacts), then stop."
+                        "Tell the user Zara AI needs Contacts permission (Settings > " +
+                            "Apps > Zara AI > Permissions > Contacts), then stop."
                     else ->
                         "No contact matched. Ask the user for the number or the " +
                             "exact name, then retry."

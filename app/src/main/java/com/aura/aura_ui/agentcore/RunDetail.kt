@@ -119,7 +119,7 @@ fun RunDetailPage(id: String, onDeleted: () -> Unit, vm: AgentPagesViewModel = v
                     run.answer?.takeIf(String::isNotBlank)?.let { answer ->
                         item(key = "answer") {
                             Card {
-                                Caption("AURA's answer")
+                                Caption("Zara AI's answer")
                                 RichText(answer, AuraType.callout, LocalAura.current.label)
                             }
                         }
@@ -311,7 +311,7 @@ private fun kindName(step: LogStep): String = when (step.kind) {
     LogKind.SCREEN -> "SCREEN SENT"
     LogKind.SEEN -> "SAW"
     LogKind.MODEL -> "MODEL"
-    LogKind.NOTE -> "AURA"
+    LogKind.NOTE -> "Zara AI"
 }
 
 /** Bold for the quoted parts of a step sentence: the thing pressed, typed or searched for. */
@@ -521,7 +521,7 @@ internal fun ConfirmDelete(title: String, message: String, onDismiss: () -> Unit
  * fences, then the system prompt. Pure.
  */
 fun runMarkdown(run: RunLog, system: String?): String = buildString {
-    appendLine("# AURA run ${run.id}")
+    appendLine("# Zara AI run ${run.id}")
     appendLine()
     appendLine("- Request: ${run.request}")
     appendLine("- Outcome: ${run.end?.name ?: "UNFINISHED"}")

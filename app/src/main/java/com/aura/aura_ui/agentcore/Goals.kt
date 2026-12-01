@@ -107,7 +107,7 @@ object Goals {
         "This is turn {turn} of {max}. Pick up where you stopped and do not redo what is already finished. " +
         "End this turn with one short statement of what is now done and what is left."
 
-    const val JUDGE_SYSTEM = """You are the goal check for AURA, an agent that operates an Android phone and the user's connected services. The user set a goal with /goal and the agent works on it in turns. After each turn you decide whether it runs another one.
+    const val JUDGE_SYSTEM = """You are the goal check for Zara AI, an agent that operates an Android phone and the user's connected services. The user set a goal with /goal and the agent works on it in turns. After each turn you decide whether it runs another one.
 
 You receive the goal, the number of the turn that just finished and the maximum (8), and for each finished turn the agent's answer and a short list of what it did.
 

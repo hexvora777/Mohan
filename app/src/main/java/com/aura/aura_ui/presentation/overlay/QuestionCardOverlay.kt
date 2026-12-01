@@ -155,7 +155,7 @@ private fun QuestionCard(question: PendingQuestion, onType: () -> Unit, onSpeak:
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row {
-                Text("AURA needs to know", color = Ui.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Text("Zara AI needs to know", color = Ui.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
                 Text(
                     "Skip",
                     color = Ui.textSecondary,

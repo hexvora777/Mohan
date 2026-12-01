@@ -98,7 +98,7 @@ class SafetyGateTest {
         assertEquals("Watch for this for the next 6 hours: a message from the school. Allow?", q("watch_for", """{"condition":"a message from the school","hours":6}"""))
         assertEquals("Cancel scheduled task 3?", q("cancel_schedule", """{"id":3}"""))
         assertEquals("Send this reply from the notification?", q("notification_action", """{"key":"k","action":"Reply","reply_text":"On my way"}"""))
-        assertEquals("AURA wants to use add note: {\"text\":\"milk\"}. Allow?", q("add_note", """{"text":"milk"}"""))
+        assertEquals("Zara AI wants to use add note: {\"text\":\"milk\"}. Allow?", q("add_note", """{"text":"milk"}"""))
     }
 
     @Test

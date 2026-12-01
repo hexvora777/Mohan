@@ -90,13 +90,13 @@ fun ConnectorsPage(vm: AgentPagesViewModel = viewModel()) {
     val composio = connectors.firstOrNull { it.url == COMPOSIO_MCP_URL }
     val open: (String) -> Unit = { url -> runCatching { uri.openUri(url) } }
 
-    AuraPage("Connectors", subtitle = "Accounts AURA can use for you") {
+    AuraPage("Connectors", subtitle = "Accounts Zara AI can use for you") {
         if (composio == null) {
             ComposioSignIn(oauthStatus) { vm.signInComposio(open) }
         } else {
             changed[composio.id]?.let { n -> ChangedTools(n) { vm.allowChangedTools(composio.id) } }
             AppList(apps, { slug, on -> vm.toggleApp(slug, on, open) }, open)
-            AuraSection(footer = "Turning an app off stops AURA using it. To remove its access completely, use Manage. What AURA sends an app and reads back passes through Composio, and AURA treats what comes back as untrusted.") {
+            AuraSection(footer = "Turning an app off stops Zara AI using it. To remove its access completely, use Manage. What Zara AI sends an app and reads back passes through Composio, and Zara AI treats what comes back as untrusted.") {
                 AuraRow("Manage at Composio", onClick = { open(COMPOSIO_DASHBOARD_URL) })
                 AuraDivider(16.dp)
                 AuraRow("Sign out of Composio", destructive = true, onClick = { vm.removeConnector(composio.id) })
@@ -122,7 +122,7 @@ private fun ChangedTools(count: Int, name: String = "Composio", onAllow: () -> U
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("$name updated ${if (count == 1) "a tool" else "$count tools"}", style = AuraType.headline, color = aura.label)
-                Text("AURA can't use ${if (count == 1) "it" else "them"} until you allow the new version.", style = AuraType.footnote, color = aura.secondary)
+                Text("Zara AI can't use ${if (count == 1) "it" else "them"} until you allow the new version.", style = AuraType.footnote, color = aura.secondary)
             }
             Spacer(Modifier.width(12.dp))
             AuraButton("Allow", onAllow, primary = false)
@@ -146,7 +146,7 @@ private fun ComposioSignIn(status: String?, onSignIn: () -> Unit) {
             Text("Connect your apps", style = AuraType.title, color = aura.label)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Gmail, Calendar, Drive, Slack, Notion and ${COMPOSIO_APPS.size - 5} more. Sign in to Composio once, then switch on only the apps you want AURA to use.",
+                "Gmail, Calendar, Drive, Slack, Notion and ${COMPOSIO_APPS.size - 5} more. Sign in to Composio once, then switch on only the apps you want Zara AI to use.",
                 style = AuraType.callout,
                 color = aura.secondary,
             )
@@ -280,7 +280,7 @@ private fun OtherServers(servers: List<ConnectorConfig>, status: String?, vm: Ag
     var url by rememberSaveable { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
     var keyHeader by rememberSaveable { mutableStateOf("") }
-    AuraSection(title = "Other MCP servers", footer = status ?: "A server you add here lends AURA all its tools at once.") {
+    AuraSection(title = "Other MCP servers", footer = status ?: "A server you add here lends Zara AI all its tools at once.") {
         servers.forEachIndexed { i, server ->
             if (i > 0) AuraDivider(16.dp)
             DeletableRow(server.displayName, "${server.approvedTools.size} tools", "Remove ${server.displayName}", { vm.removeConnector(server.id) })

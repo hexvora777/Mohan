@@ -279,7 +279,7 @@ fun ProviderSettingsScreen(onOpenApiKeys: (endpointId: String) -> Unit) {
                                 ModelDropdown(cs = cs, models = displayedModels, selectedModel = selectedModel, onSelect = { selectedModel = it; savedAt = null })
                             }
                             if (selectedIsNonVision) {
-                                Text("This model can't see the screen, so AURA can't use apps with it.", style = AuraType.callout, color = aura.danger)
+                                Text("This model can't see the screen, so Zara AI can't use apps with it.", style = AuraType.callout, color = aura.danger)
                             }
                         }
                     }
@@ -778,7 +778,7 @@ private fun StatusBanner(cs: CapsuleScheme, providerName: String, isConfigured: 
  * Change together: the same note in `OnboardingScreen.GeminiKeyStep`.
  */
 private const val GEMINI_PRESET_NOTE =
-    "Gemini is just the starting preset. How well AURA completes tasks depends on the model you " +
+    "Gemini is just the starting preset. How well Zara AI completes tasks depends on the model you " +
         "pick here, and any provider works. We default to Gemini because the same free key also " +
         "unlocks Gemini Live, a natural voice assistant at no cost."
 

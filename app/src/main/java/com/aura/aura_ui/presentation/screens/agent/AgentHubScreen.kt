@@ -101,8 +101,8 @@ fun AgentHubScreen(onOpen: (route: String) -> Unit, modifier: Modifier = Modifie
             AuraRow("Connectors", icon = Icons.Outlined.Cable, onClick = { onOpen(AuraRoutes.AGENT_CONNECTORS) })
         }
         AuraSection(
-            title = "When AURA checks with you",
-            footer = "AURA never pays, enters passwords or opens banking apps, whatever you pick.",
+            title = "When Zara AI checks with you",
+            footer = "Zara AI never pays, enters passwords or opens banking apps, whatever you pick.",
         ) {
             APPROVAL_CHOICES.forEachIndexed { i, (mode, title, subtitle) ->
                 if (i > 0) AuraDivider(ICON_INSET)
@@ -122,7 +122,7 @@ fun AgentHubScreen(onOpen: (route: String) -> Unit, modifier: Modifier = Modifie
                 )
             }
         }
-        AuraSection(title = "How AURA talks") {
+        AuraSection(title = "How Zara AI talks") {
             TalkStyle.entries.forEachIndexed { i, choice ->
                 if (i > 0) AuraDivider(ICON_INSET)
                 AuraRow(
@@ -143,17 +143,17 @@ fun AgentHubScreen(onOpen: (route: String) -> Unit, modifier: Modifier = Modifie
         }
         AuraSection(
             title = "Never",
-            footer = "AURA refuses these whatever the approval setting. Separate names with commas.",
+            footer = "Zara AI refuses these whatever the approval setting. Separate names with commas.",
         ) {
             AuraRow(
-                "Apps AURA must not use",
+                "Apps Zara AI must not use",
                 icon = Icons.Outlined.Block,
                 subtitle = deniedApps.sorted().joinToString(", ").ifEmpty { "None" },
                 onClick = { editing = NEVER_APPS },
             )
             AuraDivider(ICON_INSET)
             AuraRow(
-                "People AURA must not message",
+                "People Zara AI must not message",
                 icon = Icons.Outlined.PersonOff,
                 subtitle = deniedContacts.sorted().joinToString(", ").ifEmpty { "None" },
                 onClick = { editing = NEVER_PEOPLE },
@@ -161,7 +161,7 @@ fun AgentHubScreen(onOpen: (route: String) -> Unit, modifier: Modifier = Modifie
         }
         editing?.let { which ->
             NeverListDialog(
-                title = if (which == NEVER_APPS) "Apps AURA must not use" else "People AURA must not message",
+                title = if (which == NEVER_APPS) "Apps Zara AI must not use" else "People Zara AI must not message",
                 current = if (which == NEVER_APPS) deniedApps else deniedContacts,
                 onDone = { list ->
                     if (which == NEVER_APPS) {

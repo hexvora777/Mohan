@@ -108,9 +108,9 @@ class AppUpdater @Inject constructor(
 
     private fun reasonFor(verdict: ApkVerdict): String = when (verdict) {
         ApkVerdict.Unreadable -> "The download is damaged, so it wasn't installed."
-        ApkVerdict.WrongApp -> "The download isn't AURA, so it wasn't installed."
+        ApkVerdict.WrongApp -> "The download isn't Zara AI, so it wasn't installed."
         ApkVerdict.NotNewer -> "The download isn't newer than this version."
-        ApkVerdict.WrongSigner -> "This file isn't signed by AURA, so it wasn't installed."
+        ApkVerdict.WrongSigner -> "This file isn't signed by Zara AI, so it wasn't installed."
         ApkVerdict.Ok -> ""
     }
 

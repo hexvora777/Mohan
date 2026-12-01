@@ -43,8 +43,8 @@ private fun accessDisabledResult(toolName: String): CallToolResult = jsonOkPaylo
         put("tool", toolName)
         put(
             "hint",
-            "AURA does not have Notification access. Ask the user to enable it: " +
-                "Settings → Notifications → Device & app notifications (notification access) → AURA. " +
+            "Zara AI does not have Notification access. Ask the user to enable it: " +
+                "Settings → Notifications → Device & app notifications (notification access) → Zara AI. " +
                 "Until then the notification and media tools cannot work.",
         )
     },

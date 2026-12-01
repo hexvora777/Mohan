@@ -31,7 +31,7 @@ class ConnectAuthorizer(
                 Decision.Refused(
                     LanSignalingServer.Response.error(
                         403, "not_paired",
-                        "This phone doesn't know this computer any more. Pair again: aura-mcp pair <PIN from AURA>",
+                        "This phone doesn't know this computer any more. Pair again: aura-mcp pair <PIN from Zara AI>",
                     ),
                 )
             }
@@ -39,7 +39,7 @@ class ConnectAuthorizer(
         return when (val r = pinGate.tryPin(request.pin.orEmpty())) {
             PinGate.Result.Accepted -> Decision.Pin
             is PinGate.Result.Wrong -> Decision.Refused(
-                LanSignalingServer.Response.error(403, "bad_pin", "Wrong PIN. Check AURA → MCP Center on the phone."),
+                LanSignalingServer.Response.error(403, "bad_pin", "Wrong PIN. Check Zara AI → MCP Center on the phone."),
             )
             is PinGate.Result.Locked -> {
                 val sec = (r.retryAfterMs + 999) / 1000

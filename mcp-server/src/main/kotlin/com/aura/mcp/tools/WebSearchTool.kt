@@ -113,7 +113,7 @@ internal fun Server.registerWebSearchTool(bridge: WebSearchBridge) {
                 fixableBy = ResourceRequired.Fixer.USER,
                 message = "Web search needs a Tavily API key, which has not been set up on this phone.",
                 hint = "Only the user can fix this — no tool can supply a key. Do not retry and " +
-                    "do not look for a workaround. Tell them: open AURA Settings → Tavily API " +
+                    "do not look for a workaround. Tell them: open Zara AI Settings → Tavily API " +
                     "Key and paste a key from tavily.com. If the task can be done by browsing " +
                     "instead, say so and use the browser tools.",
             )

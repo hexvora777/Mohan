@@ -116,7 +116,7 @@ fun McpSessionLogScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    "No logs yet.\nTalk to AURA, run an on-device agent task, or connect an MCP agent — traces show up here.",
+                    "No logs yet.\nTalk to Zara AI, run an on-device agent task, or connect an MCP agent — traces show up here.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = scheme.textSecondary,
                     modifier = Modifier.padding(32.dp),

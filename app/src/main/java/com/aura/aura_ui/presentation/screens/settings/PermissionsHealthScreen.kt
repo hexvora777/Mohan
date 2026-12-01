@@ -63,11 +63,11 @@ fun PermissionsHealthScreen(
 
     AuraScreenScaffold(
         title = "Permissions",
-        subtitle = "What AURA can use, and why",
+        subtitle = "What Zara AI can use, and why",
         onBack = onNavigateBack,
         modifier = modifier,
     ) {
-        MonoSectionLabel("Core — needed for AURA to work", scheme)
+        MonoSectionLabel("Core — needed for Zara AI to work", scheme)
         MonoCardGroup(scheme) {
             PermissionRegistry.tier1.forEachIndexed { index, p ->
                 if (index > 0) MonoDivider()

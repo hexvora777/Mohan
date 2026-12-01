@@ -76,7 +76,7 @@ private fun Server.registerGetScreenshot(bridge: ScreenshotBridge) {
 private fun Server.registerRequestScreenCapturePermission(bridge: ScreenshotBridge) {
     scopedTool(
         name = "request_screen_capture_permission",
-        description = "Show the system dialog that lets AURA capture the screen. The user must tap Allow.",
+        description = "Show the system dialog that lets Zara AI capture the screen. The user must tap Allow.",
     ) { _ ->
         val alreadyReady = bridge.isReady()
         val dispatched = if (alreadyReady) true else bridge.requestPermission()

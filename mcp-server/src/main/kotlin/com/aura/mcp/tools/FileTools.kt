@@ -79,8 +79,8 @@ private fun Server.registerFindFiles(bridge: FilesBridge) {
                 "next_step",
                 when (r.status) {
                     FileSearchResult.STATUS_PERMISSION_DENIED ->
-                        "Tell the user AURA needs Photos & media permission " +
-                            "(Settings > Apps > AURA > Permissions), then stop."
+                        "Tell the user Zara AI needs Photos & media permission " +
+                            "(Settings > Apps > Zara AI > Permissions), then stop."
                     FileSearchResult.STATUS_INVALID_KIND ->
                         "Retry with kind = image, video, audio, document, or any."
                     else ->

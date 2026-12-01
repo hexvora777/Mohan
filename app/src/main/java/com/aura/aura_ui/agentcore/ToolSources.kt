@@ -406,9 +406,9 @@ class ConnectorToolSource(
         val apps = ComposioAccounts.appsIn(tool, args)
         ComposioAccounts.blockedApp(tool, args, turnedOff())?.let { app ->
             val why = if (ComposioAccounts.unnamedExecute(tool, args)) {
-                "Each tool in this call needs its tool_slug (from COMPOSIO_SEARCH_TOOLS), so AURA can check it against the apps the user turned off. Call again with the slugs."
+                "Each tool in this call needs its tool_slug (from COMPOSIO_SEARCH_TOOLS), so Zara AI can check it against the apps the user turned off. Call again with the slugs."
             } else {
-                "The user turned $app off for AURA on the Connectors page. Tell them; it can be turned back on there."
+                "The user turned $app off for Zara AI on the Connectors page. Tell them; it can be turned back on there."
             }
             return SourceResult(why, isError = true)
         }

@@ -41,7 +41,7 @@ object GeminiVoicePreview {
     private const val TAG = "GeminiVoicePreview"
     private const val SAMPLE_RATE = 24_000
     private const val FALLBACK_TTS_MODEL = "models/gemini-2.5-flash-preview-tts"
-    private const val PREVIEW_TEXT = "Hi, I'm AURA. Tell me what you need and I'll take care of it on your phone."
+    private const val PREVIEW_TEXT = "Hi, I'm Zara AI. Tell me what you need and I'll take care of it on your phone."
 
     private val json = Json { ignoreUnknownKeys = true }
     // TTS renders the whole clip before answering; OkHttp's 10 s default read timeout is too tight.

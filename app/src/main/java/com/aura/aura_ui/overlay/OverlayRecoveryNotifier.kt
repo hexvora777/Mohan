@@ -57,7 +57,7 @@ object OverlayRecoveryNotifier {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("AURA can't show its bubble")
+            .setContentTitle("Zara AI can't show its bubble")
             .setContentText(verdict.userMessage)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -91,7 +91,7 @@ object OverlayRecoveryNotifier {
                 "Setup problems",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "Tells you when AURA is blocked by a system permission."
+                description = "Tells you when Zara AI is blocked by a system permission."
             },
         )
     }

@@ -232,7 +232,7 @@ class WebRtcTransport(
     }
 
     private fun onConnect(request: LanSignalingServer.ConnectRequest): LanSignalingServer.Response {
-        if (closed) return LanSignalingServer.Response.error(503, "stopped", "MCP is stopped on the phone. Start it in AURA → MCP Center.")
+        if (closed) return LanSignalingServer.Response.error(503, "stopped", "MCP is stopped on the phone. Start it in Zara AI → MCP Center.")
         val decision = authorizer.authorize(request)
         if (decision is ConnectAuthorizer.Decision.Refused) {
             Log.w(TAG, "Refused a connect: ${decision.response.body["code"]}")
@@ -471,7 +471,7 @@ class WebRtcTransport(
             return
         }
         if (auth != ConnectAuthorizer.Decision.Pin) {
-            deny(peer, meta, null, "This computer isn't paired. Run: aura-mcp pair <PIN from AURA>")
+            deny(peer, meta, null, "This computer isn't paired. Run: aura-mcp pair <PIN from Zara AI>")
             return
         }
         // A new pairing needs the commitment step, which only protocol 3 bridges send.
@@ -660,6 +660,6 @@ class WebRtcTransport(
         const val MIN_BRIDGE_VERSION = "0.10.0"
 
         private const val UPDATE_BRIDGE =
-            "This AURA needs aura-mcp-connect $MIN_BRIDGE_VERSION or newer. Update it with: npm i -g aura-mcp-connect@latest"
+            "Zara AI needs aura-mcp-connect $MIN_BRIDGE_VERSION or newer. Update it with: npm i -g aura-mcp-connect@latest"
     }
 }

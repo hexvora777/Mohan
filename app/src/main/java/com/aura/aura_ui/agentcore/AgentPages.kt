@@ -392,7 +392,7 @@ fun RunLogsPage(onOpen: (String) -> Unit, onKeep: () -> Unit, vm: AgentPagesView
                 if (runs != null && all.isEmpty()) {
                     item(key = "empty") {
                         Box(Modifier.fillMaxWidth().heightIn(min = 280.dp)) {
-                            AuraEmpty("No runs yet", "Each task AURA runs shows up here, step by step.")
+                            AuraEmpty("No runs yet", "Each task Zara AI runs shows up here, step by step.")
                         }
                     }
                 }
@@ -520,7 +520,7 @@ fun MemoryPage(vm: AgentPagesViewModel = viewModel()) {
         AuraPage("Memory") {
             if (staged.isNotEmpty()) {
                 AuraSection(
-                    title = "AURA learned ${staged.size} ${if (staged.size == 1) "thing" else "things"}",
+                    title = "Zara AI learned ${staged.size} ${if (staged.size == 1) "thing" else "things"}",
                     footer = notice ?: "From tasks that read screens, pages or messages. Keep only what is true.",
                 ) {
                     staged.forEachIndexed { i, memory ->
@@ -537,8 +537,8 @@ fun MemoryPage(vm: AgentPagesViewModel = viewModel()) {
                     }
                 }
             }
-            AuraSection(footer = "AURA uses these in later chats. Tap one to edit or pin it.") {
-                if (memories.isEmpty()) AuraHint("Nothing saved yet. Tell AURA something about yourself, like \"I'm vegetarian\".")
+            AuraSection(footer = "Zara AI uses these in later chats. Tap one to edit or pin it.") {
+                if (memories.isEmpty()) AuraHint("Nothing saved yet. Tell Zara AI something about yourself, like \"I'm vegetarian\".")
                 memories.forEachIndexed { i, memory ->
                     if (i > 0) AuraDivider(16.dp)
                     val id = memory.rowid
@@ -560,7 +560,7 @@ fun MemoryPage(vm: AgentPagesViewModel = viewModel()) {
         }
     }
     confirm?.let { ids ->
-        ConfirmDelete(if (ids.size == 1) "Forget this?" else "Forget ${ids.size} memories?", "AURA stops using them in chats.", { confirm = null }) {
+        ConfirmDelete(if (ids.size == 1) "Forget this?" else "Forget ${ids.size} memories?", "Zara AI stops using them in chats.", { confirm = null }) {
             vm.forget(ids)
             selected = selected - ids
             confirm = null
@@ -622,8 +622,8 @@ fun SkillsPage(vm: AgentPagesViewModel = viewModel()) {
     AuraPage("Skills") {
         if (drafts.isNotEmpty()) {
             AuraSection(
-                title = "AURA drafted ${drafts.size} ${if (drafts.size == 1) "skill" else "skills"}",
-                footer = notice ?: "From tasks that worked. Read the steps; keep only what you want AURA to follow.",
+                title = "Zara AI drafted ${drafts.size} ${if (drafts.size == 1) "skill" else "skills"}",
+                footer = notice ?: "From tasks that worked. Read the steps; keep only what you want Zara AI to follow.",
             ) {
                 drafts.forEachIndexed { i, draft ->
                     if (i > 0) AuraDivider(16.dp)
@@ -649,7 +649,7 @@ fun SkillsPage(vm: AgentPagesViewModel = viewModel()) {
                 }
             }
         }
-        AuraSection(footer = "After a task works, ask AURA to save it as a skill, and it follows the same steps next time.") {
+        AuraSection(footer = "After a task works, ask Zara AI to save it as a skill, and it follows the same steps next time.") {
             if (skills.isEmpty()) AuraHint("No skills yet.")
             skills.forEachIndexed { i, skill ->
                 if (i > 0) AuraDivider(16.dp)

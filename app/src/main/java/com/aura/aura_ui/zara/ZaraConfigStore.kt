@@ -67,8 +67,8 @@ object ZaraConfigStore {
 
     /** True when the user's primary or active spoken language includes Tamil / Tanglish. */
     fun prefersTamil(context: Context): Boolean {
-        val langs = runCatching { UserProfileStore(context).load().languages }.getOrDefault(listOf("Tamil"))
-        return langs.any { it.equals("Tamil", ignoreCase = true) || it.equals("Tanglish", ignoreCase = true) }
+        val langs = runCatching { UserProfileStore(context).load().languages }.getOrDefault(listOf("Tamil", "Tanglish"))
+        return langs.isEmpty() || langs.any { it.equals("Tamil", ignoreCase = true) || it.equals("Tanglish", ignoreCase = true) }
     }
 
     /** True when Tamil is specifically the default (first) language. */

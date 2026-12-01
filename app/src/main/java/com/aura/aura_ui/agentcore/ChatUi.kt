@@ -1166,7 +1166,7 @@ private fun RoundButton(icon: ImageVector, label: String, enabled: Boolean = tru
 private fun TalkButton(onClick: () -> Unit) {
     val aura = LocalAura.current
     Box(
-        Modifier.size(44.dp).clip(CircleShape).clickable(onClickLabel = "Talk with AURA", role = Role.Button, onClick = onClick),
+        Modifier.size(44.dp).clip(CircleShape).clickable(onClickLabel = "Talk with Zara AI", role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(38.dp).clip(CircleShape).background(aura.label), contentAlignment = Alignment.Center) {

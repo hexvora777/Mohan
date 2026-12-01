@@ -539,7 +539,7 @@ class AgentCore private constructor(private val app: Context) {
             .take(MAX_TABS)
             .joinToString("\n") { (_, url, active) -> "- " + url.take(MAX_URL).replace(Regex("[<>\\s]"), "") + if (active) " (in front)" else "" }
             .takeIf { it.isNotBlank() }
-            ?.let { "Pages already open in AURA's browser. Use one of these instead of opening it again:\n$it" }
+            ?.let { "Pages already open in Zara AI's browser. Use one of these instead of opening it again:\n$it" }
         listOfNotNull(links, map, tabs).joinToString("\n\n").takeIf { it.isNotBlank() }
     }
 
@@ -624,7 +624,7 @@ class AgentCore private constructor(private val app: Context) {
     private fun notify(title: String, text: String, id: Int, threadId: String? = null) {
         val manager = NotificationManagerCompat.from(app)
         if (!manager.areNotificationsEnabled()) return
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "AURA assistant", NotificationManager.IMPORTANCE_DEFAULT))
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Zara AI assistant", NotificationManager.IMPORTANCE_DEFAULT))
         val open = app.packageManager.getLaunchIntentForPackage(app.packageName)
             ?.apply { threadId?.let { putExtra(EXTRA_THREAD, it) } }
             ?.let { PendingIntent.getActivity(app, id, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) }

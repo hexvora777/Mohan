@@ -55,6 +55,7 @@ class LocalVoice(
     @Volatile override var speaking = false
         private set
     @Volatile private var speakingSinceMs = 0L
+    @Volatile private var lastSpokenEndedAtMs = 0L
     @Volatile private var closed = false
 
     private val preRoll = ArrayDeque<ByteArray>()
@@ -66,7 +67,7 @@ class LocalVoice(
         if (useMoonshine) scope.launch(Dispatchers.Default) { runCatching { MoonshineStt.preload(context) } }
         PiperSpeaker.preload(context, voice)
         if (!useMoonshine && !SpeechRecognizer.isRecognitionAvailable(context)) {
-            listener.onTrouble("Download the on-device speech model in Settings → Voice to talk to AURA offline.")
+            listener.onTrouble("Download the on-device speech model in Settings → Voice to talk to Zara AI offline.")
             return false
         }
         return true
@@ -77,12 +78,13 @@ class LocalVoice(
         listening = on
         if (!useMoonshine) {
             if (on) {
-                stopSpeaking() // the system recogniser cannot hear past Zara's voice
+                stopSpeaking() // the system recogniser cannot hear past Zara AI's voice
                 recognizer?.stop()
                 recognizer = RecognizerEars(
                     context = context,
                     listener = listener,
                     shouldContinue = { listening && !speaking && !closed },
+                    lastSpokenEndedAtMs = { lastSpokenEndedAtMs },
                     onFatalError = { listening = false },
                 ).also { it.start() }
             } else {
@@ -158,12 +160,19 @@ class LocalVoice(
         val done = { completed: Boolean ->
             if (speaking) {
                 speaking = false
+                if (completed) lastSpokenEndedAtMs = System.currentTimeMillis()
                 listener.onLevel(0f)
                 listener.onSpoken(completed)
             }
         }
+        val containsTamilScript = text.any { it in '\u0B80'..'\u0BFF' }
+        val useEnglishPiper = !prefersTamil && !containsTamilScript
         if (useMoonshine) CommAudio.enter(context)
-        val piper = PiperSpeaker.speak(context, text, voice, voiceChat = useMoonshine) { done(true) }
+        val piper = if (useEnglishPiper) {
+            PiperSpeaker.speak(context, text, voice, voiceChat = useMoonshine) { done(true) }
+        } else {
+            false
+        }
         if (!piper) {
             listener.onSpeaking(text)
             systemTts.speak(text, voice.id) { done(true) }
@@ -173,6 +182,7 @@ class LocalVoice(
     override fun stopSpeaking() {
         if (!speaking) return
         speaking = false
+        lastSpokenEndedAtMs = System.currentTimeMillis()
         PiperSpeaker.stop()
         systemTts.stop()
         listener.onLevel(0f)
@@ -205,6 +215,7 @@ private class RecognizerEars(
     private val context: Context,
     private val listener: VoiceIo.Listener,
     private val shouldContinue: () -> Boolean,
+    private val lastSpokenEndedAtMs: () -> Long,
     private val onFatalError: () -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -214,6 +225,13 @@ private class RecognizerEars(
 
     fun start() = main.post {
         if (stopped || !shouldContinue()) return@post
+        // Wait cleanly past the phone speaker's acoustic tail after TTS playback ends so
+        // Zara AI never hears her own greeting/reply echo and mistakes it for a command.
+        val sinceSpoken = System.currentTimeMillis() - lastSpokenEndedAtMs()
+        if (sinceSpoken in 0L until SPEAKER_TAIL_SETTLE_MS) {
+            scheduleRestart(SPEAKER_TAIL_SETTLE_MS - sinceSpoken)
+            return@post
+        }
         sr?.let { runCatching { it.cancel(); it.destroy() } }
         sr = null
 
@@ -283,6 +301,10 @@ private class RecognizerEars(
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 650L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                .putExtra(RecognizerIntent.EXTRA_MASK_OFFENSIVE_WORDS, false)
                 .apply {
                     if (useTamilStt) {
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
@@ -309,5 +331,9 @@ private class RecognizerEars(
             sr?.let { runCatching { it.cancel(); it.destroy() } }
             sr = null
         }
+    }
+
+    private companion object {
+        const val SPEAKER_TAIL_SETTLE_MS = 550L
     }
 }

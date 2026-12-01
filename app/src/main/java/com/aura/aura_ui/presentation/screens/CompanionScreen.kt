@@ -62,7 +62,7 @@ fun CompanionScreen(onOpenVoiceSettings: () -> Unit, onOpenApiKeys: () -> Unit) 
 
     AuraPage("Voice") {
         // It never guesses a name, and never reads one from the Google account.
-        AuraSection(title = "What AURA calls you") {
+        AuraSection(title = "What Zara AI calls you") {
             Box(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 14.dp)) {
                 if (ownerName.isEmpty()) Text("Your name", style = AuraType.body, color = aura.tertiary)
                 BasicTextField(
@@ -79,7 +79,7 @@ fun CompanionScreen(onOpenVoiceSettings: () -> Unit, onOpenApiKeys: () -> Unit) 
             }
         }
 
-        AuraSection(title = "How AURA talks") {
+        AuraSection(title = "How Zara AI talks") {
             AuraRow(
                 "Gemini Live",
                 subtitle = if (state.hasKey) "Natural, real-time conversation" else "Needs a Gemini key",

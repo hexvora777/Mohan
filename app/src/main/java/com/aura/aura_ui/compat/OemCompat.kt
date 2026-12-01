@@ -89,26 +89,26 @@ object OemCompat {
      */
     fun overlayFixSteps(oem: Oem): List<String>? = when (oem) {
         Oem.XIAOMI -> listOf(
-            "Open Settings → Apps → Manage apps → AURA",
+            "Open Settings → Apps → Manage apps → Zara AI",
             "Tap \"Other permissions\"",
             "Turn ON \"Display pop-up windows while running in background\"",
             "Also turn ON \"Display pop-up windows\" if it is listed",
             "Back on the app page, turn ON \"Autostart\"",
         )
         Oem.OPPO -> listOf(
-            "Open Settings → Apps → AURA → Allow floating windows",
+            "Open Settings → Apps → Zara AI → Allow floating windows",
             "Turn ON \"Allow floating windows\" and \"Display over other apps\"",
-            "Open Settings → Battery → App battery usage → AURA → Allow background activity",
-            "In the Phone Manager app, enable \"Auto-launch\" for AURA",
+            "Open Settings → Battery → App battery usage → Zara AI → Allow background activity",
+            "In the Phone Manager app, enable \"Auto-launch\" for Zara AI",
         )
         Oem.VIVO -> listOf(
-            "Open Settings → Apps → AURA → Permissions → Floating windows → Allow",
-            "Open i Manager → App manager → Autostart manager → turn ON AURA",
-            "Open Settings → Battery → High background power consumption → allow AURA",
+            "Open Settings → Apps → Zara AI → Permissions → Floating windows → Allow",
+            "Open i Manager → App manager → Autostart manager → turn ON Zara AI",
+            "Open Settings → Battery → High background power consumption → allow Zara AI",
         )
         Oem.HUAWEI, Oem.HONOR -> listOf(
-            "Open Settings → Apps → AURA → Permissions → turn ON \"Display over other apps\"",
-            "Open Settings → Battery → App launch → AURA → switch to \"Manage manually\"",
+            "Open Settings → Apps → Zara AI → Permissions → turn ON \"Display over other apps\"",
+            "Open Settings → Battery → App launch → Zara AI → switch to \"Manage manually\"",
             "Enable all three: Auto-launch, Secondary launch, Run in background",
         )
         Oem.ONEPLUS, Oem.SAMSUNG, Oem.OTHER -> null

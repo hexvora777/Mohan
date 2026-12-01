@@ -180,13 +180,13 @@ class McpOAuth(
         keys.getKey("oauth_client_$issuer")?.let { return it }
         val endpoint = meta.string("registration_endpoint")
         val body = buildJsonObject {
-            put("client_name", "AURA")
+            put("client_name", "Zara AI")
             put("redirect_uris", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(McpOAuthFlow.REDIRECT_URI)) })
             put("grant_types", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("authorization_code")); add(kotlinx.serialization.json.JsonPrimitive("refresh_token")) })
             put("response_types", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("code")) })
             put("token_endpoint_auth_method", "none")
         }.toString().toRequestBody(JSON)
-        val id = post(endpoint, body)["client_id"]?.jsonPrimitive?.contentOrNull ?: error("The sign-in server did not register AURA.")
+        val id = post(endpoint, body)["client_id"]?.jsonPrimitive?.contentOrNull ?: error("The sign-in server did not register Zara AI.")
         keys.setKey("oauth_client_$issuer", id)
         return id
     }

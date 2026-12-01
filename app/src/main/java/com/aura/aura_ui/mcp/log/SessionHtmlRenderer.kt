@@ -99,7 +99,7 @@ ${blocks.joinToString("\n")}
     private fun utteranceBlock(u: Utterance): String {
         val who = when (u.speaker) {
             "user" -> "YOU"
-            "aura" -> "AURA"
+            "aura" -> "ZARA AI"
             else -> "SYSTEM"
         }
         val cls = when {

@@ -620,7 +620,7 @@ class WakeWordListeningService : Service() {
                 "Wake word (background)",
                 NotificationManager.IMPORTANCE_MIN,
             ).apply {
-                description = "Required by Android to keep listening for \"Hey AURA\" in the background"
+                description = "Required by Android to keep listening for \"Hey Zara\" in the background"
                 setShowBadge(false)
                 lockscreenVisibility = Notification.VISIBILITY_SECRET
                 setSound(null, null)
@@ -654,13 +654,13 @@ class WakeWordListeningService : Service() {
         val statusText = if (wakeWordDetector is StubWakeWordDetector) {
             "Wake word model missing, not listening"
         } else if (isListening) {
-            "Say \"Hey AURA\""
+            "Say \"Hey Zara\""
         } else {
             "Wake word paused"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AURA wake word")
+            .setContentTitle("Zara AI wake word")
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
@@ -707,7 +707,7 @@ class WakeWordListeningService : Service() {
         }
         val notification = NotificationCompat.Builder(this, PAUSED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("\"Hey AURA\" is paused")
+            .setContentTitle("\"Hey Zara\" is paused")
             .setContentText("Android stopped the wake word in the background. Tap to turn it back on.")
             .setContentIntent(tap)
             .setAutoCancel(true)

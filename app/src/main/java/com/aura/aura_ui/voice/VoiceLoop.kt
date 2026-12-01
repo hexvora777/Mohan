@@ -86,6 +86,8 @@ class VoiceLoop(
     private var windowJob: Job? = null
     private var idleJob: Job? = null
     private var opening: Job? = null
+    @Volatile private var lastSpokenText: String = ""
+    @Volatile private var lastSpokenAtMs: Long = 0L
 
     /** True from [start] until [end]. */
     val active: Boolean get() = io != null || opening?.isActive == true
@@ -196,6 +198,8 @@ class VoiceLoop(
             return
         }
         after = then
+        lastSpokenText = text
+        lastSpokenAtMs = System.currentTimeMillis()
         windowJob?.cancel()
         idleJob?.cancel()
         setPhase(Phase.SPEAKING, text.take(40))
@@ -213,6 +217,8 @@ class VoiceLoop(
         val voice = io ?: return
         if (voice.speaking || _phase.value == Phase.LISTENING) return
         after = After.FOLLOW_UP
+        lastSpokenText = text
+        lastSpokenAtMs = System.currentTimeMillis()
         setPhase(Phase.SPEAKING, text.take(40))
         if (!voice.supportsBargeIn && voice.listening) voice.listen(false)
         voice.say(text)
@@ -239,16 +245,35 @@ class VoiceLoop(
     }
 
     private fun heard(text: String) {
+        val clean = text.trim()
+        // Drop speaker-tail acoustic echo matching what Zara AI just said within 3 seconds.
+        val sinceSpoken = System.currentTimeMillis() - lastSpokenAtMs
+        if (clean.length < 2 || (sinceSpoken in 0L..ECHO_GUARD_MS && isLikelyEcho(clean, lastSpokenText))) {
+            Log.d(TAG, "Dropped likely self-echo or noise: '$clean'")
+            if (io != null && _phase.value != Phase.SPEAKING) listen(FOLLOW_UP_MS)
+            return
+        }
         windowJob?.cancel()
         io?.listen(false)
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
-        setPhase(Phase.THINKING, text.take(40))
-        AgentStatusRegistry.setHeard(text)
-        brain.onHeard(text)
+        setPhase(Phase.THINKING, clean.take(40))
+        AgentStatusRegistry.setHeard(clean)
+        brain.onHeard(clean)
+    }
+
+    private fun isLikelyEcho(heard: String, spoken: String): Boolean {
+        if (spoken.isBlank()) return false
+        val h = heard.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ").trim()
+        val s = spoken.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ").trim()
+        if (h.length >= 3 && s.contains(h)) return true
+        val hWords = h.split(Regex("\\s+")).filter { it.length >= 2 }
+        val sWords = s.split(Regex("\\s+")).toSet()
+        return hWords.isNotEmpty() && hWords.all { it in sWords }
     }
 
     private fun spoken(completed: Boolean) {
+        lastSpokenAtMs = System.currentTimeMillis()
         if (!completed) {
             // Cut off: the person is talking, so keep listening for what they say.
             if (io?.listening == true) {
@@ -293,10 +318,10 @@ class VoiceLoop(
         }
     }
 
-    /** Words the transcriber should expect: Zara/AURA names and the apps on this phone. */
+    /** Words the transcriber should expect: Zara AI identity and common popular apps (no obscure launcher bias). */
     private fun vocabulary(): List<String> =
-        (listOf("Zara", "Zara AI", "Mohan", "AURA", "ஜாரா") + TaskResearch.launcherApps(context).map { it.label })
-            .map(String::trim).filter { it.length in 2..40 }.distinct().take(VOCABULARY_MAX)
+        listOf("Zara", "Zara AI", "Mohanraj", "Hexvora", "ஜாரா", "WhatsApp", "YouTube", "Camera", "Settings", "Chrome", "Phone")
+            .distinct().take(VOCABULARY_MAX)
 
     private fun greeting(): String {
         val hour = java.time.LocalTime.now().hour
@@ -321,6 +346,7 @@ class VoiceLoop(
         const val FOLLOW_UP_MS = 25_000L
         const val ANSWER_MS = 20_000L
         const val IDLE_END_MS = 300_000L
+        const val ECHO_GUARD_MS = 3_000L
         const val VOCABULARY_MAX = 100
     }
 }

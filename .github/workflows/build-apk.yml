@@ -27,90 +27,9 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Generate Pixel-Perfect App Launcher Icons from Master Logo
+      - name: Run Unit Tests
         run: |
-          pip install Pillow
-          python3 -c "
-          import os
-          from PIL import Image, ImageDraw
-
-          src = 'logo.jpg'
-          if not os.path.exists(src):
-              print('Source logo not found!')
-              exit(0)
-
-          img = Image.open(src).convert('RGB')
-          w, h = img.size
-
-          # The central Zara AI card is dark navy/blue with glowing emblem and white text.
-          # The surrounding wallpaper is light off-white (luminance > 220).
-          # Find pixels where luminance is dark (< 130) to pinpoint the exact card boundaries.
-          gray = img.convert('L')
-          mask = gray.point(lambda p: 255 if p < 130 else 0)
-          bbox = mask.getbbox()
-          print(f'Detected card dark bounding box: {bbox}')
-
-          if bbox:
-              min_x, min_y, max_x, max_y = bbox
-              card_w = max_x - min_x
-              card_h = max_y - min_y
-              center_x = (min_x + max_x) // 2
-              center_y = (min_y + max_y) // 2
-              # Ensure perfect square including soft outer glow rim
-              side = max(card_w, card_h) + 24
-              
-              left = max(0, center_x - side // 2)
-              top = max(0, center_y - side // 2)
-              right = min(w, left + side)
-              bottom = min(h, top + side)
-              card = img.crop((left, top, right, bottom))
-              print(f'Extracted square card: {card.size} from center ({center_x}, {center_y})')
-          else:
-              # Fallback to center square crop
-              side = min(w, h)
-              card = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
-
-          # The card background is dark navy blue (#141738)
-          bg_color = (20, 23, 56)
-
-          densities = {
-              'mipmap-mdpi': (48, 48, 108, 108),
-              'mipmap-hdpi': (72, 72, 162, 162),
-              'mipmap-xhdpi': (96, 96, 216, 216),
-              'mipmap-xxhdpi': (144, 144, 324, 324),
-              'mipmap-xxxhdpi': (192, 192, 432, 432),
-          }
-
-          for folder, (w_px, h_px, fw, fh) in densities.items():
-              target_dir = os.path.join('app/src/main/res', folder)
-              os.makedirs(target_dir, exist_ok=True)
-              
-              # 1. Standard square launcher icon
-              icon = card.resize((w_px, h_px), Image.Resampling.LANCZOS)
-              icon.save(os.path.join(target_dir, 'ic_launcher.png'), 'PNG')
-              
-              # 2. Circular round launcher icon
-              mask_circle = Image.new('L', (w_px, h_px), 0)
-              draw_c = ImageDraw.Draw(mask_circle)
-              draw_c.ellipse((0, 0, w_px, h_px), fill=255)
-              round_icon = Image.new('RGBA', (w_px, h_px), (0, 0, 0, 0))
-              round_icon.paste(icon, (0, 0), mask=mask_circle)
-              round_icon.save(os.path.join(target_dir, 'ic_launcher_round.png'), 'PNG')
-              
-              # 3. Adaptive background layer (dark navy #141738)
-              bg_canvas = Image.new('RGB', (fw, fh), bg_color)
-              bg_canvas.save(os.path.join(target_dir, 'ic_launcher_background.png'), 'PNG')
-              
-              # 4. Adaptive foreground layer (card scaled into 72% safe zone)
-              fg_canvas = Image.new('RGBA', (fw, fh), (0, 0, 0, 0))
-              fg_size = int(fw * 0.72)
-              resized_fg = card.resize((fg_size, fg_size), Image.Resampling.LANCZOS)
-              offset = (fw - fg_size) // 2
-              fg_canvas.paste(resized_fg, (offset, offset))
-              fg_canvas.save(os.path.join(target_dir, 'ic_launcher_foreground.png'), 'PNG')
-
-          print('Clean pixel-perfect launcher and adaptive icons generated successfully!')
-          "
+          ./gradlew :mcp-server:testDebugUnitTest :app:testDebugUnitTest --stacktrace --no-daemon
 
       - name: Build Signed Release APK
         run: |
@@ -140,26 +59,21 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.7
-          name: "Zara AI Assistant v1.0.7 (Continuous Tamil Voice + Full Zara AI UI)"
+          tag_name: v1.0.8
+          name: "Zara AI Assistant v1.0.8 (Mohanraj Creator, Zero Phantom App-Open Fix, Aura Icons + Full Zara AI UI)"
           body: |
-            ### 🌟 Zara AI Assistant v1.0.6 — AURA UI + Native Zara AI Features
+            ### 🌟 Zara AI Assistant v1.0.8 — Full Zara AI Identity + Continuous Tamil Voice
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
-            **Architect & Creator**: Mohanraj (@Hexvora777)  
+            **Creator**: Mohanraj (Hexvora)  
             
-            #### ⚡ Unified Architecture Highlights:
-            - **AURA Modern Compose Glassmorphic UI**: Full AURA Capsule Home, Chat Threads, Overlay Pill, Model Picker (13+ BYOK), Embedded MCP Server (`:mcp-server`), and OmniParser YOLOv8 Hybrid Vision.
-            - **Native Tamil & Tanglish Intelligence (Default = தமிழ்)**: Understands spoken/typed Tamil and Tanglish (`"Amma-ku call pannu"`, `"Torch on pannu"`, `"YouTube-la paattu podu"`) and replies naturally in Tamil (`ta-IN` STT & TTS + System Prompt Mandate).
-            - **Zara Direct Tamil Command Engine & Native Tools**: Offline fast-path + MCP tools for Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, Alarm/Timer, Direct Call, WhatsApp, and YouTube.
-            - **Vivo Origin Island Dynamic Capsule**: Live Notification ID 41 & Android 16 Promoted Ongoing pill wired to `VoiceLoop` (`Listening`, `Thinking`, `Speaking`, `Standby`).
-            - **Zara 3D Glowing Orb**: Interactive WebGL particle orb inside AURA's UI + Gemini Live Full-Duplex Voice + Single Voice Output Arbiter.
-            - **Monotonic Upgrade Version Code**: `600+` (cleanly upgrades over v1.0.3 `535`).
-            - **Signed with Official Keystore**: `aetherx-release.jks` (v2 & v3 APK Signature Schemes).
-            
-            #### 📦 Downloads:
-            - `Zara-release.apk`: Official production signed release APK
+            #### ⚡ Highlights in v1.0.8:
+            - **Creator Identity Built-In**: Asking *"உன்னை யாரு உருவாக்கினா?"* / *"Who created you?"* replies cleanly in Tamil that **Mohanraj (Hexvora)** created Zara AI.
+            - **Fixed Phantom 'Morphe' Auto-Open Bug**: Stopped English Piper leak on Tamil greetings, added 550ms speaker-tail mic settle delay + TTS echo suppression, removed 100-app launcher bias from speech vocabulary, tightened direct open matching, and added an explicit app-open guard so bare single/noisy words never auto-launch third-party apps.
+            - **Aura Icons Preserved + Full Zara AI Text Everywhere**: Launcher & in-app icons keep the AURA icon mark (`mipmap-*` / `aura_mark.png`), while every screen, drawer, notification, setting, and onboarding text uses **Zara AI**.
+            - **Continuous Hands-Free Tamil Voice**: Keeps listening cleanly after replies and completed tasks (`After.FOLLOW_UP` + `RecognizerEars` auto-restart), speaking strictly in pure Tamil script (`ta-IN`).
+            - **Signed Release Build**: `versionCode` `606` (`aetherx-release.jks`, v2 & v3 APK Signature Schemes).
           files: |
             artifacts/Zara-release.apk

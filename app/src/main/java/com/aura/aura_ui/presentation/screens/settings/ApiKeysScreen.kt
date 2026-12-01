@@ -103,7 +103,7 @@ fun ApiKeysScreen(preselect: String? = null) {
         if (!keys.isEncrypted) {
             AuraSection {
                 Text(
-                    "This phone can't encrypt keys, so AURA won't store any. Restart the phone and try again.",
+                    "This phone can't encrypt keys, so Zara AI won't store any. Restart the phone and try again.",
                     Modifier.padding(16.dp),
                     style = AuraType.callout,
                     color = aura.danger,
