@@ -131,9 +131,6 @@ class PermissionActivity : AppCompatActivity() {
         updateExtraPermission("bluetooth", Build.VERSION.SDK_INT < Build.VERSION_CODES.S || hasPermission(Manifest.permission.BLUETOOTH_CONNECT))
         updateExtraPermission("battery", PermissionHelper.hasBatteryOptimizationPermission(this))
         updateExtraPermission("brightness", PermissionHelper.hasWriteSettingsPermission(this))
-        val imm = getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-        val isKeyboardEnabled = imm?.enabledInputMethodList.orEmpty().any { it.packageName == packageName }
-        updateExtraPermission("keyboard_ime", isKeyboardEnabled)
 
         if (hasMic && hasLoc && hasNotif && hasA11y) {
             binding.btnGrantAll.text = "ALL ESSENTIAL PERMISSIONS GRANTED ✓"
@@ -266,13 +263,6 @@ class PermissionActivity : AppCompatActivity() {
         }
         card("brightness", "Modify system settings", "Optional: lets ZARA adjust screen brightness when you ask.", com.jarvis.assistant.R.drawable.ic_settings_palette) {
             PermissionHelper.requestWriteSettings(this)
-        }
-        card("keyboard_ime", "Zara AI Intelligent Keyboard", "Direct Unicode typing across WhatsApp, Chrome, Notes, and apps without switching keyboards.", com.jarvis.assistant.R.drawable.ic_nav_chat) {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
-            } catch (e: Exception) {
-                PermissionHelper.openAppSettings(this)
-            }
         }
         val note = TextView(this).apply {
             text = "Screen sharing uses Android’s one-time screen-capture confirmation when you start sharing. Internet, network, notifications, and foreground-service access are managed by Android."

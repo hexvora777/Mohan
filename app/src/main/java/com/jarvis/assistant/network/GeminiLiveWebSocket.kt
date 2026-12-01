@@ -1109,63 +1109,6 @@ class GeminiLiveWebSocket(
                             })
                         })
 
-                        // 40. tap
-                        put(JSONObject().apply {
-                            put("name", "tap")
-                            put("description", "Executes a touch tap at screen coordinate (x, y).")
-                            put("parameters", JSONObject().apply {
-                                put("type", "OBJECT")
-                                put("properties", JSONObject().apply {
-                                    put("x", JSONObject().apply { put("type", "NUMBER"); put("description", "X pixel coordinate") })
-                                    put("y", JSONObject().apply { put("type", "NUMBER"); put("description", "Y pixel coordinate") })
-                                })
-                                put("required", JSONArray().apply { put("x"); put("y") })
-                            })
-                        })
-
-                        // 41. scroll
-                        put(JSONObject().apply {
-                            put("name", "scroll")
-                            put("description", "Performs smooth screen scrolling in direction: 'UP', 'DOWN', 'LEFT', or 'RIGHT'.")
-                            put("parameters", JSONObject().apply {
-                                put("type", "OBJECT")
-                                put("properties", JSONObject().apply {
-                                    put("direction", JSONObject().apply { put("type", "STRING"); put("description", "Scroll direction: UP, DOWN, LEFT, or RIGHT.") })
-                                    put("distance", JSONObject().apply { put("type", "STRING"); put("description", "Scroll distance: SMALL, MEDIUM, or LARGE.") })
-                                })
-                                put("required", JSONArray().put("direction"))
-                            })
-                        })
-
-                        // 42. swipe
-                        put(JSONObject().apply {
-                            put("name", "swipe")
-                            put("description", "Executes a smooth swipe from (x1, y1) to (x2, y2).")
-                            put("parameters", JSONObject().apply {
-                                put("type", "OBJECT")
-                                put("properties", JSONObject().apply {
-                                    put("x1", JSONObject().apply { put("type", "NUMBER") })
-                                    put("y1", JSONObject().apply { put("type", "NUMBER") })
-                                    put("x2", JSONObject().apply { put("type", "NUMBER") })
-                                    put("y2", JSONObject().apply { put("type", "NUMBER") })
-                                    put("duration_ms", JSONObject().apply { put("type", "INTEGER") })
-                                })
-                                put("required", JSONArray().apply { put("x1"); put("y1"); put("x2"); put("y2") })
-                            })
-                        })
-
-                        // 43. inspect_screen
-                        put(JSONObject().apply {
-                            put("name", "inspect_screen")
-                            put("description", "Captures and inspects the screen, returning structured UI elements and OCR text.")
-                            put("parameters", JSONObject().apply {
-                                put("type", "OBJECT")
-                                put("properties", JSONObject().apply {
-                                    put("include_ocr", JSONObject().apply { put("type", "BOOLEAN"); put("description", "Whether to include Google ML Kit OCR text") })
-                                })
-                            })
-                        })
-
 
 
                     })

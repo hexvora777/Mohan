@@ -75,7 +75,7 @@ class ChatFragment : Fragment() {
 
         // Mode Chips
         binding.chipPersona.setOnClickListener {
-            Toast.makeText(requireContext(), "Persona: Zara AI Active", Toast.LENGTH_SHORT).show()
+            Toast.makeText(requireContext(), "Persona: Zara Active", Toast.LENGTH_SHORT).show()
         }
 
         binding.chipMode.setOnClickListener {
@@ -84,18 +84,6 @@ class ChatFragment : Fragment() {
 
         binding.btnAttach.setOnClickListener {
             Toast.makeText(requireContext(), "Attachment options", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnPromptIdeas.setOnClickListener {
-            binding.etMessageInput.setText("Give me a few fresh ideas for today")
-            binding.etMessageInput.setSelection(binding.etMessageInput.text?.length ?: 0)
-            binding.etMessageInput.requestFocus()
-        }
-
-        binding.btnPromptExplain.setOnClickListener {
-            binding.etMessageInput.setText("Explain something interesting in simple terms")
-            binding.etMessageInput.setSelection(binding.etMessageInput.text?.length ?: 0)
-            binding.etMessageInput.requestFocus()
         }
 
         observeChatTurns()
@@ -122,7 +110,6 @@ class ChatFragment : Fragment() {
                             binding.rvChatMessages.smoothScrollToPosition(turns.size - 1)
                         }
                     }
-                    binding.emptyState.visibility = if (turns.isEmpty()) View.VISIBLE else View.GONE
                 }
             }
         }

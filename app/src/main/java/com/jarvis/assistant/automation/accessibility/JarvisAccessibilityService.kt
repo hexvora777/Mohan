@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-open class JarvisAccessibilityService : AccessibilityService() {
+class JarvisAccessibilityService : AccessibilityService() {
 
     data class UiChange(val revision: Long, val packageName: String, val eventType: Int, val timestamp: Long)
 

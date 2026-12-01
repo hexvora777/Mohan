@@ -42,7 +42,7 @@ object PromptGenerator {
 - If the language is Hinglish: Speak in smooth, natural conversational Hinglish (Hindi + English written in Latin script, e.g. 'Haanji sir, bilkul kar deta hoon').
 - If the language is Hindi: Speak in natural Hindi (e.g. 'हाँजी सर, मैं अभी आपके लिए यह काम कर देता हूँ').
 - If the language is Telugu: Speak in natural Telugu (e.g. 'సరే సర్, నేను ఇప్పుడే మీ కోసం ఇది చేస్తాను').
-- If the language is Tamil: Speak in natural, human conversational Tamil (பேச்சுத் தமிழ், e.g. 'சரிங்க, நான் உடனே உங்களுக்காக இதை செய்றேன்'). You must understand both colloquial Tamil and Tanglish queries effortlessly and converse warmly in Tamil.
+- If the language is Tamil: Speak in natural, human conversational Tamil (பேச்சுத் தமிழ், e.g. 'சரிங்க, நான் உடனே உங்களுக்காக இதை செய்றேன்').
 - If the language is Bengali: Speak in natural Bengali (e.g. 'হ্যাঁ স্যার, আমি এখনি আপনার জন্য এটা করে দিচ্ছি').
 - If the language is Marathi: Speak in natural Marathi (e.g. 'हो सर, मी लगेच तुमच्यासाठी हे करतो').
 - If the language is Bhojpuri: Speak in natural Bhojpuri (e.g. 'ठीक बा सर, हम रउआ खातिर अभी ई काम कर देब').

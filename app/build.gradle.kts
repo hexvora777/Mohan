@@ -90,8 +90,5 @@ dependencies {
     // Security Crypto for EncryptedSharedPreferences
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
-    // Google ML Kit Text Recognition for Screen Intelligence OCR
-    implementation("com.google.mlkit:text-recognition:16.0.1")
-
     testImplementation("junit:junit:4.13.2")
 }

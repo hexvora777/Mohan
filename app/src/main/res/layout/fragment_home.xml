@@ -66,18 +66,13 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
 
-        <TextView
+        <ImageView
             android:id="@+id/ivHeaderJarvisLogo"
-            android:layout_width="wrap_content"
-            android:layout_height="30dp"
-            android:text="ATHERX"
-            android:textColor="?attr/themeTextPrimary"
-            android:textSize="21sp"
-            android:textStyle="bold"
-            android:letterSpacing="0.18"
-            android:fontFamily="sans-serif-medium"
-            android:gravity="center"
-            android:contentDescription="Zara AI assistant" />
+            android:layout_width="110dp"
+            android:layout_height="34dp"
+            android:src="@drawable/ic_jarvis_logo"
+            android:scaleType="fitCenter"
+            android:contentDescription="Zara Logo" />
 
         <TextView
             android:id="@+id/tvGreeting"
