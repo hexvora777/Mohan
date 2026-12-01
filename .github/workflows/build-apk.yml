@@ -144,23 +144,25 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.4
-          name: "Zara AI Assistant v1.0.4 (Official Tamil Edition)"
+          tag_name: v1.0.5
+          name: "Zara AI Assistant v1.0.5 (Official Tamil Edition)"
           body: |
-            ### 🌟 Zara AI Assistant v1.0.4 — Official Tamil Edition
+            ### 🌟 Zara AI Assistant v1.0.5 — Official Tamil Edition
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
+            **Version Code**: `600` (Clean upgrade path over v1.0.3 `535`)  
             **Architect & Creator**: Mohanraj (@Hexvora777)  
             
             #### ⚡ Highlights & Fixes:
+            - **Monotonic Version Bump (`versionCode = 600`)**: Seamlessly updates over v1.0.3 (`535`) without triggering Android version downgrade errors.
+            - **ARM64 / ARMv7 Optimized**: Clean native ABI packaging (`arm64-v8a`, `armeabi-v7a`).
             - **Native Tamil & Tanglish Engine**: Full colloquial Tamil & Tanglish voice comprehension, speech synthesis, and localized action routing.
             - **Default Language**: Tamil set as default on fresh install.
             - **Custom Application ID**: `com.hexvora.zara.ai` (Hexvora Creator Brand + Zara AI)
             - **Official Architecture**: 3D Glowing Orb Visualizer, Vivo Origin Island capsule, Single Voice Output Arbiter, offline Vosk, YouTube/WhatsApp/Maps automation.
-            - **Pixel-Perfect Logo**: Precision auto-cropped dark navy crest launcher icon.
-            - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v1, v2, and v3 APK Signature Schemes.
+            - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v2 and v3 APK Signature Schemes.
             
             #### 📦 Downloads:
             - `Zara-release.apk`: Official production signed release APK
