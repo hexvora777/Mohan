@@ -825,7 +825,7 @@ object ZaraTamilCommandEngine {
         return null
     }
 
-    private fun resolveCallNumberAsync(context: Context, rawTarget: String): Pair<String, String>? {
+    private suspend fun resolveCallNumberAsync(context: Context, rawTarget: String): Pair<String, String>? {
         extractPhoneNumberFromUtterance(rawTarget)?.let { return it to it }
         val variants = extractCallTargetVariants(rawTarget).ifEmpty { listOf(rawTarget.trim()) }
         val contacts = loadContacts(context)
