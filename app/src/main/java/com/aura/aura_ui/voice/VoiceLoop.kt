@@ -86,6 +86,7 @@ class VoiceLoop(
     private var windowJob: Job? = null
     private var idleJob: Job? = null
     private var opening: Job? = null
+    private val standbyWake by lazy { StandbyWakeListener(context, scope) }
     @Volatile private var lastSpokenText: String = ""
     @Volatile private var lastSpokenAtMs: Long = 0L
 
@@ -165,6 +166,7 @@ class VoiceLoop(
 
     /** Open the mic for the person's next words (the AURA button, the wake word, "Speak" on a question). */
     fun listen(windowMs: Long? = null) {
+        standbyWake.stop()
         val voice = io ?: return
         if (voice.speaking) voice.stopSpeaking()
         idleJob?.cancel()
@@ -181,15 +183,34 @@ class VoiceLoop(
         }
     }
 
-    /** Close the mic; the conversation stays open for the next wake word or tap. */
-    fun quiet() {
+    /** Close the mic; in Standby (`IDLE`), keeps lightweight VAD wake listening active for "Hey Zara" unless [keepStandbyWake] is false. */
+    fun quiet(keepStandbyWake: Boolean = true) {
         windowJob?.cancel()
+        standbyWake.stop()
         io?.listen(false)
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
         _level.value = 0f
-        if (io != null) setPhase(Phase.IDLE)
+        if (io != null) {
+            setPhase(Phase.IDLE)
+            if (keepStandbyWake) armStandbyWake()
+        }
         armIdleEnd()
+    }
+
+    private fun armStandbyWake() {
+        standbyWake.start { trailing ->
+            scope.launch {
+                if (_phase.value != Phase.IDLE || io == null) return@launch
+                Log.i(TAG, "Woke from Standby via voice (trailing=${trailing != null})")
+                standbyWake.stopAndAwaitRelease()
+                if (!trailing.isNullOrBlank()) {
+                    heard(trailing)
+                } else {
+                    listen(FOLLOW_UP_MS)
+                }
+            }
+        }
     }
 
     /**
@@ -198,6 +219,7 @@ class VoiceLoop(
      * after speaking finishes so continuous follow-up never stalls.
      */
     fun reply(text: String, then: After) {
+        standbyWake.stop()
         val voice = io ?: return
         if (text.isBlank()) {
             applyAfter(then)
@@ -220,6 +242,7 @@ class VoiceLoop(
 
     /** Stream one sentence chunk of a conversational reply so TTS begins immediately. */
     fun replyChunk(chunk: String, isFirst: Boolean, fullSoFar: String, then: After) {
+        if (isFirst) standbyWake.stop()
         val voice = io ?: return
         if (chunk.isBlank()) return
         after = then
@@ -273,6 +296,7 @@ class VoiceLoop(
 
     /** End the conversation and release the mic, the speaker and any Live connection. */
     fun end() {
+        standbyWake.stop()
         opening?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
@@ -385,7 +409,7 @@ class VoiceLoop(
         const val TAG = "VoiceLoop"
         const val FOLLOW_UP_MS = 25_000L
         const val ANSWER_MS = 20_000L
-        const val IDLE_END_MS = 300_000L
+        const val IDLE_END_MS = 600_000L
         const val ECHO_GUARD_MS = 3_000L
         const val VOCABULARY_MAX = 100
     }

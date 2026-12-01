@@ -448,10 +448,12 @@ class WakeWordListeningService : Service() {
         Log.i(TAG, "Wake word detection disabled")
     }
     
+    @Volatile private var lastDetectedKeyword: String? = null
+
     private fun setupWakeWordDetector() {
         wakeWordDetector?.setOnWakeWordDetected { keyword ->
             Log.i(TAG, "🔊 Wake word detected: $keyword")
-            
+            lastDetectedKeyword = keyword
             // Notify mode controller (this stops wake word and triggers ACTIVE mode)
             listeningModeController?.onWakeWordTriggered(keyword)
         }
@@ -505,12 +507,20 @@ class WakeWordListeningService : Service() {
         
         Log.i(TAG, "Device state: locked=$isDeviceLocked, screenOn=$isScreenOn")
         
+        val kw = lastDetectedKeyword
+        lastDetectedKeyword = null
+        val trailingCmd = if (kw != null && kw.startsWith(com.aura.aura_ui.voice.OpenWakeWordDetector.ZARA_CMD_PREFIX)) {
+            kw.removePrefix(com.aura.aura_ui.voice.OpenWakeWordDetector.ZARA_CMD_PREFIX).trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
         if (isDeviceLocked) {
             Log.i(TAG, "🔒 Device is locked - requesting unlock first")
             requestUnlockAndShowOverlay()
         } else {
             // Device is unlocked, show overlay directly
-            AuraOverlayService.showAndListen(this, source = "wake_word")
+            AuraOverlayService.showAndListen(this, source = "wake_word", wakeCommand = trailingCmd)
         }
     }
     

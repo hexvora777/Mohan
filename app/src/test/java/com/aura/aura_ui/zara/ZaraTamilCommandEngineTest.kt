@@ -78,4 +78,40 @@ class ZaraTamilCommandEngineTest {
         assertNotNull(ZaraTamilCommandEngine.tryGreetingOrThanks("நன்றி", "நன்றி", tamil = true))
         assertNull(ZaraTamilCommandEngine.tryGreetingOrThanks("open chatgpt", "open chatgpt", tamil = true))
     }
+
+    @Test
+    fun `contact matcher never falsely matches Aa for Amma and disambiguates multiple matches`() {
+        val withBoth = listOf("Aa" to "+911111111111", "Amma" to "+919876543210")
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.ExactUnique("Amma", "+919876543210"),
+            ZaraTamilCommandEngine.matchContactsFromList("அம்மா", withBoth),
+        )
+
+        val onlyShort = listOf("Aa" to "+911111111111", "A" to "+912222222222")
+        assertEquals(
+            ZaraTamilCommandEngine.ContactLookupResult.NotFound,
+            ZaraTamilCommandEngine.matchContactsFromList("அம்மா", onlyShort),
+        )
+
+        val multiple = listOf("Amma Home" to "+91111", "Amma Jio" to "+91222", "Aa" to "+91333")
+        val amb = ZaraTamilCommandEngine.matchContactsFromList("அம்மா", multiple)
+        assertTrue(amb is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous)
+        assertEquals(2, (amb as ZaraTamilCommandEngine.ContactLookupResult.Ambiguous).candidates.size)
+
+        val fuzzySingle = ZaraTamilCommandEngine.matchContactsFromList("Mohan", listOf("Mohanraj" to "+91444"))
+        assertTrue(fuzzySingle is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous)
+    }
+
+    @Test
+    fun `wake attention phrase does not restart greeting and strips trailing command`() {
+        assertEquals("அம்மாவுக்கு கால் பண்ணு", ZaraTamilCommandEngine.stripLeadingWakePhrase("Okay Zara அம்மாவுக்கு கால் பண்ணு"))
+        assertEquals("", ZaraTamilCommandEngine.stripLeadingWakePhrase("okay zara"))
+        assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("zara", "zara", tamil = true, isActiveConversation = true))
+        assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("okay zara", "okay zara", tamil = true, isActiveConversation = true))
+        assertEquals("சொல்லுங்க?", ZaraTamilCommandEngine.tryGreetingOrThanks("hey zara", "hey zara", tamil = true, isActiveConversation = false))
+        assertEquals(
+            "சொல்லுங்க, என்ன செய்ய வேண்டும்?",
+            ZaraTamilCommandEngine.tryGreetingOrThanks("வணக்கம்", "வணக்கம்", tamil = true, isActiveConversation = true),
+        )
+    }
 }

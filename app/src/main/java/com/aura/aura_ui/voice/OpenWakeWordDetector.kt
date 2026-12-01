@@ -6,17 +6,21 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.PowerManager
+import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -120,50 +124,88 @@ class OpenWakeWordDetector(
             Log.e(TAG, "Bad AudioRecord buffer size: $minBuffer")
             return
         }
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC, SAMPLE_RATE, CHANNEL, ENCODING,
-            maxOf(minBuffer, OwwFeatures.CHUNK * 2) * 2,
-        )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioRecord failed to initialise (mic busy?)")
-            record.release()
-            return
-        }
-        val features = OwwFeatures(::mel, ::embed, featureFrames)
-        speech.reset()
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val buf = ShortArray(OwwFeatures.CHUNK)
         var hit = false
-        try {
-            record.startRecording()
-            Log.i(TAG, "Listening for \"$PHRASE\"")
-            while (coroutineContext.isActive && _isListening.value && !hit) {
-                val n = record.read(buf, 0, buf.size)
-                if (n < 0) {
-                    Log.e(TAG, "AudioRecord read error: $n")
-                    return
-                }
-                speech.accept(buf, n)
-                features.accept(buf, n) { window ->
-                    val score = classify(window)
-                    if (score >= threshold && !speech.heard) {
-                        Log.i(TAG, "Blocked, score %.2f but no speech heard".format(score))
-                    } else if (score >= threshold) {
-                        Log.i(TAG, "Wake word hit, score %.2f".format(score))
-                        hit = true
-                    } else if (score >= NEAR_MISS) {
-                        Log.d(TAG, "Near miss, score %.2f".format(score))
+        var detectedPhrase = PHRASE
+        var lastSttCheckMs = 0L
+
+        while (coroutineContext.isActive && _isListening.value && !hit) {
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.MIC, SAMPLE_RATE, CHANNEL, ENCODING,
+                maxOf(minBuffer, OwwFeatures.CHUNK * 2) * 2,
+            )
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord failed to initialise (mic busy?)")
+                record.release()
+                return
+            }
+            val features = OwwFeatures(::mel, ::embed, featureFrames)
+            speech.reset()
+            var consecutiveSpeech = 0
+            var pauseForSttCheck = false
+
+            try {
+                record.startRecording()
+                Log.i(TAG, "Listening for \"$PHRASE_ZARA\" / \"$PHRASE\"")
+                while (coroutineContext.isActive && _isListening.value && !hit) {
+                    val n = record.read(buf, 0, buf.size)
+                    if (n < 0) {
+                        Log.e(TAG, "AudioRecord read error: $n")
+                        return
+                    }
+                    speech.accept(buf, n)
+                    if (speech.speakingNow) consecutiveSpeech++ else consecutiveSpeech = 0
+                    features.accept(buf, n) { window ->
+                        val score = classify(window)
+                        if (score >= threshold && !speech.heard) {
+                            Log.i(TAG, "Blocked, score %.2f but no speech heard".format(score))
+                        } else if (score >= threshold) {
+                            Log.i(TAG, "Wake word hit (ONNX), score %.2f".format(score))
+                            detectedPhrase = PHRASE
+                            hit = true
+                        } else if (score >= NEAR_MISS) {
+                            Log.d(TAG, "Near miss, score %.2f".format(score))
+                        }
+                    }
+                    if (!hit && consecutiveSpeech >= 2 &&
+                        System.currentTimeMillis() - lastSttCheckMs > STT_COOLDOWN_MS &&
+                        SpeechRecognizer.isRecognitionAvailable(context) &&
+                        powerManager?.isInteractive == true &&
+                        keyguardManager?.isKeyguardLocked == false
+                    ) {
+                        pauseForSttCheck = true
+                        break
                     }
                 }
+            } finally {
+                record.stop()
+                record.release()
             }
-        } finally {
-            record.stop()
-            record.release()
+
+            if (pauseForSttCheck && !hit && coroutineContext.isActive && _isListening.value) {
+                lastSttCheckMs = System.currentTimeMillis()
+                delay(50L)
+                val heard = StandbyWakeListener.verifyWakePhraseWithStt(context)
+                val match = heard?.let(StandbyWakeListener::extractWakeCommand)
+                if (match != null) {
+                    Log.i(TAG, "⚡ Wake word matched (Voice): \"$heard\"")
+                    detectedPhrase = if (!match.trailingCommand.isNullOrBlank()) {
+                        "$ZARA_CMD_PREFIX${match.trailingCommand}"
+                    } else {
+                        PHRASE_ZARA
+                    }
+                    hit = true
+                } else {
+                    delay(300L)
+                }
+            }
         }
         if (hit) {
-            // Release the mic BEFORE STT opens it (single audio consumer).
             withContext(Dispatchers.Main) {
                 _isListening.value = false
-                onWakeWordCallback?.invoke(PHRASE)
+                onWakeWordCallback?.invoke(detectedPhrase)
             }
         }
     }
@@ -232,6 +274,9 @@ class OpenWakeWordDetector(
     companion object {
         private const val TAG = "OpenWakeWord"
         const val PHRASE = "Hey AURA"
+        const val PHRASE_ZARA = "Hey Zara"
+        const val ZARA_CMD_PREFIX = "ZARA_CMD:"
+        private const val STT_COOLDOWN_MS = 2_800L
         private const val ASSET_DIR = "wakeword"
         private const val CLASSIFIER = "hey_aura.onnx"
         private const val SAMPLE_RATE = 16_000

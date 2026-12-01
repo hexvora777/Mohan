@@ -230,6 +230,8 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         const val ACTION_ANSWER_QUESTION = "com.aura.ANSWER_QUESTION"
         const val EXTRA_QUESTION_ID = "question_id"
         const val EXTRA_ANSWER = "answer"
+        const val EXTRA_OPEN_SOURCE = "open_source"
+        const val EXTRA_WAKE_COMMAND = "wake_command"
 
         /** How long a question waits on the card before [QuestionNotification] also shows it. */
         private const val QUESTION_NOTIFY_DELAY_MS = 10_000L
@@ -289,7 +291,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
          * Called by wake word detection to auto-start voice capture.
          */
         /** @param source how the user opened AURA, for the `aura_open` analytics event */
-        fun showAndListen(context: Context, source: String = "app") {
+        fun showAndListen(context: Context, source: String = "app", wakeCommand: String? = null) {
             if (refusedByRemoteGate(context)) return
             com.aura.aura_ui.telemetry.AuraAnalytics.assistantOpened(context, source)
             if (!canDrawOverlays(context)) {
@@ -298,6 +300,8 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             }
             val intent = Intent(context, AuraOverlayService::class.java).apply {
                 action = ACTION_SHOW_AND_LISTEN
+                putExtra(EXTRA_OPEN_SOURCE, source)
+                if (!wakeCommand.isNullOrBlank()) putExtra(EXTRA_WAKE_COMMAND, wakeCommand)
             }
             if (!ForegroundServiceCompat.startSafely(context, intent)) {
                 Log.w(TAG, "Wake-word overlay start refused — app is not foreground-eligible")
@@ -501,6 +505,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     /** True while a voice conversation is open; a reply is spoken only then. */
     private val voiceOn: Boolean get() = voiceLoopLazy.isInitialized() && voiceLoop.active
 
+    /** Tracks whether this overlay session already played its opening greeting once. */
+    @Volatile private var hasGreetedThisSession = false
+
     // ViewModel for conversation state (service-scoped)
     private val conversationViewModel = ConversationViewModel()
 
@@ -609,7 +616,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      *   pause a running task (`ControlLockStore.userWithAura`).
      */
     private fun activateTextInput() {
-        if (voiceOn) voiceLoop.quiet()
+        if (voiceOn) voiceLoop.quiet(keepStandbyWake = false)
         com.aura.aura_ui.services.ControlLockStore.shared.userWithAura = true
         setOverlayInputFocusable(true)
         inputActiveState.value = true
@@ -723,7 +730,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
         // Zara AI Fast-Path: instant execution for clear Tamil/Tanglish direct commands
         // (Creator Q&A, Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
-        val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommand(this@AuraOverlayService, text)
+        val isActiveChat = conversationViewModel.messages.value.isNotEmpty()
+        val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommand(
+            this@AuraOverlayService,
+            text,
+            isActiveConversation = isActiveChat,
+        )
         if (direct != null) {
             conversationViewModel.clearAgentOutputs()
             conversationViewModel.clearAgentSteps()
@@ -1170,19 +1182,21 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      * - Contract: main thread (VoiceLoop calls back on [serviceScope]).
      */
     private fun onVoiceHeard(text: String) {
-        conversationViewModel.addRecentCommand(text)
-        if (answerPendingQuestion(text)) return
+        val stripped = com.aura.aura_ui.zara.ZaraTamilCommandEngine.stripLeadingWakePhrase(text)
+        val effectiveText = if (stripped.isNotBlank()) stripped else text
+        conversationViewModel.addRecentCommand(effectiveText)
+        if (answerPendingQuestion(effectiveText)) return
         if (agentRunJob?.isActive != true) {
-            runOnDeviceAgent(text, source = "voice")
+            runOnDeviceAgent(effectiveText, source = "voice")
             return
         }
         serviceScope.launch {
-            if (handleControlUtterance(text)) return@launch
-            conversationViewModel.addUserMessage(text)
+            if (handleControlUtterance(effectiveText)) return@launch
+            conversationViewModel.addUserMessage(effectiveText)
             // Only ever steers the running turn: a second task must never drive the phone
             // alongside the first.
             val taken = withContext(Dispatchers.IO) {
-                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService).steerRunning(text)
+                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService).steerRunning(effectiveText)
             }
             val ack = if (taken) "Okay, I'll take that into account." else "I'm still finishing the last task. Say stop to drop it."
             conversationViewModel.addAssistantMessage(ack)
@@ -1216,17 +1230,13 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         }
         serviceScope.launch {
             loop.phase
-                .map {
-                    it == com.aura.aura_ui.voice.VoiceLoop.Phase.LISTENING ||
-                        it == com.aura.aura_ui.voice.VoiceLoop.Phase.SPEAKING ||
-                        it == com.aura.aura_ui.voice.VoiceLoop.Phase.CONNECTING
-                }
+                .map { it == com.aura.aura_ui.voice.VoiceLoop.Phase.OFF }
                 .distinctUntilChanged()
-                .collect { micOpen ->
+                .collect { loopEnded ->
                     val modes = ListeningModeController.getInstance(this@AuraOverlayService)
-                    // OFF, not ACTIVE: ACTIVE makes the wake-word service re-launch "show and
-                    // listen", which would loop back here. OFF only stops detection.
-                    if (micOpen) modes.transitionToOff() else modes.transitionToPassive()
+                    // While VoiceLoop is active (including IDLE Standby), VoiceLoop owns mic +
+                    // StandbyWakeListener; WakeWordListeningService resumes only when VoiceLoop ends.
+                    if (loopEnded) modes.transitionToPassive() else modes.transitionToOff()
                 }
         }
         serviceScope.launch { loop.level.collect { audioAmplitude.floatValue = it } }
@@ -1462,7 +1472,10 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
         when (intent?.action) {
             ACTION_SHOW -> showOverlay()
-            ACTION_SHOW_AND_LISTEN -> showOverlayAndStartListening()
+            ACTION_SHOW_AND_LISTEN -> showOverlayAndStartListening(
+                openSource = intent.getStringExtra(EXTRA_OPEN_SOURCE),
+                wakeCommand = intent.getStringExtra(EXTRA_WAKE_COMMAND),
+            )
             ACTION_HIDE -> hideOverlay()
             ACTION_RUN_TASK -> {
                 val task = intent.getStringExtra(EXTRA_TASK_TEXT)?.trim().orEmpty()
@@ -1699,11 +1712,23 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      *   which is also how the person steers a running task by voice. A run in progress is not
      *   greeted over.
      */
-    private fun showOverlayAndStartListening() {
-        Log.i(TAG, "Show overlay and listen (AURA button or wake word)")
+    private fun showOverlayAndStartListening(openSource: String? = null, wakeCommand: String? = null) {
+        Log.i(TAG, "Show overlay and listen (source=${openSource ?: "app"}, wakeCmd=${!wakeCommand.isNullOrBlank()})")
         showOverlay()
         if (_isMinimized.value && AskUserBroker.shared.pending.value != null) restoreOverlay()
-        voiceLoop.start(greet = !voiceOn && agentRunJob?.isActive != true)
+        if (!wakeCommand.isNullOrBlank()) {
+            hasGreetedThisSession = true
+            if (!voiceOn) voiceLoop.start(greet = false)
+            onVoiceHeard(wakeCommand)
+            return
+        }
+        val shouldGreet = !hasGreetedThisSession &&
+            conversationViewModel.messages.value.isEmpty() &&
+            openSource != "wake_word" &&
+            !voiceOn &&
+            agentRunJob?.isActive != true
+        if (shouldGreet) hasGreetedThisSession = true
+        voiceLoop.start(greet = shouldGreet)
     }
 
     /**
@@ -2666,6 +2691,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 // Closing AURA stops what it is doing: the run, the voice and the mic.
                 interruptTurn(cancelRun = true)
                 if (voiceOn) voiceLoop.end()
+                hasGreetedThisSession = false
                 conversationViewModel.resetToIdle()
                 // Restore the non-focusable window so the dismissed overlay never holds the
                 // global input/focus channel.
@@ -2675,9 +2701,15 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             },
             onMicClick = {
                 // The Zara AI button: starts listening when off/idle, interrupts speech to listen
-                // immediately when speaking, or pauses mic capture cleanly when already listening.
+                // immediately when speaking, or pauses mic capture cleanly into Standby when already listening.
                 when {
-                    !voiceOn -> voiceLoop.start(greet = agentRunJob?.isActive != true)
+                    !voiceOn -> {
+                        val greet = !hasGreetedThisSession &&
+                            conversationViewModel.messages.value.isEmpty() &&
+                            agentRunJob?.isActive != true
+                        if (greet) hasGreetedThisSession = true
+                        voiceLoop.start(greet = greet)
+                    }
                     voiceLoop.isSpeaking -> {
                         voiceLoop.stopSpeaking()
                         voiceLoop.listen()

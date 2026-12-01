@@ -67,22 +67,19 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.9
-          name: "Zara AI Assistant v1.0.9 (Human-Voice Standby, Ultra-Fast Streaming Tamil, Direct Calling, Open-App Security Scope, Creator Mohanraj)"
+          tag_name: v1.0.10
+          name: "Zara AI Assistant v1.0.10 (Safe Contact Disambiguation, No Greeting Loop, Hands-Free 'Hey Zara' Standby Wake)"
           body: |
-            ### ⚡ Zara AI Assistant v1.0.9 — Speed, Human-Voice Noise Filtering, Calling & Creator Tribute
+            ### 🎙️ Zara AI Assistant v1.0.10 — Contact Safety, Seamless Continuation & Hands-Free Standby Wake
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
             **Founder & Lead Architect**: MOHANRAJ (`@Hexvora777` • Pudukkottai, Tamil Nadu, India)  
             
-            #### 🚀 What's New in v1.0.9:
-            - **Human-Voice-Only & Auto-Standby Noise Fix**: Added Android hardware `NoiseSuppressor` + `AutomaticGainControl` + 90 Hz high-pass filter, tightened Silero VAD (`startThreshold=0.60`, `minSpeechMs=128`), buffered a 320 ms pre-roll so ambient noise never streams to Live API before human speech starts, and added an 8.5s / 3-cycle noise standby timeout in `RecognizerEars` / `LiveVoice` so background fan/TV noise no longer traps Zara in `LISTENING`.
-            - **Ultra-Fast Streaming Voice & Offline Responses**: Added `VoiceFastBrain` (SSE `/chat/completions` streaming with minimal thinking + immediate chunked Tamil TTS playback via `AuraTTSManager.speakChunk`), 650 ms partial-result auto-flush, offline time/date/greeting replies, cached Tamil voice lookup, and cached `deeplink_catalog.json`.
-            - **Fixed Phone Calling (`CALL_PHONE` + Fuzzy Contacts + `zara_call_contact`)**: Added Tier-2 `CALL_PHONE` permission, expanded Tamil call verbs (`கால்`, `போன்`, `பேசு`) & suffix stripping (`அம்மாவுக்கு`, `மோகனுக்கு`), Tamil-to-Latin transliteration + Levenshtein/relation alias matching (`அம்மா` ↔ `Amma`/`Mom`), direct `ACTION_CALL` execution, and native `zara_call_contact` tool.
-            - **Security Reasons Restricted Apps Only**: Exempted ChatGPT, Chrome, Perplexity, Claude, Gemini, YouTube search/prompt sends in `SafetyGate`, updated `Doctrine` & `ContextAssembler` so normal apps & prompts are never blocked for "security reasons", and synced user `AppRestrictedApps` directly with `AgentCore` safety settings.
-            - **Creator Tribute Page (`MOHANRAJ`)**: Added `CreatorScreen` under Settings → About → *The Creator — Mohanraj* featuring the full founder bio, AURA icon mark, clickable `@Hexvora777` GitHub link, and *"தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்."*
-            - **Signed Release Build**: Signed with `aetherx-release.jks` (v2 & v3 APK Signature Schemes), AURA icons preserved.
+            #### 🚀 Fixes in v1.0.10:
+            - **Strict Contact Disambiguation (Fixes wrong "Aa" calls)**: Removed unsafe 1–2 char prefix matching (`pq.startsWith(it)`), grouped all distinct matches, and asks `"இதில் யாருக்கு கால் செய்ய வேண்டும்?"` (with numbered choices / yes-no confirm) whenever multiple contacts or fuzzy candidates exist.
+            - **Stopped Mid-Chat Greeting Restarts**: `"Zara"` / `"Okay Zara"` / `"Hey Zara"` now answers with a brief `"சொல்லுங்க?"` or executes trailing commands directly (`"Okay Zara அம்மாவுக்கு கால் பண்ணு"`) instead of restarting the full opening greeting; session wakeups skip cold-start greeting.
+            - **Hands-Free "Hey Zara" / "Okay Zara" Wake from Standby**: Added `StandbyWakeListener` (Silero VAD + 90 Hz HPF + quick STT verification) inside `VoiceLoop.IDLE` Standby AND extended `OpenWakeWordDetector` in `WakeWordListeningService` so saying `"Hey Zara"` / `"Okay Zara"` wakes Zara automatically without tapping the mic button, while background noise stays ignored.
           files: |
             artifacts/Zara-release.apk

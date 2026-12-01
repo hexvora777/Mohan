@@ -145,6 +145,17 @@ class MicStream(
         job = null
     }
 
+    /** Cancel capture and await [AudioRecord.release] before handing the mic to SpeechRecognizer. */
+    suspend fun stopAndAwaitRelease() {
+        val active = job
+        running = false
+        job = null
+        if (active != null) {
+            active.cancel()
+            kotlinx.coroutines.withTimeoutOrNull(500L) { active.join() }
+        }
+    }
+
     companion object {
         private const val TAG = "MicStream"
         const val RATE = 16_000

@@ -639,13 +639,17 @@ private fun InputBar(
                     // LISTENING with no transcript → empty: the waveform animation already
                     // communicates listening state; showing "Listening" alongside the mic
                     // button is redundant and the user explicitly doesn't want it.
+                    val overlayCtx = androidx.compose.ui.platform.LocalContext.current
+                    val tamilUi = remember(overlayCtx) {
+                        com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(overlayCtx)
+                    }
                     val phaseLabel = when {
                         state.isListening && state.partialTranscript.isNotBlank() ->
                             state.partialTranscript
                         state.isListening -> ""
                         state.isProcessing -> "Thinking…"
                         state.isResponding -> "Speaking..."
-                        else -> ""
+                        else -> if (tamilUi) "Standby — \"Hey Zara\" என்று சொல்லுங்கள்" else "Standby — Say \"Hey Zara\""
                     }
                     if (phaseLabel.isNotBlank()) {
                         Text(

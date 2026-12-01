@@ -27,6 +27,7 @@ internal class RecentSpeech(
     private var framesSinceSpeech = NEVER
 
     val heard: Boolean get() = framesSinceSpeech <= holdFrames
+    val speakingNow: Boolean get() = framesSinceSpeech == 0
 
     fun accept(pcm: ShortArray, n: Int) {
         for (i in 0 until n) {
