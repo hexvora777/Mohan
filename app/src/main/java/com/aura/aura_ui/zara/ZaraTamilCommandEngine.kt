@@ -1221,7 +1221,7 @@ object ZaraTamilCommandEngine {
     )
 
     private val CALL_FILLER_TOKENS_EN = Regex(
-        "(?i)\\b(hey\\s+zara|zara|call|dial|phone|fone|ring|number|num|no|pannu|panna|pannunga|panra|panren|panunga|panu|panni|pannidu|podu|podunga|podra|sollu|sollunga|kudu|kudunga|sey|seyyunga|please|pls|to|a|the|ku|kku|ukku|vukku|kitta|oda|la)\\b",
+        "(?i)\\b(hey\\s+zara|zara|call|cal|kal|kaal|dial|phone|fone|ring|number|num|no|pannu|panna|pannunga|panra|panren|panunga|panu|panni|pannidu|podu|podunga|podra|sollu|sollunga|kudu|kudunga|sey|seyyunga|please|pls|to|a|the|ku|kku|ukku|vukku|kitta|oda|la)\\b",
     )
     private val CALL_FILLER_TOKENS_TA = Regex(
         "அழைக்கவும்|அழை|கூப்பிடு|கூப்டு|பண்ணுங்க|பண்ணு|பண்ணா|பண்ண|பண்ற|பண்ணிடு|போடுங்க|போடு|செய்யுங்க|செய்|கால்|போன்|பேசணும்|பேசு|பேச|நம்பருக்கு|நம்பர்",
