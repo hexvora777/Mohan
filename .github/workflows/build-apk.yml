@@ -70,10 +70,6 @@ jobs:
               side = min(w, h)
               card = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
 
-          os.makedirs('app/src/main/res/drawable', exist_ok=True)
-          card.save('app/src/main/res/drawable/zara_master_logo.png', 'PNG')
-          card.save('app/src/main/res/drawable/ic_zara_logo.png', 'PNG')
-
           # The card background is dark navy blue (#141738)
           bg_color = (20, 23, 56)
 
@@ -144,25 +140,24 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.5
-          name: "Zara AI Assistant v1.0.5 (Official Tamil Edition)"
+          tag_name: v1.0.6
+          name: "Zara AI Assistant v1.0.6 (AURA UI + Zara Features Tamil Edition)"
           body: |
-            ### 🌟 Zara AI Assistant v1.0.5 — Official Tamil Edition
+            ### 🌟 Zara AI Assistant v1.0.6 — AURA UI + Native Zara AI Features
             
             **Project Repository**: Mohan (`hexvora777/Mohan`)  
             **App Display Name**: Zara AI  
             **Application ID**: `com.hexvora.zara.ai`  
-            **Version Code**: `600` (Clean upgrade path over v1.0.3 `535`)  
             **Architect & Creator**: Mohanraj (@Hexvora777)  
             
-            #### ⚡ Highlights & Fixes:
-            - **Monotonic Version Bump (`versionCode = 600`)**: Seamlessly updates over v1.0.3 (`535`) without triggering Android version downgrade errors.
-            - **ARM64 / ARMv7 Optimized**: Clean native ABI packaging (`arm64-v8a`, `armeabi-v7a`).
-            - **Native Tamil & Tanglish Engine**: Full colloquial Tamil & Tanglish voice comprehension, speech synthesis, and localized action routing.
-            - **Default Language**: Tamil set as default on fresh install.
-            - **Custom Application ID**: `com.hexvora.zara.ai` (Hexvora Creator Brand + Zara AI)
-            - **Official Architecture**: 3D Glowing Orb Visualizer, Vivo Origin Island capsule, Single Voice Output Arbiter, offline Vosk, YouTube/WhatsApp/Maps automation.
-            - **Signed with Official Keystore**: Fully signed with `aetherx-release.jks` using v2 and v3 APK Signature Schemes.
+            #### ⚡ Unified Architecture Highlights:
+            - **AURA Modern Compose Glassmorphic UI**: Full AURA Capsule Home, Chat Threads, Overlay Pill, Model Picker (13+ BYOK), Embedded MCP Server (`:mcp-server`), and OmniParser YOLOv8 Hybrid Vision.
+            - **Native Tamil & Tanglish Intelligence (Default = தமிழ்)**: Understands spoken/typed Tamil and Tanglish (`"Amma-ku call pannu"`, `"Torch on pannu"`, `"YouTube-la paattu podu"`) and replies naturally in Tamil (`ta-IN` STT & TTS + System Prompt Mandate).
+            - **Zara Direct Tamil Command Engine & Native Tools**: Offline fast-path + MCP tools for Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, Alarm/Timer, Direct Call, WhatsApp, and YouTube.
+            - **Vivo Origin Island Dynamic Capsule**: Live Notification ID 41 & Android 16 Promoted Ongoing pill wired to `VoiceLoop` (`Listening`, `Thinking`, `Speaking`, `Standby`).
+            - **Zara 3D Glowing Orb**: Interactive WebGL particle orb inside AURA's UI + Gemini Live Full-Duplex Voice + Single Voice Output Arbiter.
+            - **Monotonic Upgrade Version Code**: `600+` (cleanly upgrades over v1.0.3 `535`).
+            - **Signed with Official Keystore**: `aetherx-release.jks` (v2 & v3 APK Signature Schemes).
             
             #### 📦 Downloads:
             - `Zara-release.apk`: Official production signed release APK

@@ -1,72 +1,90 @@
-# ZARA — Next-Generation Android AI Assistant
+# Zara AI — Next-Generation Unified Android AI Assistant
 
-[![Build & Release Zara Assistant APK](https://github.com/MMohanraj21/AetherX/actions/workflows/build-apk.yml/badge.svg)](https://github.com/MMohanraj21/AetherX/actions/workflows/build-apk.yml)
-[![Creator: Mohanraj](https://img.shields.io/badge/Creator-Mohanraj-blue.svg)](https://t.me/Hexvora777)
-[![GitHub](https://img.shields.io/badge/GitHub-@Hexvora777-181717.svg)](https://github.com/Hexvora777)
-[![Telegram](https://img.shields.io/badge/Telegram-@Hexvora777-0088cc.svg)](https://t.me/Hexvora777)
-[![Instagram](https://img.shields.io/badge/Instagram-Hexvora777-E4405F.svg)](https://instagram.com/Hexvora777)
-[![Android](https://img.shields.io/badge/Platform-Android%208.0%2B%20(API%2026--36)-brightgreen.svg)](https://developer.android.com)
+<p align="center">
+  <img src="logo.jpg" alt="Zara AI Logo" width="180"/>
+</p>
 
-**ZARA** is an advanced, hyper-intelligent, multimodal Android AI assistant designed, architected, and engineered exclusively by **Mohanraj** ([@Hexvora777](https://t.me/Hexvora777)).
+<p align="center">
+  <b>Zara AI — The Master Android AI Assistant & Autonomous Phone Agent (Project Mohan)</b><br/>
+  Combines the best of <b>AURA</b> (autonomous agent UI/UX, in-phone MCP server, hybrid OmniParser vision) and <b>ZARA AI</b> (Gemini Live full-duplex voice, Vivo Origin Island, biometric security, and Tamil-first intelligence).
+</p>
 
 ---
 
-## 🌟 The Creator Behind ZARA AI
+## 🌟 Creator & Lead Architect
 
 ### **MOHANRAJ**
 **AI Developer | Independent Creator | Technology Innovator**  
 📍 *Pudukkottai, Tamil Nadu, India 🇮🇳*  
+- **GitHub:** [@Hexvora777](https://github.com/Hexvora777)  
+- **Telegram:** [@Hexvora777](https://t.me/Hexvora777)  
 
 > *"Rooted in Tamil Heritage. Driven by Innovation. Built for the Future."*
 
-I am Mohanraj, a Computer Science and Engineering graduate and independent technology developer from Pudukkottai, Tamil Nadu, India.
+---
 
-Proud of my Tamil roots and inspired by the endless possibilities of technology, I believe that great innovations can emerge from anywhere in the world.
+## ⚡ Unified Core Capabilities
 
-My passion lies in Artificial Intelligence, intelligent automation, Android development, and next-generation digital experiences.
+### 1. Modern Glassmorphic UI/UX & Assistant Controls (from AURA)
+- **Glassmorphic Chat & Floating Overlay**: Full conversational UI with markdown, code copy, and non-blocking floating assistant overlay with pause-on-touch.
+- **Slash Commands**: Instant chat control via `/goal` (multi-turn autonomous execution), `/btw` (side questions during tasks), `/model` (instant LLM switcher), `/find`, and `/files`.
+- **In-App Headless Browser**: 11 DOM-level tools (`browser_open`, `browser_read`, `browser_act`, `browser_extract`, `browser_wait`, etc.) for web scraping and interaction without pixel tapping.
 
-As the creator and lead architect of ZARA AI, I aim to build an intelligent personal assistant that brings together voice technology, AI intelligence, automation, and seamless human interaction.
+### 2. Autonomous Agent & Model Context Protocol (from AURA)
+- **Embedded MCP Server (`:mcp-server`)**: Pure Kotlin MCP server hosted directly inside the Android phone exposing 50+ automation tools.
+- **LAN WebRTC Desktop Bridge (`mcp-connect`)**: Connect your laptop (Claude Code, Cursor, Windsurf, Aider) over local Wi-Fi with PIN pairing to remotely control the phone.
+- **Hybrid Vision Grounding**: Combines Accessibility Tree with on-device **OmniParser (YOLOv8 ONNX)** + ML Kit OCR. Numbered Set-of-Mark (`som_ids`) allow clicking buttons inside WebViews, canvases, and games.
+- **13+ BYOK Providers**: Use Anthropic Claude, OpenAI GPT-4o, Google Gemini, Groq Whisper, DeepSeek, Cerebras, Mistral, Moonshot, Qwen, or custom endpoints.
 
-I don't believe innovation belongs to a particular city, country, or technology hub. It begins with curiosity, grows through dedication, and becomes reality through creation.
+### 3. Voice Intelligence & Hardware Bridge (from ZARA AI)
+- **Gemini Live Full-Duplex PCM Voice**: Ultra-low latency bidirectional voice streaming over WebSockets.
+- **Single Voice Output Arbiter**: Audio lock preventing concurrency overlap between Gemini Live PCM streaming and Android TTS.
+- **Vivo Origin Island & Android 16 Support**: Native punch-hole dynamic capsule docking into Vivo OriginOS 6 (Vivo T5 Pro) and Android 16 Promoted Ongoing Notification (ID 41).
+- **Offline Biometric Voice Core**: Embedded Vosk acoustic recognition with speaker voice print enrollment for offline Tamil/Tanglish wake-word verification.
 
-I carry the identity of my homeland while building technology with a global vision.
-
-- **My Roots:** Pudukkottai, Tamil Nadu  
-- **My Language:** Tamil  
-- **My Vision:** Innovation Without Boundaries  
-
-### **My Signature**
-
-> *"From Tamil soil to a world of possibilities. My journey, my vision, my creation."*
-
-**MOHANRAJ**  
-Founder & Lead Architect – ZARA AI  
-- **GitHub:** [@Hexvora777](https://github.com/Hexvora777)  
-- **Telegram:** [@Hexvora777](https://t.me/Hexvora777)  
-- **Instagram:** [@Hexvora777](https://instagram.com/Hexvora777)  
-- **Repository:** [MMohanraj21/AetherX](https://github.com/MMohanraj21/AetherX)  
-
-> **தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.**
+### 4. Advanced Safety & Anti-Duplication
+- **Single Confirmation Policy (Category A/B/C)**:
+  - *Category A*: Immediate execution (<50ms) for safe commands.
+  - *Category B*: Single natural confirmation prompt in colloquial Tamil/Tanglish ("Rahul-kku message send pannava?").
+  - *Category C*: Explicit challenge for destructive operations.
+- **30-Second TTL Idempotency Cache**: Guarantees zero duplicate message dispatches or accidental repeated actions on AI tool retries.
+- **Taint Tracking**: Fences untrusted web and screen data against prompt injection attacks.
 
 ---
 
-## ⚡ Core Capabilities
+## 📁 Project Structure
 
-- **Single Voice Output Arbiter**: Mutual exclusion audio lock eliminating dual-audio concurrency between Gemini Live PCM and Android TTS.
-- **Intelligent Single Confirmation System**: Risk-based confirmation policy (Category A: direct <50ms execution, Category B: single colloquial prompt, Category C: strong safety challenge) with 30s TTL idempotency protection.
-- **Bidirectional Gemini Live Voice Streaming**: Ultra-low latency (<0.8s turnaround) audio streaming over secure WebSockets with automatic REST fallback watchdog.
-- **Offline Speech Core**: Embedded Vosk acoustic model and speaker identification for 100% offline biometric voice enrollment, Tamil/Tanglish recognition, and wake-word verification.
-- **Native Android OS & App Integration**: High-speed native intent launching for popular apps (Instagram, ChatGPT, WhatsApp, YouTube, Spotify, Camera, Settings, Gallery) without browser hijacking; supports dual apps and cloned profiles.
-- **Vivo Origin Island & Android 16 Support**: Native Promoted Ongoing Notification (ID 41), dynamic `setShortCriticalText`, and `MediaStyle` controls docking into OriginOS 6.
-- **Multimodal Screen Intelligence**: Real-time visual grounding, Android Accessibility automation for WhatsApp, YouTube, and system controls.
-- **Long-Term Memory Engine**: Contextual Room database remembering personal facts, preferences, contacts, and routines with strict OTP and privacy censorship.
+```
+Mohan/
+├── logo.jpg                         Official Master Logo
+├── build.gradle.kts                 Root build script
+├── settings.gradle.kts              Gradle settings (rootProject.name = "Mohan")
+├── gradle/                          Gradle wrapper & version catalogs
+├── gradlew, gradlew.bat
+├── app/                             Main Application Module
+│   └── src/main/java/com/aura/aura_ui/
+│       ├── presentation/            Glassmorphic Chat UI & ViewModels
+│       ├── overlay/                 Floating Assistant Overlay
+│       ├── agentcore/               Koog Agent Loop, SafetyGate, IntelligentConfirmationManager
+│       ├── island/                  Vivo Origin Island & MohanNotificationManager (ID 41)
+│       ├── voice/                   Gemini Live Streaming, AudioPlayer, WakeWord
+│       └── accessibility/           Screen Reading & Gesture Automation
+├── mcp-server/                      Pure Kotlin MCP Server (50+ phone tools)
+├── mcp-connect/                     Node.js Desktop Bridge (LAN WebRTC pairing)
+└── models/                          OmniParser YOLOv8 ONNX vision model
+```
 
 ---
 
-## 📦 Releases & Installation
+## 🚀 Building the Project
 
-Download the official signed release APK:
-- [Zara.apk (GitHub Release v5.3.0)](https://github.com/MMohanraj21/AetherX/releases/latest)
+```bash
+# Build Debug APK
+./gradlew :app:assembleDebug
+
+# Run Unit Tests
+./gradlew :app:testDebugUnitTest :mcp-server:test
+```
 
 ---
 *© 2026 Mohanraj. All Rights Reserved.*
