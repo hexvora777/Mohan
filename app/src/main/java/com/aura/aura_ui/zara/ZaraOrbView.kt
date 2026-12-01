@@ -64,7 +64,9 @@ fun ZaraOrbVisualizer(
         ConversationPhase.LISTENING -> "listening"
         ConversationPhase.THINKING -> "thinking"
         ConversationPhase.RESPONDING -> "speaking"
-        ConversationPhase.IDLE -> "idle"
+        ConversationPhase.IDLE,
+        ConversationPhase.ERROR,
+        -> "idle"
     }
     val level = amplitude.coerceIn(0f, 1f)
 

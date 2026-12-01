@@ -142,7 +142,7 @@ object ZaraTamilCommandEngine {
 
     /** Expose Zara's native device, YouTube, WhatsApp, and contact tools inside AURA AgentCore. */
     fun zaraTools(app: Context): List<NativeTool> {
-        fun spec(descriptor: ToolDescriptor, risk: ToolRisk = ToolRisk.WRITE) =
+        fun spec(descriptor: ToolDescriptor, risk: ToolRisk = ToolRisk.ACT) =
             ToolSpec(descriptor, risk, ToolOrigin.NATIVE, ToolHub.CORE, resultOrigin = null)
 
         fun JsonObject.str(k: String): String = this[k]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
