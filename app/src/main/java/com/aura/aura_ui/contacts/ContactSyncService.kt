@@ -78,6 +78,15 @@ class ContactSyncService @Inject constructor(
             return
         }
 
+        syncIfPermitted(context)
+    }
+
+    /**
+     * Silent sync + live [ContentObserver] registration when `READ_CONTACTS` is already granted.
+     * Safe to invoke from bridges or resume hooks without emitting permission UI prompts.
+     */
+    suspend fun syncIfPermitted(context: Context) {
+        if (!hasContactsPermission(context)) return
         syncContacts(context)
         registerObserver(context)
     }
@@ -94,7 +103,10 @@ class ContactSyncService @Inject constructor(
         if (!hasContactsPermission(context)) return
 
         Log.i(TAG, "Starting contact sync…")
-        val deviceContacts = readDeviceContacts(context)
+        val existingAliasesById = runCatching {
+            contactDao.getAllContacts().associate { it.contactId to it.aliases }
+        }.getOrDefault(emptyMap())
+        val deviceContacts = readDeviceContacts(context, existingAliasesById)
         Log.i(TAG, "Read ${deviceContacts.size} contacts from device")
 
         contactDao.insertAll(deviceContacts)
@@ -108,7 +120,10 @@ class ContactSyncService @Inject constructor(
         Log.i(TAG, "Sync complete — ${deviceContacts.size} contacts in DB")
     }
 
-    private fun readDeviceContacts(context: Context): List<AuraContactEntity> {
+    private fun readDeviceContacts(
+        context: Context,
+        existingAliasesById: Map<String, String> = emptyMap(),
+    ): List<AuraContactEntity> {
         val contactMap = mutableMapOf<String, MutableAuraContact>()
 
         // Query phone numbers grouped by contactId
@@ -167,8 +182,8 @@ class ContactSyncService @Inject constructor(
             val phoneticKey = resolver.computePhoneticKey(firstToken)
             val phoneticKeyAlt = resolver.computePhoneticKeyAlt(firstToken)
 
-            // Preserve existing aliases from DB if present
-            val existing = try { null } catch (e: Exception) { null }  // sync is pre-DB read
+            // Preserve existing promoted STT aliases from DB if present
+            val existing = existingAliasesById[c.id]
 
             AuraContactEntity(
                 contactId = c.id,
@@ -224,6 +239,32 @@ class ContactSyncService @Inject constructor(
      * `aliases` list. Future Stage 1 exact matches will resolve it instantly
      * without going through fuzzy stages.
      */
+    fun recordCorrectionByDisplayName(
+        sttHeard: String,
+        displayName: String,
+        phoneNumber: String? = null,
+    ) {
+        val cleanStt = sttHeard.trim()
+        if (cleanStt.length < 2) return
+        scope.launch {
+            val contacts = runCatching { contactDao.getAllContacts() }.getOrDefault(emptyList())
+            val targetName = displayName.trim()
+            val targetDigits = phoneNumber?.filter(Char::isDigit)?.takeLast(7)
+            val matched = contacts.firstOrNull { entity ->
+                entity.displayName.trim().equals(targetName, ignoreCase = true)
+            } ?: if (!targetDigits.isNullOrBlank()) {
+                contacts.firstOrNull { entity ->
+                    entity.phoneNumbers.filter(Char::isDigit).contains(targetDigits)
+                }
+            } else {
+                null
+            }
+            if (matched != null) {
+                recordCorrection(cleanStt, matched.contactId)
+            }
+        }
+    }
+
     fun recordCorrection(sttHeard: String, contactId: String) {
         scope.launch {
             val normalized = sttHeard.lowercase().trim()

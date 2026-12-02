@@ -17,6 +17,7 @@ import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.Settings
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.aura.aura_ui.agentcore.NativeTool
@@ -27,7 +28,10 @@ import com.aura.aura_ui.agentcore.ToolRisk
 import com.aura.aura_ui.agentcore.ToolSpec
 import com.aura.aura_ui.agent.hitl.AskUserAnswer
 import com.aura.aura_ui.agent.hitl.AskUserBroker
+import com.aura.aura_ui.mcp.AppRestrictedApps
+import com.aura.aura_ui.mcp.bridge.AppContactsBridge
 import com.aura.aura_ui.services.startActivityAsAura
+import com.aura.mcp.server.SensitivePolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -73,6 +77,7 @@ object ZaraTamilCommandEngine {
     }
 
     @Volatile private var pendingCallCandidates: List<Pair<String, String>> = emptyList()
+    @Volatile private var pendingCallSttQuery: String = ""
     @Volatile private var pendingCallExpiresAtMs: Long = 0L
 
     /** Strip a leading attention/wake call ("Hey Zara", "Okay Zara", "Zara", "ஜாரா") if followed by a real command. */
@@ -362,7 +367,7 @@ object ZaraTamilCommandEngine {
             spec(
                 ToolDescriptor(
                     name = "zara_youtube_play",
-                    description = "Search and play a song or video directly in YouTube.",
+                    description = "Open YouTube, search for a song or video, tap the best matching result when Accessibility is active, and report verified playback status.",
                     requiredParameters = listOf(
                         ToolParameterDescriptor("query", "Song or video search query", ToolParameterType.String),
                     ),
@@ -374,7 +379,11 @@ object ZaraTamilCommandEngine {
             if (query.isBlank()) {
                 SourceResult("Query is required.", isError = true)
             } else {
-                SourceResult(launchYouTubeQuery(app, query, ZaraConfigStore.prefersTamil(app)))
+                val res = ZaraVideoPlaybackEngine.playYouTubeQuery(app, query, ZaraConfigStore.prefersTamil(app))
+                SourceResult(
+                    "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                    isError = res.status == ZaraVideoPlaybackEngine.PlaybackStatus.FAILED,
+                )
             }
         }
 
@@ -498,17 +507,28 @@ object ZaraTamilCommandEngine {
         }
     }
 
-    internal fun openWifiPanel(context: Context, tamil: Boolean): String {
+    internal fun openWifiPanel(context: Context, tamil: Boolean, requestedAction: String? = null): String {
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Intent(Settings.Panel.ACTION_WIFI)
         } else {
             Intent(Settings.ACTION_WIFI_SETTINGS)
         }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val ok = runCatching { context.startActivityAsAura(intent) }.isSuccess
-        return if (ok) {
-            if (tamil) "Wi-Fi settings open பண்ணிட்டேன்." else "Opened Wi-Fi settings."
-        } else {
-            if (tamil) "Wi-Fi settings open பண்ண முடியல." else "Could not open Wi-Fi settings."
+        if (!ok) {
+            return if (tamil) "Wi-Fi settings open பண்ண முடியல." else "Could not open Wi-Fi settings."
+        }
+        return when (requestedAction) {
+            "off" -> if (tamil) {
+                "Android security restriction காரணமா Wi-Fi-ஐ நேரடியா off பண்ண முடியல. Wi-Fi panel open பண்ணிட்டேன், அங்கிருந்து off பண்ணிக்கோங்க."
+            } else {
+                "Android restricts apps from turning Wi-Fi off directly, so I opened the Wi-Fi panel for you."
+            }
+            "on" -> if (tamil) {
+                "Android security restriction காரணமா Wi-Fi-ஐ நேரடியா on பண்ண முடியல. Wi-Fi panel open பண்ணிட்டேன், அங்கிருந்து on பண்ணிக்கோங்க."
+            } else {
+                "Android restricts apps from turning Wi-Fi on directly, so I opened the Wi-Fi panel for you."
+            }
+            else -> if (tamil) "Wi-Fi settings open பண்ணிட்டேன்." else "Opened Wi-Fi settings."
         }
     }
 
@@ -566,6 +586,7 @@ object ZaraTamilCommandEngine {
 
     private fun clearPendingCall() {
         pendingCallCandidates = emptyList()
+        pendingCallSttQuery = ""
         pendingCallExpiresAtMs = 0L
     }
 
@@ -590,6 +611,10 @@ object ZaraTamilCommandEngine {
         val labels = buildDisambiguatedOptionLabels(candidates)
         val chosen = matchDisambiguatedCandidate(trimmed, candidates, labels)
         if (chosen != null) {
+            val sttHeard = pendingCallSttQuery
+            if (sttHeard.isNotBlank()) {
+                AppContactsBridge.recordDisambiguationChoice(context, sttHeard, chosen.first, chosen.second)
+            }
             clearPendingCall()
             return placePhoneCall(context, chosen.first, chosen, tamil, onBeforeCall)
         }
@@ -687,7 +712,7 @@ object ZaraTamilCommandEngine {
             null -> null
             is PreparedCallStep.Done -> step.result
             is PreparedCallStep.NeedDisambiguation -> CallExecutionResult(
-                queueTextPendingDisambiguation(step.candidates, tamil),
+                queueTextPendingDisambiguation(step.queryLabel, step.candidates, tamil),
             )
         }
     }
@@ -712,7 +737,7 @@ object ZaraTamilCommandEngine {
         ) ?: prepareQuickCallStep(context, rawClause, rawClause.lowercase(Locale.ROOT), tamil, onBeforeCall).let { step ->
             when (step) {
                 is PreparedCallStep.Done -> step.result
-                is PreparedCallStep.NeedDisambiguation -> CallExecutionResult(queueTextPendingDisambiguation(step.candidates, tamil))
+                is PreparedCallStep.NeedDisambiguation -> CallExecutionResult(queueTextPendingDisambiguation(step.queryLabel, step.candidates, tamil))
                 null -> CallExecutionResult(
                     if (tamil) "யாருக்கு அல்லது எந்த number-க்கு call பண்ணணும்னு சொல்லுங்க." else "Who would you like to call?",
                 )
@@ -761,6 +786,9 @@ object ZaraTamilCommandEngine {
                         } else {
                             val chosen = matchDisambiguatedCandidate(trimmed.lowercase(Locale.ROOT), list, optionLabels)
                             if (chosen != null) {
+                                if (step.queryLabel.isNotBlank()) {
+                                    AppContactsBridge.recordDisambiguationChoice(context, step.queryLabel, chosen.first, chosen.second)
+                                }
                                 clearPendingCall()
                                 placePhoneCall(context, chosen.first, chosen, tamil, onBeforeCall)
                             } else {
@@ -778,7 +806,7 @@ object ZaraTamilCommandEngine {
                         CallExecutionResult(if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.")
                     }
                     AskUserAnswer.Busy -> {
-                        CallExecutionResult(queueTextPendingDisambiguation(list, tamil))
+                        CallExecutionResult(queueTextPendingDisambiguation(step.queryLabel, list, tamil))
                     }
                 }
             }
@@ -786,10 +814,12 @@ object ZaraTamilCommandEngine {
     }
 
     private fun queueTextPendingDisambiguation(
+        queryLabel: String,
         list: List<Pair<String, String>>,
         tamil: Boolean,
     ): String {
         pendingCallCandidates = list
+        pendingCallSttQuery = queryLabel
         pendingCallExpiresAtMs = System.currentTimeMillis() + 45_000L
         return if (list.size == 1) {
             val only = list[0].first
@@ -986,22 +1016,36 @@ object ZaraTamilCommandEngine {
             } else {
                 if (tamil) "Call பண்ண முடியல." else "Could not place the call."
             },
-            didPlaceCall = dialed,
+            // Only dialer pre-fill happened when CALL_PHONE isn't granted — never report didPlaceCall = true
+            didPlaceCall = false,
         )
     }
 
+    private fun isIndiaTelephonyLocale(context: Context): Boolean {
+        val tm = runCatching { context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager }.getOrNull()
+        val simCountry = tm?.simCountryIso?.trim().orEmpty()
+        val netCountry = tm?.networkCountryIso?.trim().orEmpty()
+        val localeCountry = Locale.getDefault().country.trim()
+        return simCountry.equals("IN", ignoreCase = true) ||
+            netCountry.equals("IN", ignoreCase = true) ||
+            localeCountry.equals("IN", ignoreCase = true)
+    }
+
     internal fun openWhatsAppChat(context: Context, recipient: String, message: String, tamil: Boolean): String {
-        val digits = recipient.filter { it.isDigit() }
-        val number = if (digits.length >= 7) {
-            digits
+        val rawDigitsIn = recipient.filter { it.isDigit() }
+        val rawNumber = if (rawDigitsIn.length >= 7) {
+            recipient.trim()
         } else {
-            resolveContactNumber(context, recipient)?.second?.filter { it.isDigit() }.orEmpty()
+            resolveContactNumber(context, recipient)?.second?.trim().orEmpty()
         }
+        val rawDigits = rawNumber.filter { it.isDigit() }
+        val hasExplicitIntlPrefix = rawNumber.startsWith("+") || rawNumber.startsWith("00")
         val cleanPhone = when {
-            number.length == 10 -> "91$number"
-            else -> number
+            hasExplicitIntlPrefix -> rawDigits.removePrefix("00")
+            rawDigits.length == 10 && rawDigits.firstOrNull() in '6'..'9' && isIndiaTelephonyLocale(context) -> "91$rawDigits"
+            else -> rawDigits
         }
-        if (cleanPhone.isBlank() && digits.length < 7 && message.isBlank()) {
+        if (cleanPhone.isBlank() && rawDigitsIn.length < 7 && message.isBlank()) {
             return if (tamil) {
                 "'$recipient' contact கிடைக்கல, மேலும் என்ன message அனுப்பணும்னு சொல்லுங்க."
             } else {
@@ -1046,16 +1090,21 @@ object ZaraTamilCommandEngine {
         return if (tamil) "$hhmm-க்கு alarm set பண்ணிட்டேன்." else "Alarm set for $hhmm."
     }
 
-    internal fun trySetAlarmFromUtterance(context: Context, lower: String, tamil: Boolean): String? {
-        if (!lower.containsAny("alarm", "அலாரம்")) return null
+    internal fun trySetAlarmFromUtterance(
+        context: Context,
+        lower: String,
+        tamil: Boolean,
+        requireKeyword: Boolean = true,
+    ): String? {
+        if (requireKeyword && !lower.containsAny("alarm", "அலாரம்")) return null
         if (lower.containsAny("cancel", "delete", "off", "நிறுத்து", "ரத்து")) return null
 
-        val p = Pattern.compile("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|manikku|mani|மணிக்கு|மணி)?")
+        val p = Pattern.compile("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|manikku|mani|மணிக்கு|மணி)?")
         val m = p.matcher(lower)
         if (!m.find()) return null
         var hour = m.group(1)?.toIntOrNull() ?: return null
         val minute = m.group(2)?.toIntOrNull() ?: 0
-        val mer = m.group(3)?.lowercase(Locale.ROOT).orEmpty()
+        val mer = m.group(3)?.lowercase(Locale.ROOT).orEmpty().replace(".", "")
         val isMorning = mer == "am" || lower.containsAny("kaalaila", "kalaila", "morning", "காலை", "காலையில")
         val isEveningNight = mer == "pm" || lower.containsAny("saayangaalam", "evening", "night", "rathiri", "raathiri", "மாலை", "இரவு", "ராத்திரி", "madhiyam", "afternoon")
         if (isEveningNight && hour in 1..11) hour += 12
@@ -1295,7 +1344,43 @@ object ZaraTamilCommandEngine {
             lower.containsAny("திற", "ஓபன்", "திறக்க")
     }
 
+    private fun checkAppSecurityPolicy(
+        context: Context,
+        pkg: String?,
+        label: String,
+        tamil: Boolean,
+    ): String? {
+        val blockedByStaticPolicy = (pkg != null && SensitivePolicy.screenPackage(pkg) is SensitivePolicy.Decision.Block) ||
+            SensitivePolicy.screenSpokenRequest("open $label") is SensitivePolicy.Decision.Block
+        val blockedByUserList = pkg != null && runCatching { AppRestrictedApps.get(context).contains(pkg) }.getOrDefault(false)
+        if (!blockedByStaticPolicy && !blockedByUserList) return null
+        return if (tamil) {
+            "Security policy காரணமாக '$label' app-ஐ open பண்ண முடியாது."
+        } else {
+            "I cannot open $label because it is restricted by security policy."
+        }
+    }
+
+    private fun launchPackageSafely(
+        context: Context,
+        pkg: String,
+        label: String,
+        tamil: Boolean,
+    ): String? {
+        checkAppSecurityPolicy(context, pkg, label, tamil)?.let { return it }
+        val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ?: return null
+        val ok = runCatching { context.startActivityAsAura(launch) }.isSuccess
+        return if (ok) {
+            if (tamil) "$label open பண்ணிட்டேன்." else "Opened $label."
+        } else {
+            if (tamil) "$label open பண்ண முடியல." else "Could not open $label."
+        }
+    }
+
     internal fun launchInstalledAppByName(context: Context, appName: String, tamil: Boolean): String? {
+        checkAppSecurityPolicy(context, null, appName, tamil)?.let { return it }
         if (appName.equals("Settings", ignoreCase = true)) {
             val ok = runCatching {
                 context.startActivityAsAura(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -1322,13 +1407,7 @@ object ZaraTamilCommandEngine {
         } ?: return null
         val pkg = match.activityInfo.packageName
         val label = match.loadLabel(pm).toString()
-        val launch = pm.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return null
-        val ok = runCatching { context.startActivityAsAura(launch) }.isSuccess
-        return if (ok) {
-            if (tamil) "$label open பண்ணிட்டேன்." else "Opened $label."
-        } else {
-            if (tamil) "$label open பண்ண முடியல." else "Could not open $label."
-        }
+        return launchPackageSafely(context, pkg, label, tamil)
     }
 
     internal fun tryOpenAppFromUtterance(context: Context, clean: String, lower: String, tamil: Boolean): String? {
@@ -1344,6 +1423,8 @@ object ZaraTamilCommandEngine {
             .replace(Regex("\\s+"), " ")
             .trim()
         if (targetName.length < 3 || targetName.lowercase(Locale.ROOT) in NON_APP_FILLERS) return null
+
+        checkAppSecurityPolicy(context, null, targetName, tamil)?.let { return it }
 
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1361,9 +1442,7 @@ object ZaraTamilCommandEngine {
 
         val pkg = match.activityInfo.packageName
         val label = match.loadLabel(pm).toString()
-        val launch = pm.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return null
-        runCatching { context.startActivityAsAura(launch) }
-        return if (tamil) "$label open பண்ணிட்டேன்." else "Opened $label."
+        return launchPackageSafely(context, pkg, label, tamil)
     }
 
     private val SPOKEN_DIGIT_WORDS = mapOf(

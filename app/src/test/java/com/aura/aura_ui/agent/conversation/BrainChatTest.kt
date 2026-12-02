@@ -124,6 +124,34 @@ class BrainChatTest {
         assertNull(out)
     }
 
+    @Test
+    fun `completeMessages sends ordered system and multi-turn conversation history`() {
+        val capture = Capture()
+        val brain = Brain(endpoint(AuthScheme.BEARER), apiKey = "k", modelId = "gemini-3.5-flash")
+
+        val out = runBlocking {
+            BrainChat.completeMessages(
+                brain = brain,
+                messages = listOf(
+                    "user" to "What is gravity?",
+                    "assistant" to "Gravity attracts mass.",
+                    "user" to "Explain simpler.",
+                ),
+                systemPrompt = "Answer concisely.",
+                temperature = 0.4,
+                maxTokens = 300,
+                httpClient = clientWith(capture),
+            )
+        }
+
+        assertEquals("Paris.", out)
+        val sent = okio.Buffer().also { capture.request?.body?.writeTo(it) }.readUtf8()
+        assertTrue(sent.contains("\"role\":\"system\""))
+        assertTrue(sent.contains("What is gravity?"))
+        assertTrue(sent.contains("Gravity attracts mass."))
+        assertTrue(sent.contains("Explain simpler."))
+    }
+
     private companion object {
         const val OK_BODY = """{"choices":[{"message":{"role":"assistant","content":"Paris."}}]}"""
     }

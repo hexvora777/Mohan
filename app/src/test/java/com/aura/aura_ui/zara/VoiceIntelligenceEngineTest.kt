@@ -242,4 +242,77 @@ class VoiceIntelligenceEngineTest {
             VoiceSessionContext.extractRecommendedSongTitle("Listen to Why This Kolaveri Di by Dhanush"),
         )
     }
+
+    @Test
+    fun `edge-preserving query extraction keeps internal stopwords in song and video titles`() {
+        val u1 = VoiceIntelligenceEngine.analyze("Play In the End")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, u1.intent)
+        assertEquals("In the End", u1.songTitle)
+
+        val u2 = VoiceIntelligenceEngine.analyze("In the End song play pannu")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, u2.intent)
+        assertEquals("In the End", u2.songTitle)
+
+        val u3 = VoiceIntelligenceEngine.analyze("Play Beat It")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, u3.intent)
+        assertEquals("Beat It", u3.songTitle)
+
+        val u4 = VoiceIntelligenceEngine.analyze("Send Me On My Way play pannu")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, u4.intent)
+        assertEquals("Send Me On My Way", u4.songTitle)
+
+        val u5 = VoiceIntelligenceEngine.analyze("Play Date song play pannu")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, u5.intent)
+        assertEquals("Play Date", u5.songTitle)
+    }
+
+    @Test
+    fun `anti-hijack guards protect calls volume apps media transport and unhyphenated Tanglish`() {
+        assertEquals(ZaraIntent.CONVERSATION, VoiceIntelligenceEngine.analyze("தமிழ்ல பேசு").intent)
+
+        val rev = VoiceIntelligenceEngine.analyze("YouTube-la phone review video play pannu")
+        assertEquals(ZaraIntent.YOUTUBE_PLAY, rev.intent)
+        assertEquals("phone review video", rev.searchQuery)
+
+        val bass = VoiceIntelligenceEngine.analyze("YouTube-la high sound bass song play pannu")
+        assertEquals(ZaraIntent.YOUTUBE_PLAY, bass.intent)
+        assertEquals("high sound bass", bass.searchQuery)
+
+        val cod = VoiceIntelligenceEngine.analyze("Call of Duty open pannu")
+        assertEquals(ZaraIntent.OPEN_APPLICATION, cod.intent)
+        assertEquals("Call of Duty", cod.targetApplication)
+
+        val pauseYt = VoiceIntelligenceEngine.analyze("YouTube video pause pannu")
+        assertEquals(ZaraIntent.MEDIA_CONTROL, pauseYt.intent)
+        assertEquals("pause", pauseYt.subTasks[0].entities.mediaAction)
+
+        val callUnhyphenated = VoiceIntelligenceEngine.analyze("Amma ku call pannu")
+        assertEquals(ZaraIntent.PHONE_CALL, callUnhyphenated.intent)
+        assertEquals("Amma", callUnhyphenated.contactName)
+        assertEquals(SpokenLanguage.TANGLISH, callUnhyphenated.language)
+
+        assertEquals(SpokenLanguage.TANGLISH, VoiceIntelligenceEngine.detectLanguage("Seri nandri"))
+
+        val ctx = VoiceSessionContext(clockMs = { 5_000L })
+        ctx.recordAssistantTurn("Try \"Vaseegara\"", recommendedSong = "Vaseegara")
+        val athaye = VoiceIntelligenceEngine.analyze("Athaye podu", contextSnapshot = ctx.snapshot())
+        assertEquals(ZaraIntent.YOUTUBE_PLAY, athaye.intent)
+        assertEquals("Vaseegara", athaye.songTitle)
+
+        val bareOpen = VoiceIntelligenceEngine.analyze("Open pannu")
+        assertEquals(ZaraIntent.OPEN_APPLICATION, bareOpen.intent)
+        assertTrue(bareOpen.clarificationRequired)
+
+        val localVid = VoiceIntelligenceEngine.analyze("Play local video")
+        assertEquals(ZaraIntent.VIDEO_PLAY, localVid.intent)
+        assertEquals("local", localVid.otherEntities["video_source"])
+
+        val vlcVid = VoiceIntelligenceEngine.analyze("VLC-la video play pannu")
+        assertEquals(ZaraIntent.VIDEO_PLAY, vlcVid.intent)
+        assertEquals("local", vlcVid.otherEntities["video_source"])
+
+        val galleryOpen = VoiceIntelligenceEngine.analyze("Gallery open pannu")
+        assertEquals(ZaraIntent.OPEN_APPLICATION, galleryOpen.intent)
+        assertEquals("Gallery", galleryOpen.targetApplication)
+    }
 }

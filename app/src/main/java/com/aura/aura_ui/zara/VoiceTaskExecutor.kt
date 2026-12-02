@@ -5,12 +5,14 @@ import android.util.Log
 import com.aura.aura_ui.agent.conversation.BrainChat
 import com.aura.aura_ui.agent.memory.PiiFirewall
 import com.aura.aura_ui.agentcore.SecretPatterns
+import com.aura.aura_ui.mcp.AppRestrictedApps
 import com.aura.aura_ui.mcp.bridge.AppMediaBridge
 import com.aura.aura_ui.mcp.bridge.AppNotificationBridge
 import com.aura.aura_ui.mcp.bridge.AppSystemIntentBridge
 import com.aura.mcp.bridge.MediaCommand
 import com.aura.mcp.bridge.SpecialAccessState
 import com.aura.mcp.bridge.SystemIntentSpec
+import com.aura.mcp.tools.NotificationDigest
 import java.util.Locale
 
 /**
@@ -33,6 +35,7 @@ object VoiceTaskExecutor {
         val streamedViaTts: Boolean = false,
         val shouldDelegateToAgentCore: Boolean = false,
         val agentPromptOverride: String? = null,
+        val agentContextNote: String? = null,
         val providerModel: String = "native_zara",
         val toolArguments: List<String> = emptyList(),
         val toolResultSummary: String = "",
@@ -54,6 +57,19 @@ object VoiceTaskExecutor {
         val rawText = understanding.finalTranscript.trim()
         val lower = rawText.lowercase(Locale.ROOT)
         val snapshot = VoiceSessionContext.shared.snapshot()
+        val contextNote = buildContextSummaryForPrompt(snapshot).takeIf { it.isNotBlank() }
+
+        // Preserve Chat UI screen handoffs directly into AgentCore without regex interception.
+        if (source == "hand_off") {
+            return ExecutionOutcome(
+                handled = false,
+                shouldDelegateToAgentCore = true,
+                agentPromptOverride = null,
+                agentContextNote = contextNote,
+                providerModel = resolveActiveBrainLabel(context),
+                aiInputSummary = rawText.take(140),
+            )
+        }
 
         // 0. Pending multi-contact call disambiguation ("2", "Hari Amma", "cancel")
         if (ZaraConfigStore.isDirectCommandsEnabled(context)) {
@@ -98,13 +114,21 @@ object VoiceTaskExecutor {
                 )
             }
 
+            // When waiting for the body of a message, treat non-cancel replies as the message body
+            // rather than switching intents on dictated phrases like "Call me when free".
+            val waitingForMessageBody = (pending.task.intent == ZaraIntent.WHATSAPP_MESSAGE ||
+                pending.task.intent == ZaraIntent.SMS_MESSAGE) &&
+                (!pending.task.entities.contactName.isNullOrBlank() || !pending.task.entities.phoneNumber.isNullOrBlank())
+
             // If user clearly switched to a completely different explicit command, drop stale clarification
             // and fall through to normal execution of the new command.
-            val switchedIntent = understanding.intent !in setOf(
-                ZaraIntent.CONVERSATION,
-                ZaraIntent.QUESTION_ANSWER,
-                ZaraIntent.UNKNOWN,
-            ) && understanding.intent != pending.task.intent
+            val switchedIntent = !waitingForMessageBody &&
+                understanding.intent !in setOf(
+                    ZaraIntent.CONVERSATION,
+                    ZaraIntent.QUESTION_ANSWER,
+                    ZaraIntent.UNKNOWN,
+                ) &&
+                understanding.intent != pending.task.intent
 
             if (!switchedIntent) {
                 return resolvePendingClarificationTurn(
@@ -112,8 +136,11 @@ object VoiceTaskExecutor {
                     pending = pending,
                     remainingTasks = remaining,
                     userReply = rawText,
+                    understanding = understanding,
+                    isActiveConversation = isActiveConversation,
                     tamil = tamil,
                     onBeforeCall = onBeforeCall,
+                    onStreamSentence = onStreamSentence,
                 )
             }
         }
@@ -124,7 +151,8 @@ object VoiceTaskExecutor {
             return ExecutionOutcome(
                 handled = false,
                 shouldDelegateToAgentCore = true,
-                agentPromptOverride = buildAgentPromptWithContext(understanding, snapshot),
+                agentPromptOverride = null,
+                agentContextNote = contextNote,
                 providerModel = resolveActiveBrainLabel(context),
                 aiInputSummary = rawText.take(120),
             )
@@ -135,7 +163,8 @@ object VoiceTaskExecutor {
             return ExecutionOutcome(
                 handled = false,
                 shouldDelegateToAgentCore = true,
-                agentPromptOverride = buildAgentPromptWithContext(understanding, snapshot),
+                agentPromptOverride = null,
+                agentContextNote = contextNote,
                 providerModel = resolveActiveBrainLabel(context),
                 aiInputSummary = buildAgentPromptWithContext(understanding, snapshot).take(160),
             )
@@ -148,21 +177,60 @@ object VoiceTaskExecutor {
             understanding.subTasks.firstOrNull { it.order == orderId }
         }.ifEmpty { understanding.subTasks }
 
-        val stepReplies = mutableListOf<String>()
-        val toolArgs = mutableListOf<String>()
-        val toolResults = mutableListOf<String>()
-        val errors = mutableListOf<String>()
-        var providerModel = "native_zara"
-        var didPlaceCall = false
+        return runOrderedTasks(
+            context = context,
+            orderedTasks = orderedTasks,
+            understanding = understanding,
+            snapshot = snapshot,
+            tamil = tamil,
+            isActiveConversation = isActiveConversation,
+            onBeforeCall = onBeforeCall,
+            onStreamSentence = onStreamSentence,
+        )
+    }
+
+    private suspend fun runOrderedTasks(
+        context: Context,
+        orderedTasks: List<VoiceSubTask>,
+        understanding: VoiceUnderstanding,
+        snapshot: VoiceSessionContext.ContextSnapshot,
+        tamil: Boolean,
+        isActiveConversation: Boolean,
+        initialReplies: List<String> = emptyList(),
+        initialToolArgs: List<String> = emptyList(),
+        initialToolResults: List<String> = emptyList(),
+        initialErrors: List<String> = emptyList(),
+        initialProducedSongTitle: String? = null,
+        initialProducedArtist: String? = null,
+        initialSearchQuery: String? = null,
+        initialContactName: String? = null,
+        initialOpenedApp: String? = null,
+        initialDidPlaceCall: Boolean = false,
+        initialProviderModel: String? = null,
+        onBeforeCall: (() -> Unit)? = null,
+        onStreamSentence: (suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit)? = null,
+    ): ExecutionOutcome {
+        val contextNote = buildContextSummaryForPrompt(snapshot).takeIf { it.isNotBlank() }
+        val stepReplies = initialReplies.toMutableList()
+        val toolArgs = initialToolArgs.toMutableList()
+        val toolResults = initialToolResults.toMutableList()
+        val errors = initialErrors.toMutableList()
+        var providerModel = initialProviderModel ?: "native_zara"
+        var didPlaceCall = initialDidPlaceCall
         var didEnterStandby = false
         var streamedViaTts = false
         var aiInputSummary = understanding.normalizedText.take(140)
 
-        var lastProducedSongTitle: String? = null
-        var lastProducedArtist: String? = null
-        var recordedSearchQuery: String? = null
-        var recordedContactName: String? = null
-        var recordedOpenedApp: String? = null
+        var lastProducedSongTitle: String? = initialProducedSongTitle
+        var lastProducedArtist: String? = initialProducedArtist
+        var recordedSearchQuery: String? = initialSearchQuery
+        var recordedContactName: String? = initialContactName
+        var recordedOpenedApp: String? = initialOpenedApp
+        var recordedVideoQuery: String? = null
+        var recordedVideoTitle: String? = null
+        var recordedVideoUrl: String? = null
+        var recordedMediaApp: String? = null
+        var recordedMediaTitle: String? = null
 
         for (index in orderedTasks.indices) {
             val task = orderedTasks[index]
@@ -178,14 +246,15 @@ object VoiceTaskExecutor {
                 priorProducedSongTitle = lastProducedSongTitle,
                 remainingTasks = orderedTasks.drop(index + 1),
                 onBeforeCall = onBeforeCall,
-                onStreamSentence = if (orderedTasks.size == 1) onStreamSentence else null,
+                onStreamSentence = if (orderedTasks.size == 1 && initialReplies.isEmpty()) onStreamSentence else null,
             )
 
             if (stepOutcome.shouldDelegateToAgentCore) {
                 return ExecutionOutcome(
                     handled = false,
                     shouldDelegateToAgentCore = true,
-                    agentPromptOverride = buildAgentPromptWithContext(understanding, snapshot),
+                    agentPromptOverride = null,
+                    agentContextNote = contextNote,
                     providerModel = resolveActiveBrainLabel(context),
                     toolArguments = toolArgs,
                     aiInputSummary = buildAgentPromptWithContext(understanding, snapshot).take(160),
@@ -207,6 +276,11 @@ object VoiceTaskExecutor {
             stepOutcome.recordedSearchQuery?.let { recordedSearchQuery = it }
             stepOutcome.recordedContactName?.let { recordedContactName = it }
             stepOutcome.recordedOpenedApp?.let { recordedOpenedApp = it }
+            stepOutcome.recordedVideoQuery?.let { recordedVideoQuery = it }
+            stepOutcome.recordedVideoTitle?.let { recordedVideoTitle = it }
+            stepOutcome.recordedVideoUrl?.let { recordedVideoUrl = it }
+            stepOutcome.recordedMediaApp?.let { recordedMediaApp = it }
+            stepOutcome.recordedMediaTitle?.let { recordedMediaTitle = it }
 
             if (stepOutcome.pausedForClarification) {
                 // Remaining follow-up tasks (if any) are stored with the pending clarification.
@@ -229,7 +303,13 @@ object VoiceTaskExecutor {
             searchQuery = recordedSearchQuery,
             contactName = recordedContactName,
             openedApp = recordedOpenedApp,
-            actionSummary = orderedTasks.joinToString(" -> ") { it.action },
+            actionSummary = orderedTasks.joinToString(" -> ") { it.action }
+                .ifBlank { initialToolArgs.joinToString(" -> ") },
+            videoQuery = recordedVideoQuery,
+            videoTitle = recordedVideoTitle,
+            videoUrl = recordedVideoUrl,
+            mediaApp = recordedMediaApp,
+            mediaTitle = recordedMediaTitle,
         )
 
         val summaryTitle = when {
@@ -275,6 +355,11 @@ object VoiceTaskExecutor {
         val recordedSearchQuery: String? = null,
         val recordedContactName: String? = null,
         val recordedOpenedApp: String? = null,
+        val recordedVideoQuery: String? = null,
+        val recordedVideoTitle: String? = null,
+        val recordedVideoUrl: String? = null,
+        val recordedMediaApp: String? = null,
+        val recordedMediaTitle: String? = null,
     )
 
     private suspend fun executeSingleTask(
@@ -324,7 +409,8 @@ object VoiceTaskExecutor {
 
             ZaraIntent.RECOMMEND_MUSIC -> {
                 val historyPairs = snapshot.recentTurns.map { it.role to it.text }
-                val suggestion = VoiceFastBrain.recommendSong(context, clause, historyPairs)
+                val summary = buildContextSummaryForPrompt(snapshot).takeIf { it.isNotBlank() }
+                val suggestion = VoiceFastBrain.recommendSong(context, clause, historyPairs, summary)
                 SingleStepResult(
                     reply = suggestion.spokenReply,
                     toolArg = "recommend_music(query=${clause.take(60)})",
@@ -346,43 +432,128 @@ object VoiceTaskExecutor {
                 )
             }
 
-            ZaraIntent.YOUTUBE_SEARCH, ZaraIntent.YOUTUBE_PLAY, ZaraIntent.MUSIC_PLAYBACK -> {
+            ZaraIntent.YOUTUBE_SEARCH -> {
+                val resolvedQuery = priorProducedSongTitle
+                    ?: entities.searchQuery
+                    ?: entities.songTitle
+                    ?: snapshot.lastVideoQuery
+                    ?: snapshot.lastSearchQuery
+                if (resolvedQuery.isNullOrBlank()) {
+                    val q = if (tamil) "YouTube-ல என்ன search பண்ணணும்னு சொல்லுங்க." else "What would you like me to search on YouTube?"
+                    requestClarification(task, understanding, remainingTasks, q, "youtube_search(clarify)")
+                } else {
+                    val result = ZaraVideoPlaybackEngine.searchYouTubeOnly(context, resolvedQuery, tamil)
+                    videoResultToStepResult(
+                        toolArg = "${task.action}(query=$resolvedQuery)",
+                        result = result,
+                        fallbackOpenedApp = "YouTube",
+                        markProducedSong = false,
+                        failErrorCode = "youtube_search_failed",
+                    )
+                }
+            }
+
+            ZaraIntent.YOUTUBE_PLAY, ZaraIntent.MUSIC_PLAYBACK -> {
                 val rawSongOrQuery = entities.songTitle ?: entities.searchQuery
                 val resolvedQuery = priorProducedSongTitle
                     ?: rawSongOrQuery
                     ?: if (task.dependsOnOrder != null || VoiceIntelligenceEngine.containsMediaPronoun(clause)) {
-                        snapshot.lastRecommendedSong ?: snapshot.lastSearchQuery
+                        snapshot.lastRecommendedSong ?: snapshot.lastVideoTitle ?: snapshot.lastVideoQuery ?: snapshot.lastSearchQuery
                     } else {
                         null
                     }
 
                 if (resolvedQuery.isNullOrBlank()) {
-                    val q = if (task.intent == ZaraIntent.YOUTUBE_SEARCH) {
-                        if (tamil) "YouTube-ல என்ன search பண்ணணும்னு சொல்லுங்க." else "What would you like me to search on YouTube?"
-                    } else {
-                        if (tamil) "எந்த song play பண்ணணும்னு சொல்லுங்க." else "Which song would you like me to play?"
-                    }
-                    VoiceSessionContext.shared.setPendingClarification(
-                        task = task,
-                        originalUtterance = understanding.originalTranscript,
-                        question = q,
-                        remainingTasks = remainingTasks,
-                    )
-                    SingleStepResult(
-                        reply = q,
-                        toolArg = "${task.action}(clarification)",
-                        toolResult = "clarification_requested",
-                        pausedForClarification = true,
-                    )
+                    val q = if (tamil) "எந்த song play பண்ணணும்னு சொல்லுங்க." else "Which song would you like me to play?"
+                    requestClarification(task, understanding, remainingTasks, q, "${task.action}(clarification)")
                 } else {
-                    val launchReply = ZaraTamilCommandEngine.launchYouTubeQuery(context, resolvedQuery, tamil)
-                    SingleStepResult(
-                        reply = launchReply,
+                    val result = ZaraVideoPlaybackEngine.playYouTubeQuery(context, resolvedQuery, tamil)
+                    videoResultToStepResult(
                         toolArg = "${task.action}(query=$resolvedQuery)",
-                        toolResult = launchReply,
-                        recordedSearchQuery = resolvedQuery,
-                        producedSongTitle = resolvedQuery,
-                        recordedOpenedApp = "YouTube",
+                        result = result,
+                        fallbackOpenedApp = "YouTube",
+                        markProducedSong = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING || task.intent == ZaraIntent.MUSIC_PLAYBACK,
+                        failErrorCode = "youtube_play_failed",
+                    )
+                }
+            }
+
+            ZaraIntent.VIDEO_PLAY -> {
+                val videoSource = entities.otherEntities["video_source"]
+                val videoRef = entities.otherEntities["video_ref"]
+                when {
+                    videoSource == "local" -> {
+                        val result = ZaraVideoPlaybackEngine.playLocalVideo(
+                            context = context,
+                            query = entities.searchQuery ?: entities.songTitle,
+                            preferredPlayerApp = entities.targetApplication,
+                            tamil = tamil,
+                        )
+                        videoResultToStepResult(
+                            toolArg = "video_play_local(app=${entities.targetApplication.orEmpty()},query=${entities.searchQuery.orEmpty()})",
+                            result = result,
+                            fallbackOpenedApp = result.targetPackage ?: entities.targetApplication ?: "Gallery",
+                            markProducedSong = false,
+                            failErrorCode = "local_video_play_failed",
+                        )
+                    }
+
+                    videoRef == "context_or_screen" -> {
+                        if (!priorProducedSongTitle.isNullOrBlank()) {
+                            val result = ZaraVideoPlaybackEngine.playYouTubeQuery(context, priorProducedSongTitle, tamil)
+                            videoResultToStepResult(
+                                toolArg = "video_play_prior(query=$priorProducedSongTitle)",
+                                result = result,
+                                fallbackOpenedApp = "YouTube",
+                                markProducedSong = false,
+                                failErrorCode = "video_play_failed",
+                            )
+                        } else {
+                            val result = ZaraVideoPlaybackEngine.playCurrentOrReferencedVideo(context, snapshot, tamil)
+                            if (result.needsClarification) {
+                                requestClarification(task, understanding, remainingTasks, result.replyText, "video_play(clarify_referenced)")
+                            } else {
+                                videoResultToStepResult(
+                                    toolArg = "video_play_referenced(query=${result.query.orEmpty()})",
+                                    result = result,
+                                    fallbackOpenedApp = result.targetPackage ?: "YouTube",
+                                    markProducedSong = false,
+                                    failErrorCode = "video_play_failed",
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val query = priorProducedSongTitle ?: entities.searchQuery ?: entities.songTitle
+                        if (query.isNullOrBlank()) {
+                            val q = if (tamil) "எந்த video play பண்ணணும்னு சொல்லுங்க." else "Which video would you like me to play?"
+                            requestClarification(task, understanding, remainingTasks, q, "video_play(clarify_query)")
+                        } else {
+                            val result = ZaraVideoPlaybackEngine.playYouTubeQuery(context, query, tamil)
+                            videoResultToStepResult(
+                                toolArg = "${task.action}(query=$query)",
+                                result = result,
+                                fallbackOpenedApp = result.targetPackage ?: "YouTube",
+                                markProducedSong = false,
+                                failErrorCode = "video_play_failed",
+                            )
+                        }
+                    }
+                }
+            }
+
+            ZaraIntent.VIDEO_CONTINUE -> {
+                val result = ZaraVideoPlaybackEngine.continuePreviousVideo(context, snapshot, tamil)
+                if (result.needsClarification) {
+                    requestClarification(task, understanding, remainingTasks, result.replyText, "video_continue(no_previous)")
+                } else {
+                    videoResultToStepResult(
+                        toolArg = "video_continue(query=${result.query.orEmpty()})",
+                        result = result,
+                        fallbackOpenedApp = result.targetPackage ?: "YouTube",
+                        markProducedSong = false,
+                        failErrorCode = "video_continue_failed",
                     )
                 }
             }
@@ -392,23 +563,34 @@ object VoiceTaskExecutor {
                     ?: if (task.intent == ZaraIntent.DEVICE_SETTINGS) "Settings" else null
                 if (targetApp.isNullOrBlank()) {
                     val q = if (tamil) "எந்த app open பண்ணணும்னு சொல்லுங்க." else "Which app would you like me to open?"
-                    SingleStepResult(reply = q, toolArg = "open_app(missing_name)", toolResult = "clarification_requested", pausedForClarification = true)
+                    requestClarification(task, understanding, remainingTasks, q, "open_app(missing_name)")
                 } else if (targetApp.equals("YouTube", ignoreCase = true) && task.intent == ZaraIntent.OPEN_APPLICATION) {
                     val res = ZaraTamilCommandEngine.launchYouTubeHome(context, tamil)
+                    val blockedOrFailed = res.contains("Could not open", ignoreCase = true) || res.contains("முடியல")
                     SingleStepResult(
                         reply = res,
                         toolArg = "open_app(YouTube)",
                         toolResult = res,
-                        recordedOpenedApp = "YouTube",
+                        recordedOpenedApp = if (!blockedOrFailed) "YouTube" else null,
+                        error = if (blockedOrFailed) "app_launch_failed:YouTube" else null,
                     )
                 } else {
                     val launched = ZaraTamilCommandEngine.launchInstalledAppByName(context, targetApp, tamil)
                     if (launched != null) {
+                        val blocked = launched.contains("security policy", ignoreCase = true) ||
+                            launched.contains("Security policy")
+                        val failed = launched.contains("Could not open", ignoreCase = true) ||
+                            launched.contains("முடியல")
                         SingleStepResult(
                             reply = launched,
                             toolArg = "open_app($targetApp)",
                             toolResult = launched,
-                            recordedOpenedApp = targetApp,
+                            recordedOpenedApp = if (!blocked && !failed) targetApp else null,
+                            error = when {
+                                blocked -> "policy_blocked:$targetApp"
+                                failed -> "app_launch_failed:$targetApp"
+                                else -> null
+                            },
                         )
                     } else {
                         val missing = if (tamil) "$targetApp app இந்த device-ல கிடைக்கல." else "I couldn't find $targetApp installed on this device."
@@ -424,31 +606,34 @@ object VoiceTaskExecutor {
 
             ZaraIntent.PHONE_CALL -> {
                 val resolvedContact = entities.contactName ?: if (VoiceIntelligenceEngine.containsMediaPronoun(clause)) snapshot.lastContactName else null
-                val res = ZaraTamilCommandEngine.executeCallByEntities(
-                    context = context,
-                    contactName = resolvedContact,
-                    phoneNumber = entities.phoneNumber,
-                    rawClause = clause,
-                    tamil = tamil,
-                    onBeforeCall = if (remainingTasks.isEmpty()) onBeforeCall else null,
-                )
-                SingleStepResult(
-                    reply = res.replyText,
-                    toolArg = "phone_call(contact=${resolvedContact.orEmpty()},number=${if (entities.phoneNumber != null) "<number>" else ""})",
-                    toolResult = res.replyText,
-                    didPlaceCall = res.didPlaceCall && remainingTasks.isEmpty(),
-                    recordedContactName = resolvedContact,
-                )
+                if (resolvedContact.isNullOrBlank() && entities.phoneNumber.isNullOrBlank() && task.clarificationRequired) {
+                    val q = understanding.clarificationQuestion?.takeIf { understanding.subTasks.size == 1 }
+                        ?: if (tamil) "யாருக்கு அல்லது எந்த number-க்கு call பண்ணணும்?" else "Who would you like to call?"
+                    requestClarification(task, understanding, remainingTasks, q, "phone_call(clarify_target)")
+                } else {
+                    val res = ZaraTamilCommandEngine.executeCallByEntities(
+                        context = context,
+                        contactName = resolvedContact,
+                        phoneNumber = entities.phoneNumber,
+                        rawClause = clause,
+                        tamil = tamil,
+                        onBeforeCall = if (remainingTasks.isEmpty()) onBeforeCall else null,
+                    )
+                    SingleStepResult(
+                        reply = res.replyText,
+                        toolArg = "phone_call(contact=${resolvedContact.orEmpty()},number=${if (entities.phoneNumber != null) "<number>" else ""})",
+                        toolResult = res.replyText,
+                        didPlaceCall = res.didPlaceCall && remainingTasks.isEmpty(),
+                        recordedContactName = resolvedContact,
+                    )
+                }
             }
 
             ZaraIntent.CONTACT_LOOKUP -> {
                 val name = entities.contactName
                 if (name.isNullOrBlank()) {
-                    SingleStepResult(
-                        reply = if (tamil) "யாரோட contact number பார்க்கணும்?" else "Which contact would you like me to look up?",
-                        toolArg = "contact_lookup(missing_name)",
-                        toolResult = "clarification_requested",
-                    )
+                    val q = if (tamil) "யாரோட contact number பார்க்கணும்?" else "Which contact would you like me to look up?"
+                    requestClarification(task, understanding, remainingTasks, q, "contact_lookup(missing_name)")
                 } else {
                     val res = ZaraTamilCommandEngine.resolveContactLookup(context, name)
                     val reply = when (res) {
@@ -547,8 +732,8 @@ object VoiceTaskExecutor {
             }
 
             ZaraIntent.WIFI_CONTROL -> {
-                val res = ZaraTamilCommandEngine.openWifiPanel(context, tamil)
-                SingleStepResult(reply = res, toolArg = "wifi_panel", toolResult = res)
+                val res = ZaraTamilCommandEngine.openWifiPanel(context, tamil, entities.settingAction)
+                SingleStepResult(reply = res, toolArg = "wifi_panel(action=${entities.settingAction ?: "open"})", toolResult = res)
             }
 
             ZaraIntent.FLASHLIGHT_CONTROL -> {
@@ -581,15 +766,16 @@ object VoiceTaskExecutor {
                     VoiceSessionContext.shared.setPendingClarification(task, understanding.originalTranscript, q, remainingTasks)
                     SingleStepResult(reply = q, toolArg = "set_alarm(clarify_time)", toolResult = "clarification_requested", pausedForClarification = true)
                 } else {
-                    val direct = ZaraTamilCommandEngine.setAlarmFromParsed(context, hour, minute, tamil, entities.date)
+                    // Never pass date words ("tomorrow"/"today") as AlarmClock.EXTRA_MESSAGE alarm label
+                    val direct = ZaraTamilCommandEngine.setAlarmFromParsed(context, hour, minute, tamil, label = null)
                     val hhmm = String.format(Locale.US, "%02d:%02d", hour, minute)
+                    val nextAlarm = if (direct != null) AppSystemIntentBridge(context).nextAlarm() else null
                     val reply = if (direct != null) {
-                        if (!entities.date.isNullOrBlank() && tamil) {
-                            "${entities.date} $hhmm-க்கு alarm set பண்ணிட்டேன்."
-                        } else if (!entities.date.isNullOrBlank()) {
-                            "Alarm set for ${entities.date} at $hhmm."
+                        val datePrefix = entities.date?.takeIf { it.isNotBlank() }?.let { "$it " } ?: ""
+                        if (tamil) {
+                            "${datePrefix}$hhmm-க்கு alarm set பண்ணிட்டேன்."
                         } else {
-                            direct
+                            "Alarm set for ${datePrefix}$hhmm."
                         }
                     } else {
                         if (tamil) "Alarm app open பண்ண முடியல." else "Could not open the Clock app to set the alarm."
@@ -597,7 +783,7 @@ object VoiceTaskExecutor {
                     SingleStepResult(
                         reply = reply,
                         toolArg = "set_alarm(hour=$hour,minute=$minute,date=${entities.date.orEmpty()})",
-                        toolResult = reply,
+                        toolResult = if (nextAlarm != null) "$reply [next_alarm=$nextAlarm]" else reply,
                         error = if (direct == null) "alarm_intent_failed" else null,
                     )
                 }
@@ -607,7 +793,7 @@ object VoiceTaskExecutor {
                 val secs = entities.durationSeconds
                 if (secs == null || secs <= 0) {
                     val q = if (tamil) "எவ்வளவு நேரத்துக்கு timer set பண்ணணும்?" else "How long should I set the timer for?"
-                    SingleStepResult(reply = q, toolArg = "set_timer(clarify_duration)", toolResult = "clarification_requested", pausedForClarification = true)
+                    requestClarification(task, understanding, remainingTasks, q, "set_timer(clarify_duration)")
                 } else {
                     val res = AppSystemIntentBridge(context).dispatch(SystemIntentSpec.SetTimer(secs, null))
                     val reply = if (res.success) {
@@ -633,7 +819,7 @@ object VoiceTaskExecutor {
                 val dest = entities.location
                 if (dest.isNullOrBlank()) {
                     val q = if (tamil) "எந்த இடத்துக்கு route போடணும்?" else "Where would you like to navigate?"
-                    SingleStepResult(reply = q, toolArg = "navigate(missing_destination)", toolResult = "clarification_requested", pausedForClarification = true)
+                    requestClarification(task, understanding, remainingTasks, q, "navigate(missing_destination)")
                 } else {
                     val res = AppSystemIntentBridge(context).dispatch(SystemIntentSpec.Navigate(dest, null))
                     val reply = if (res.success) {
@@ -683,7 +869,17 @@ object VoiceTaskExecutor {
                     SingleStepResult(reply = msg, toolArg = "notifications_read(disabled)", toolResult = "permission_required")
                 } else {
                     val items = bridge.activeNotifications()
-                    val safeItems = items.filter { n ->
+                    val restrictedApps = AppRestrictedApps.get(context)
+                    val policyFiltered = NotificationDigest.select(
+                        snapshots = items,
+                        includeOngoing = false,
+                        packageFilter = null,
+                        limit = 6,
+                        isBlocked = { pkg ->
+                            NotificationDigest.isSensitivePackage(pkg) || restrictedApps.contains(pkg)
+                        },
+                    )
+                    val safeItems = policyFiltered.filter { n ->
                         val body = "${n.title.orEmpty()} ${n.text.orEmpty()}"
                         !PiiFirewall.isLikelySensitive(body) &&
                             !body.contains("otp", ignoreCase = true) &&
@@ -693,14 +889,14 @@ object VoiceTaskExecutor {
                     val reply = if (items.isEmpty()) {
                         if (tamil) "இப்போ notifications எதுவும் இல்ல." else "You have no active notifications right now."
                     } else if (safeItems.isEmpty()) {
-                        if (tamil) "${items.size} sensitive / OTP notifications இருக்கு — privacy-க்காக அதை நான் சத்தமா படிக்கல." else "You have ${items.size} sensitive notifications (such as OTP or private alerts) that I'm keeping private."
+                        if (tamil) "${items.size} private / ongoing notifications இருக்கு — privacy-க்காக அதை நான் சத்தமா படிக்கல." else "You have ${items.size} private or ongoing notifications that I'm keeping private."
                     } else {
                         val summary = safeItems.joinToString("; ") {
-                            val t = SecretPatterns.redact(it.title.orEmpty())
-                            val msg = SecretPatterns.redact(it.text.orEmpty()).take(60)
+                            val t = SecretPatterns.redact(NotificationDigest.clip(it.title, 80).orEmpty())
+                            val msg = SecretPatterns.redact(NotificationDigest.clip(it.text, 80).orEmpty())
                             "${it.appName}: $t $msg".trim()
                         }
-                        if (tamil) "Recent notifications: $summary." else "Recent notifications: $summary."
+                        "Recent notifications: $summary."
                     }
                     SingleStepResult(reply = reply, toolArg = "notifications_read(count=${items.size})", toolResult = "read=${safeItems.size},total=${items.size}")
                 }
@@ -773,30 +969,15 @@ object VoiceTaskExecutor {
             }
         }
 
-        // Single-sentence completion if invoked inside multi-step plan (or if stream wasn't passed)
-        val brain = BrainChat.resolve(context)
-        if (brain != null) {
-            val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, raw)
-            val tamilMix = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
-            val prompt = buildString {
-                appendLine(
-                    ZaraLanguagePolicy.buildConversationalSystemPrompt(
-                        mode = replyMode,
-                        contextSummary = contextSummary,
-                        detailedRequested = ZaraLanguagePolicy.isExplanationRequest(raw),
-                    ),
-                )
-                append("User: ").append(inputToModel)
-            }
-            val reply = BrainChat.complete(
-                brain = brain,
-                prompt = prompt,
-                temperature = 0.5,
-                httpClient = VoiceFastBrain.streamClient,
+        // Multi-turn completion if invoked inside multi-step plan, LiveVoice, or typed overlay input
+        if (BrainChat.resolve(context) != null) {
+            val reply = VoiceFastBrain.reply(
+                context = context,
+                userText = inputToModel,
+                recentTurns = history,
+                contextSummary = contextSummary,
             )
-                ?.let { VoiceFastBrain.cleanForSpeech(it, tamilMix) }
-                ?.takeIf { it.isNotBlank() }
-            if (reply != null) {
+            if (!reply.isNullOrBlank()) {
                 return SingleStepResult(
                     reply = reply,
                     toolArg = "fast_brain_complete",
@@ -822,93 +1003,238 @@ object VoiceTaskExecutor {
         return SingleStepResult(shouldDelegateToAgentCore = true)
     }
 
+    private fun requestClarification(
+        task: VoiceSubTask,
+        understanding: VoiceUnderstanding,
+        remainingTasks: List<VoiceSubTask>,
+        question: String,
+        toolArg: String,
+        recordedContactName: String? = null,
+        updatedEntities: ExtractedEntities = task.entities,
+    ): SingleStepResult {
+        VoiceSessionContext.shared.setPendingClarification(
+            task = task.copy(entities = updatedEntities),
+            originalUtterance = understanding.originalTranscript,
+            question = question,
+            remainingTasks = remainingTasks,
+        )
+        return SingleStepResult(
+            reply = question,
+            toolArg = toolArg,
+            toolResult = "clarification_requested",
+            pausedForClarification = true,
+            recordedContactName = recordedContactName,
+        )
+    }
+
     private suspend fun resolvePendingClarificationTurn(
         context: Context,
         pending: VoiceSessionContext.PendingClarification,
         remainingTasks: List<VoiceSubTask>,
         userReply: String,
+        understanding: VoiceUnderstanding,
+        isActiveConversation: Boolean,
         tamil: Boolean,
         onBeforeCall: (() -> Unit)?,
+        onStreamSentence: (suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit)?,
     ): ExecutionOutcome {
         val cleanReply = userReply.trim()
         VoiceSessionContext.shared.recordUserTurn(cleanReply, pending.task.intent.name)
-        val replySteps = mutableListOf<String>()
-        val toolArgs = mutableListOf<String>()
-        var recordedContact: String? = pending.task.entities.contactName
-        var recordedApp: String? = null
+        val snapshot = VoiceSessionContext.shared.snapshot()
 
         val pTask = pending.task
-        when (pTask.intent) {
-            ZaraIntent.WHATSAPP_MESSAGE -> {
+        val mergedTask: VoiceSubTask? = when (pTask.intent) {
+            ZaraIntent.WHATSAPP_MESSAGE, ZaraIntent.SMS_MESSAGE -> {
                 val recipient = pTask.entities.contactName ?: pTask.entities.phoneNumber
                 if (recipient.isNullOrBlank()) {
-                    val cleanRec = VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply) ?: cleanReply
-                    val q = if (tamil) "WhatsApp-ல $cleanRec-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $cleanRec on WhatsApp?"
+                    val cleanRec = VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply)
+                        ?: ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(cleanReply)
+                        ?: cleanReply
+                    val q = if (pTask.intent == ZaraIntent.WHATSAPP_MESSAGE) {
+                        if (tamil) "WhatsApp-ல $cleanRec-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $cleanRec on WhatsApp?"
+                    } else {
+                        if (tamil) "$cleanRec-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $cleanRec?"
+                    }
+                    val digits = ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(cleanReply)
                     VoiceSessionContext.shared.setPendingClarification(
-                        pTask.copy(entities = pTask.entities.copy(contactName = cleanRec)),
+                        pTask.copy(
+                            entities = pTask.entities.copy(
+                                contactName = if (digits == null) cleanRec else null,
+                                phoneNumber = digits,
+                            ),
+                        ),
                         pending.originalUtterance,
                         q,
                         remainingTasks,
                     )
-                    replySteps += q
-                } else {
-                    val res = ZaraTamilCommandEngine.openWhatsAppChat(context, recipient, cleanReply, tamil)
-                    replySteps += res
-                    toolArgs += "whatsapp(recipient=$recipient,message=<${cleanReply.length}c>)"
-                    recordedContact = recipient
-                    recordedApp = "WhatsApp"
-                }
-            }
-
-            ZaraIntent.SMS_MESSAGE -> {
-                val recipient = pTask.entities.contactName ?: pTask.entities.phoneNumber
-                if (recipient.isNullOrBlank()) {
-                    val cleanRec = VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply) ?: cleanReply
-                    val q = if (tamil) "$cleanRec-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $cleanRec?"
-                    VoiceSessionContext.shared.setPendingClarification(
-                        pTask.copy(entities = pTask.entities.copy(contactName = cleanRec)),
-                        pending.originalUtterance,
-                        q,
-                        remainingTasks,
+                    VoiceSessionContext.shared.recordAssistantTurn(text = q, contactName = cleanRec, actionSummary = "clarify_body")
+                    return ExecutionOutcome(
+                        handled = true,
+                        replyText = q,
+                        summaryTitle = pTask.intent.name.lowercase(Locale.ROOT).replace('_', ' ').replaceFirstChar { it.uppercase() },
+                        providerModel = "native_clarification",
+                        toolArguments = listOf("clarify_message_body"),
+                        toolResultSummary = q,
                     )
-                    replySteps += q
-                } else {
-                    val smsStep = dispatchSmsPreFill(context, recipient, cleanReply, tamil)
-                    replySteps += smsStep.reply
-                    smsStep.toolArg?.let { toolArgs += it }
-                    recordedContact = recipient
-                    recordedApp = "Messages"
                 }
+                pTask.copy(
+                    clarificationRequired = false,
+                    entities = pTask.entities.copy(messageContent = cleanReply),
+                )
             }
 
             ZaraIntent.SET_ALARM -> {
-                val alarmRes = ZaraTamilCommandEngine.trySetAlarmFromUtterance(context, cleanReply.lowercase(Locale.ROOT), tamil)
-                replySteps += (alarmRes ?: if (tamil) "சரியான நேரம் சொல்லுங்க, alarm set பண்றேன்." else "Please specify a valid time for the alarm.")
-                toolArgs += "set_alarm_clarified"
+                val alarmParse = VoiceIntelligenceEngine.analyze("set alarm $cleanReply")
+                val parsed = alarmParse.subTasks.firstOrNull { it.intent == ZaraIntent.SET_ALARM }?.entities
+                if (parsed?.alarmHour == null) {
+                    val directTry = ZaraTamilCommandEngine.trySetAlarmFromUtterance(
+                        context = context,
+                        lower = cleanReply.lowercase(Locale.ROOT),
+                        tamil = tamil,
+                        requireKeyword = false,
+                    )
+                    if (directTry != null) {
+                        return if (remainingTasks.isNotEmpty()) {
+                            runOrderedTasks(
+                                context = context,
+                                orderedTasks = remainingTasks,
+                                understanding = understanding,
+                                snapshot = snapshot,
+                                tamil = tamil,
+                                isActiveConversation = isActiveConversation,
+                                initialReplies = listOf(directTry),
+                                initialToolArgs = listOf("set_alarm_clarified"),
+                                onBeforeCall = onBeforeCall,
+                                onStreamSentence = onStreamSentence,
+                            )
+                        } else {
+                            VoiceSessionContext.shared.recordAssistantTurn(text = directTry, actionSummary = "clarification_resolved:SET_ALARM")
+                            ExecutionOutcome(
+                                handled = true,
+                                replyText = directTry,
+                                summaryTitle = "Set alarm",
+                                providerModel = "native_clarification",
+                                toolArguments = listOf("set_alarm_clarified"),
+                                toolResultSummary = directTry,
+                            )
+                        }
+                    }
+                    val retryQ = if (tamil) "சரியான நேரம் சொல்லுங்க, alarm set பண்றேன்." else "Please specify a valid time for the alarm."
+                    VoiceSessionContext.shared.setPendingClarification(pTask, pending.originalUtterance, retryQ, remainingTasks)
+                    VoiceSessionContext.shared.recordAssistantTurn(text = retryQ, actionSummary = "clarify_alarm_retry")
+                    return ExecutionOutcome(
+                        handled = true,
+                        replyText = retryQ,
+                        summaryTitle = "Set alarm",
+                        providerModel = "native_clarification",
+                        toolArguments = listOf("set_alarm_retry"),
+                        toolResultSummary = retryQ,
+                    )
+                }
+                pTask.copy(
+                    clarificationRequired = false,
+                    entities = pTask.entities.copy(
+                        alarmHour = parsed.alarmHour,
+                        alarmMinute = parsed.alarmMinute ?: 0,
+                        time = parsed.time,
+                        date = parsed.date ?: pTask.entities.date,
+                    ),
+                )
             }
 
-            else -> {
-                val res = ZaraTamilCommandEngine.launchYouTubeQuery(context, cleanReply, tamil)
-                replySteps += res
-                toolArgs += "youtube_clarified($cleanReply)"
-                recordedApp = "YouTube"
+            ZaraIntent.PHONE_CALL -> {
+                val phone = ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(cleanReply)
+                val contact = if (phone == null) {
+                    VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply) ?: cleanReply
+                } else null
+                pTask.copy(
+                    rawClause = cleanReply,
+                    clarificationRequired = false,
+                    entities = pTask.entities.copy(contactName = contact, phoneNumber = phone),
+                )
             }
+
+            ZaraIntent.CONTACT_LOOKUP -> pTask.copy(
+                rawClause = cleanReply,
+                clarificationRequired = false,
+                entities = pTask.entities.copy(
+                    contactName = VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply) ?: cleanReply,
+                ),
+            )
+
+            ZaraIntent.OPEN_APPLICATION -> pTask.copy(
+                rawClause = cleanReply,
+                clarificationRequired = false,
+                entities = pTask.entities.copy(targetApplication = cleanReply),
+            )
+
+            ZaraIntent.SET_TIMER -> {
+                val timerParse = VoiceIntelligenceEngine.analyze("set timer $cleanReply")
+                val secs = timerParse.subTasks.firstOrNull { it.intent == ZaraIntent.SET_TIMER }?.entities?.durationSeconds
+                if (secs == null || secs <= 0) {
+                    val retryQ = if (tamil) "எத்தனை நிமிஷம் அல்லது செகண்ட் timer வைக்கணும்?" else "How many minutes or seconds should I set the timer for?"
+                    VoiceSessionContext.shared.setPendingClarification(pTask, pending.originalUtterance, retryQ, remainingTasks)
+                    VoiceSessionContext.shared.recordAssistantTurn(text = retryQ, actionSummary = "clarify_timer_retry")
+                    return ExecutionOutcome(
+                        handled = true,
+                        replyText = retryQ,
+                        summaryTitle = "Set timer",
+                        providerModel = "native_clarification",
+                        toolArguments = listOf("set_timer_retry"),
+                        toolResultSummary = retryQ,
+                    )
+                }
+                pTask.copy(clarificationRequired = false, entities = pTask.entities.copy(durationSeconds = secs))
+            }
+
+            ZaraIntent.NAVIGATION -> pTask.copy(
+                rawClause = cleanReply,
+                clarificationRequired = false,
+                entities = pTask.entities.copy(location = cleanReply),
+            )
+
+            ZaraIntent.YOUTUBE_SEARCH, ZaraIntent.YOUTUBE_PLAY, ZaraIntent.MUSIC_PLAYBACK,
+            ZaraIntent.VIDEO_PLAY, ZaraIntent.VIDEO_CONTINUE, -> {
+                val cleanQ = VoiceIntelligenceEngine.extractSearchOrMediaQuery(cleanReply, preserveSongsPlural = true) ?: cleanReply
+                pTask.copy(
+                    rawClause = cleanReply,
+                    clarificationRequired = false,
+                    entities = pTask.entities.copy(
+                        searchQuery = cleanQ,
+                        songTitle = if (pTask.intent != ZaraIntent.YOUTUBE_SEARCH) cleanQ else null,
+                        otherEntities = pTask.entities.otherEntities - "video_ref",
+                    ),
+                )
+            }
+
+            else -> null
         }
 
-        val combined = replySteps.joinToString(" ")
-        VoiceSessionContext.shared.recordAssistantTurn(
-            text = combined,
-            contactName = recordedContact,
-            openedApp = recordedApp,
-            actionSummary = "clarification_resolved:${pTask.intent.name}",
-        )
-        return ExecutionOutcome(
-            handled = true,
-            replyText = combined,
-            summaryTitle = pTask.intent.name.lowercase(Locale.ROOT).replace('_', ' ').replaceFirstChar { it.uppercase() },
-            providerModel = "native_clarification",
-            toolArguments = toolArgs,
-            toolResultSummary = combined,
+        if (mergedTask == null) {
+            // Never dump unknown clarifications blindly to YouTube — run normal NLU/Agent pipeline cleanly.
+            val fallbackTasks = understanding.subTasks.ifEmpty { listOf(pTask.copy(rawClause = cleanReply)) }
+            return runOrderedTasks(
+                context = context,
+                orderedTasks = fallbackTasks,
+                understanding = understanding,
+                snapshot = snapshot,
+                tamil = tamil,
+                isActiveConversation = isActiveConversation,
+                onBeforeCall = onBeforeCall,
+                onStreamSentence = onStreamSentence,
+            )
+        }
+
+        return runOrderedTasks(
+            context = context,
+            orderedTasks = listOf(mergedTask) + remainingTasks,
+            understanding = understanding,
+            snapshot = snapshot,
+            tamil = tamil,
+            isActiveConversation = isActiveConversation,
+            initialProviderModel = "native_clarification",
+            onBeforeCall = onBeforeCall,
+            onStreamSentence = if (remainingTasks.isEmpty()) onStreamSentence else null,
         )
     }
 
@@ -977,20 +1303,30 @@ object VoiceTaskExecutor {
         snapshot.lastUserUtterance?.let { add("Last user utterance: \"${it.take(140)}\"") }
         snapshot.lastAssistantReply?.let { add("Last Zara reply: \"${it.take(220)}\"") }
         snapshot.lastRecommendedSong?.let { add("Last recommended/played song: \"$it\"") }
+        snapshot.lastVideoTitle?.let { add("Last video title: \"$it\"") }
+            ?: snapshot.lastVideoQuery?.let { add("Last video query: \"$it\"") }
+        snapshot.lastMediaTitle?.let { add("Last media playing: \"$it\"") }
         snapshot.lastSearchQuery?.let { add("Last search query: \"$it\"") }
         snapshot.lastContactName?.let { add("Last contact: \"$it\"") }
         snapshot.lastOpenedApp?.let { add("Last opened app: \"$it\"") }
         snapshot.lastActionSummary?.let { add("Last action: $it") }
     }.joinToString(" | ")
 
-    private fun buildContextAugmentedUserInput(
+    internal fun buildContextAugmentedUserInput(
         clause: String,
         understanding: VoiceUnderstanding,
         snapshot: VoiceSessionContext.ContextSnapshot,
     ): String {
         val summary = buildContextSummaryForPrompt(snapshot)
-        return if (summary.isNotBlank() && understanding.language != SpokenLanguage.ENGLISH) {
-            clause
+        if (summary.isBlank()) return clause
+        val lower = clause.lowercase(Locale.ROOT)
+        val isShortOrAnaphoric = lower.split(Regex("\\s+")).size <= 7 ||
+            VoiceIntelligenceEngine.containsMediaPronoun(clause) ||
+            ZaraLanguagePolicy.isExplanationRequest(clause) ||
+            listOf("why", "how", "what about", "explain", "simpler", "first", "second", "previous", "last", "same", "yen", "epdi", "athu", "ithu", "munnadi")
+                .any { lower.contains(it) }
+        return if (snapshot.recentTurns.isEmpty() || isShortOrAnaphoric) {
+            "$clause [Active context: $summary]"
         } else {
             clause
         }
@@ -1002,20 +1338,34 @@ object VoiceTaskExecutor {
     ): String {
         val base = understanding.finalTranscript.trim()
         val summary = buildContextSummaryForPrompt(snapshot)
-        if (summary.isBlank()) return base
-        // Only enrich AgentCore if there's an implicit reference or multi-turn question
-        val lower = base.lowercase(Locale.ROOT)
-        val hasRef = VoiceIntelligenceEngine.containsMediaPronoun(base) ||
-            lower.contains("purinjucha") ||
-            lower.contains("earlier") ||
-            lower.contains("munnadi") ||
-            lower.contains("same") ||
-            lower.contains("அதையே")
-        return if (hasRef) {
-            "$base\n\n[Active voice session context: $summary]"
-        } else {
-            base
-        }
+        return if (summary.isNotBlank()) "$base\n\n[Active voice session context: $summary]" else base
+    }
+
+    private fun videoResultToStepResult(
+        toolArg: String,
+        result: ZaraVideoPlaybackEngine.PlaybackResult,
+        fallbackOpenedApp: String,
+        markProducedSong: Boolean,
+        failErrorCode: String,
+    ): SingleStepResult {
+        val isFailed = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.FAILED
+        val isPlaying = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING
+        val title = result.videoTitle ?: result.query
+        val openedApp = if (!isFailed) (result.targetPackage ?: fallbackOpenedApp) else null
+        return SingleStepResult(
+            reply = result.replyText,
+            toolArg = toolArg,
+            toolResult = "status=${result.status.name};${result.verificationEvidence}",
+            error = if (isFailed) failErrorCode else null,
+            recordedSearchQuery = result.query,
+            recordedVideoQuery = result.query,
+            recordedVideoTitle = title,
+            recordedVideoUrl = result.targetUrl,
+            recordedOpenedApp = openedApp,
+            producedSongTitle = if (markProducedSong) title else null,
+            recordedMediaTitle = if (isPlaying) title else null,
+            recordedMediaApp = if (isPlaying) openedApp else null,
+        )
     }
 
     private fun resolveActiveBrainLabel(context: Context): String = runCatching {

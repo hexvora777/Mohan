@@ -26,6 +26,9 @@ import java.util.concurrent.TimeUnit
 object VoiceFastBrain {
 
     private const val TAG = "VoiceFastBrain"
+    private const val MAX_RECENT_TURNS = 8
+    private const val MAX_TURN_CHARS = 500
+    private const val FAST_MAX_TOKENS = 420
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val NON_TAMIL_INDIC_REGEX = Regex("[\\u0900-\\u0B7F\\u0C00-\\u0D7F]+")
 
@@ -65,22 +68,28 @@ object VoiceFastBrain {
         context: Context,
         userRequest: String,
         recentTurns: List<Pair<String, String>> = emptyList(),
+        contextSummary: String? = null,
     ): SongSuggestion = withContext(Dispatchers.IO) {
         val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userRequest)
         val tamilMix = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
         val brain = BrainChat.resolve(context)
         if (brain != null) {
-            val prompt = buildString {
-                appendLine(ZaraLanguagePolicy.buildConversationalSystemPrompt(replyMode, contextSummary = null))
+            val sysPrompt = buildString {
+                appendLine(ZaraLanguagePolicy.buildConversationalSystemPrompt(replyMode, contextSummary = contextSummary))
                 appendLine("TASK: Recommend ONE great Tamil (or matching user request) song that actually fits what the user asked for.")
-                appendLine("Respond in 1-2 short warm spoken sentences, putting the exact song title in double quotes like \"Munbe Vaa\" followed by artist/movie (e.g., \"Munbe Vaa\" by AR Rahman).")
-                if (recentTurns.isNotEmpty()) {
-                    appendLine("Recent conversation (avoid repeating these if recently suggested):")
-                    recentTurns.takeLast(4).forEach { (r, t) -> appendLine("- $r: ${t.take(160)}") }
-                }
-                append("User: $userRequest")
+                append("Respond in 1-2 short warm spoken sentences, putting the exact song title in double quotes like \"Munbe Vaa\" followed by artist/movie (e.g., \"Munbe Vaa\" by AR Rahman).")
             }
-            val aiReply = BrainChat.complete(brain, prompt, temperature = 0.7, httpClient = streamClient)
+            val historyMessages = recentTurns.takeLast(MAX_RECENT_TURNS)
+                .filter { it.second.isNotBlank() }
+                .map { (r, t) -> r to t.take(MAX_TURN_CHARS) } + ("user" to userRequest)
+            val aiReply = BrainChat.completeMessages(
+                brain = brain,
+                messages = historyMessages,
+                systemPrompt = sysPrompt,
+                temperature = 0.7,
+                maxTokens = FAST_MAX_TOKENS,
+                httpClient = streamClient,
+            )
                 ?.let { cleanForSpeech(it, tamilMix) }
                 ?.takeIf { it.isNotBlank() }
             if (aiReply != null) {
@@ -95,7 +104,7 @@ object VoiceFastBrain {
         }
         // Offline / keyless graceful suggestion
         val fallbackReply = if (tamilMix) {
-            "ஒரு நல்ல song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
+            "ஒரு நல்ல Tamil song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
         } else {
             "I'd suggest \"Munbe Vaa\" by AR Rahman — it's a timeless Tamil melody."
         }
@@ -113,6 +122,37 @@ object VoiceFastBrain {
         val artist: String?,
         val providerModel: String,
     )
+
+    /**
+     * Multi-turn non-streaming conversational completion used by LiveVoice, typed overlay input,
+     * and multi-step voice plans so history and context are preserved identically to [streamReply].
+     */
+    suspend fun reply(
+        context: Context,
+        userText: String,
+        recentTurns: List<Pair<String, String>> = emptyList(),
+        contextSummary: String? = null,
+    ): String? = withContext(Dispatchers.IO) {
+        val brain = BrainChat.resolve(context) ?: return@withContext null
+        val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userText)
+        val tamilPrimary = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
+        val systemPrompt = ZaraLanguagePolicy.buildConversationalSystemPrompt(
+            mode = replyMode,
+            contextSummary = contextSummary,
+            detailedRequested = ZaraLanguagePolicy.isExplanationRequest(userText),
+        )
+        val historyMessages = recentTurns.takeLast(MAX_RECENT_TURNS)
+            .filter { it.second.isNotBlank() }
+            .map { (r, m) -> r to m.take(MAX_TURN_CHARS) } + ("user" to userText)
+        BrainChat.completeMessages(
+            brain = brain,
+            messages = historyMessages,
+            systemPrompt = systemPrompt,
+            temperature = 0.5,
+            maxTokens = FAST_MAX_TOKENS,
+            httpClient = streamClient,
+        )?.let { cleanForSpeech(it, tamilPrimary) }?.takeIf { it.isNotBlank() }
+    }
 
     /**
      * Stream a conversational answer via SSE and invoke [onChunk] on each complete sentence.
@@ -136,8 +176,8 @@ object VoiceFastBrain {
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
-            for ((role, msg) in recentTurns.takeLast(6)) {
-                if (msg.isNotBlank()) put(JSONObject().put("role", role).put("content", msg.take(360)))
+            for ((role, msg) in recentTurns.takeLast(MAX_RECENT_TURNS)) {
+                if (msg.isNotBlank()) put(JSONObject().put("role", role).put("content", msg.take(MAX_TURN_CHARS)))
             }
             put(JSONObject().put("role", "user").put("content", userText))
         }
@@ -146,7 +186,7 @@ object VoiceFastBrain {
             put("model", brain.modelId)
             put("messages", messages)
             put("temperature", 0.5)
-            put("max_tokens", 280)
+            put("max_tokens", FAST_MAX_TOKENS)
             put("stream", true)
             if (brain.modelId.lowercase(Locale.ROOT).contains("gemini")) {
                 val thinking = if (GeminiThinkingWire.usesThinkingLevel(brain.modelId)) {

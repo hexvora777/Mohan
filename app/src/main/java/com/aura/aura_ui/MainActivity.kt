@@ -644,6 +644,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         // Restore normal interaction when the user brings Aura itself back.
         setMainWindowTouchPassthrough(false)
+        com.aura.aura_ui.mcp.bridge.AppContactsBridge.triggerBackgroundSync(this, lifecycleScope)
         // Home-first UX: the overlay opens only via "Start chatting" — never on resume.
         // (The old auto-launch here was what made the app impossible to open normally.)
     }

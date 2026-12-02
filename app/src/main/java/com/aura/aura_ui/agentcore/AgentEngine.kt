@@ -152,6 +152,8 @@ class AgentEngine(
         quiet: Boolean = false,
         /** Show the reply as the model writes it ([AgentEvent.Streaming]); the chat sets it. */
         stream: Boolean = false,
+        /** Optional voice session context injected for the model without altering stored user text or handOff matching. */
+        contextNote: String? = null,
     ): Flow<AgentEvent> = channelFlow {
         refusal(text)?.let { reason ->
             threads.append(threadId, ItemKind.USER, text, attachments = attachments)
@@ -186,7 +188,12 @@ class AgentEngine(
         onTurn(true, mode)
         if (mode == RunMode.FOREGROUND) markRunning(threadId, text)
         // A hand-off saved the chat turn's work, which already holds the request: say only "go on".
-        val said = if (continuesHandOff && stored.messages.isNotEmpty()) CONTINUE_ON_SCREEN else text
+        val baseSaid = if (continuesHandOff && stored.messages.isNotEmpty()) CONTINUE_ON_SCREEN else text
+        val said = if (!contextNote.isNullOrBlank() && !continuesHandOff) {
+            "<voice_session_context>\n$contextNote\n</voice_session_context>\n\n$baseSaid"
+        } else {
+            baseSaid
+        }
         val ended = try {
             val answer = execute(main, turn, run, stored.messages.isEmpty(), text, said, attachments, carried, stream)
             if (run.end == TurnEnd.HANDED_OFF) {

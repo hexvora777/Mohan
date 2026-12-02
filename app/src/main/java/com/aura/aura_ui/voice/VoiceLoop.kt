@@ -83,6 +83,8 @@ class VoiceLoop(
     @Volatile private var lastBargeInDecision: String = ""
     @Volatile private var lastVadResult: String = ""
     @Volatile private var queuedReplyBeforeOpen: Pair<String, After>? = null
+    private val queuedStreamChunksBeforeOpen = mutableListOf<Pair<String, Boolean>>()
+    @Volatile private var queuedStreamFinishBeforeOpen: Pair<String, After>? = null
 
     private fun defaultSessionStateFor(phase: Phase): VoiceSessionState = when (phase) {
         Phase.OFF, Phase.IDLE -> VoiceSessionState.IDLE
@@ -255,6 +257,9 @@ class VoiceLoop(
 
     val usesLive: Boolean get() = io is LiveVoice
 
+    val willUseLive: Boolean
+        get() = io is LiveVoice || (opening?.isActive == true && CompanionConfig(context).let { it.useGeminiLive && !it.byokKey().isNullOrBlank() })
+
     private val listener: VoiceIo.Listener = object : VoiceIo.Listener {
         override fun onUserSpeech(started: Boolean) {
             userSpeakingNow = started
@@ -396,19 +401,41 @@ class VoiceLoop(
             val voice = chooseVoice()
             if (!voice.open()) {
                 voice.close()
-                queuedReplyBeforeOpen = null
+                clearQueuedBeforeOpen()
                 setPhase(Phase.OFF, reason = "voice_open_failed", sessionStateOverride = VoiceSessionState.ERROR)
                 return@launch
             }
             io = voice
             val queued = queuedReplyBeforeOpen
-            queuedReplyBeforeOpen = null
+            val queuedChunks = synchronized(queuedStreamChunksBeforeOpen) {
+                queuedStreamChunksBeforeOpen.toList().also { queuedStreamChunksBeforeOpen.clear() }
+            }
+            val queuedFinish = queuedStreamFinishBeforeOpen
+            clearQueuedBeforeOpen()
             when {
                 queued != null -> reply(queued.first, queued.second)
+                queuedChunks.isNotEmpty() -> {
+                    val runningText = StringBuilder()
+                    queuedChunks.forEachIndexed { idx, (chunk, flushFlag) ->
+                        if (runningText.isNotEmpty()) runningText.append(' ')
+                        runningText.append(chunk)
+                        replyChunk(chunk, flushFlag || idx == 0, runningText.toString(), queuedFinish?.second ?: After.FOLLOW_UP)
+                    }
+                    if (queuedFinish != null) {
+                        finishStreamReply(queuedFinish.first.ifBlank { runningText.toString() }, queuedFinish.second)
+                    }
+                }
+                queuedFinish != null -> applyAfter(queuedFinish.second, reason = "empty_stream_reply")
                 greet -> reply(greeting(), After.FOLLOW_UP)
                 else -> listen(reason = "initial_listen")
             }
         }
+    }
+
+    private fun clearQueuedBeforeOpen() {
+        queuedReplyBeforeOpen = null
+        synchronized(queuedStreamChunksBeforeOpen) { queuedStreamChunksBeforeOpen.clear() }
+        queuedStreamFinishBeforeOpen = null
     }
 
     /** Open the mic indefinitely until the person speaks, says "Standby", or taps Pause (zero timeout). */
@@ -416,7 +443,7 @@ class VoiceLoop(
         @Suppress("UNUSED_PARAMETER") windowMs: Long? = null,
         reason: String = "listen_requested",
     ) {
-        queuedReplyBeforeOpen = null
+        clearQueuedBeforeOpen()
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         speakingWatchdogJob?.cancel()
@@ -440,7 +467,7 @@ class VoiceLoop(
 
     /** Enter unlimited Standby (`IDLE`) listening silently for "Hey Zara" or offline "Hey AURA". */
     fun quiet(keepStandbyWake: Boolean = true) {
-        queuedReplyBeforeOpen = null
+        clearQueuedBeforeOpen()
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         speakingWatchdogJob?.cancel()
@@ -512,8 +539,17 @@ class VoiceLoop(
 
     /** Stream one sentence chunk of a conversational reply so TTS begins immediately. */
     fun replyChunk(chunk: String, isFirst: Boolean, fullSoFar: String, then: After) {
-        val voice = io ?: return
         if (chunk.isBlank()) return
+        val voice = io
+        if (voice == null) {
+            if (opening?.isActive == true) {
+                synchronized(queuedStreamChunksBeforeOpen) {
+                    queuedStreamChunksBeforeOpen += chunk to isFirst
+                }
+                queuedStreamFinishBeforeOpen = fullSoFar to then
+            }
+            return
+        }
         if (isFirst) {
             listenPrepJob?.cancel()
             thinkingWatchdogJob?.cancel()
@@ -546,7 +582,13 @@ class VoiceLoop(
 
     /** Finish a streamed reply so follow-up listening resumes right after queued chunks complete. */
     fun finishStreamReply(fullText: String, then: After) {
-        val voice = io ?: return
+        val voice = io
+        if (voice == null) {
+            if (opening?.isActive == true) {
+                queuedStreamFinishBeforeOpen = fullText to then
+            }
+            return
+        }
         after = then
         if (fullText.isBlank()) {
             applyAfter(then, reason = "empty_stream_reply")
@@ -579,7 +621,7 @@ class VoiceLoop(
 
     /** End the conversation and release the mic, the speaker and any Live connection. */
     fun end() {
-        queuedReplyBeforeOpen = null
+        clearQueuedBeforeOpen()
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         speakingWatchdogJob?.cancel()
@@ -654,15 +696,12 @@ class VoiceLoop(
         brain.onHeard(clean)
     }
 
-    private fun isLikelyEcho(heard: String, spoken: String): Boolean {
-        if (spoken.isBlank()) return false
-        val h = heard.lowercase().replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ").trim()
-        val s = spoken.lowercase().replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ").trim()
-        if (h.length >= 3 && s.contains(h)) return true
-        val hWords = h.split(Regex("\\s+")).filter { it.length >= 2 }
-        val sWords = s.split(Regex("\\s+")).toSet()
-        return hWords.isNotEmpty() && hWords.all { it in sWords }
-    }
+    private fun isLikelyEcho(heard: String, spoken: String): Boolean =
+        com.aura.aura_ui.zara.VoiceSessionContext.isLikelyEchoContamination(
+            heardText = heard,
+            spokenText = spoken,
+            hasPendingClarification = com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null,
+        )
 
     private fun spoken(completed: Boolean, reason: String = if (completed) "natural_completion" else "interrupted", spGen: Long = speakingGeneration.get()) {
         // Ignore stale callbacks after a newer reply, listen, quiet, or end superseded this turn.
@@ -722,10 +761,20 @@ class VoiceLoop(
         }
     }
 
-    /** Words the transcriber should expect: Zara AI identity and common popular apps (no obscure launcher bias). */
-    private fun vocabulary(): List<String> =
-        listOf("Zara", "Zara AI", "Mohanraj", "Hexvora", "ஜாரா", "WhatsApp", "YouTube", "Camera", "Settings", "Chrome", "Phone")
-            .distinct().take(VOCABULARY_MAX)
+    /** Words the transcriber should expect: Zara identity, popular apps, Tanglish actions/media, and saved contact names. */
+    private fun vocabulary(): List<String> {
+        val base = listOf(
+            "Zara", "Zara AI", "Mohanraj", "Hexvora", "ஜாரா",
+            "WhatsApp", "YouTube", "youtubela", "Camera", "Settings", "Chrome", "Phone", "Bluetooth", "Spotify",
+            "pannu", "panni", "podu", "thira", "kaattu", "sollu", "anuppu", "paru", "kelu",
+            "athaye", "indha", "oru", "apram", "nalaikku", "innikku", "video", "song", "comedy",
+            "previous", "continue", "Anirudh", "AR Rahman", "Vadivelu", "standby",
+            "நன்றி", "வணக்கம்", "புரியல", "விளக்கு", "ஆமா", "இல்ல", "சரி",
+        )
+        val contacts = runCatching { com.aura.aura_ui.zara.AudioTranscriber.safeContactNameHints(context) }
+            .getOrDefault(emptyList())
+        return (base + contacts).distinct().take(VOCABULARY_MAX)
+    }
 
     private fun greeting(): String {
         val hour = java.time.LocalTime.now().hour

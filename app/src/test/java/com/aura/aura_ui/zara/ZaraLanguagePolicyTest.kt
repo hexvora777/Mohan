@@ -97,4 +97,16 @@ class ZaraLanguagePolicyTest {
         assertTrue(cleaned.contains("ஒரு நல்ல song"))
         assertTrue(cleaned.contains("Music"))
     }
+
+    @Test
+    fun `resolveReplyMode respects tamilConfigured toggle and Tanglish markers`() {
+        assertEquals(
+            ZaraLanguagePolicy.ReplyMode.ENGLISH,
+            ZaraLanguagePolicy.resolveReplyMode("தமிழ்ல சொல்லுங்க", tamilConfigured = false),
+        )
+        assertEquals(
+            ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX,
+            ZaraLanguagePolicy.resolveReplyMode("Seri nandri machan", tamilConfigured = true),
+        )
+    }
 }

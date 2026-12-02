@@ -49,7 +49,8 @@ object AudioTranscriber {
 
     private val SILENCE_HALLUCINATIONS = setOf(
         "thank you", "thank you for watching", "thanks for watching", "you", "bye",
-        "subtitles by", "amara.org", "நன்றி",
+        "subtitles by", "amara.org", "நன்றி", "music", "(inaudible)", "[inaudible]",
+        "(silence)", "[silence]", "inaudible", "silence", "...", "okay", "hmm",
     )
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -201,9 +202,15 @@ object AudioTranscriber {
         if (providers.isEmpty() || !hasNetwork(context)) return@withContext null
 
         val wavBytes = pcm16ToWav(pcm16, MicStream.RATE)
-        val allHints = (listOf("Zara", "Mohanraj", "Mohan", "Amma", "WhatsApp", "YouTube", "Bluetooth", "Settings", "ChatGPT", "Chrome", "Anirudh") + contactHints)
-            .distinct()
-            .take(85)
+        val prefersTamil = ZaraConfigStore.prefersTamil(context)
+        val whisperLanguage = if (!prefersTamil) "en" else null
+        val allHints = (
+            listOf(
+                "Zara", "Mohanraj", "Mohan", "Amma", "WhatsApp", "YouTube", "Bluetooth", "Settings",
+                "ChatGPT", "Chrome", "Anirudh", "AR Rahman", "Vadivelu", "video", "comedy", "song",
+                "play", "open", "search", "continue", "previous", "pannu", "panni", "podu", "athaye",
+            ) + contactHints
+            ).distinct().take(85)
         val hintsLine = allHints.joinToString(", ")
 
         val started = System.currentTimeMillis()
@@ -222,7 +229,7 @@ object AudioTranscriber {
                     appendLine("Saved contacts & app names to prefer in English spelling: $hintsLine")
                     append("If the audio contains only background noise or no clear human speech, return empty text.")
                 }
-                callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 260)
+                callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 380)
             }
             is AudioProvider.Groq -> {
                 val hintPrompt = "Colloquial Tamil, Tanglish & English speech. Preserve contact names, song titles, numbers & apps in English script without literary Tamil translation: ${hintsLine.take(460)}"
@@ -232,6 +239,7 @@ object AudioTranscriber {
                     modelId = "whisper-large-v3-turbo",
                     wavBytes = wavBytes,
                     hintPrompt = hintPrompt,
+                    language = whisperLanguage,
                 )
             }
             is AudioProvider.OpenAi -> {
@@ -242,6 +250,7 @@ object AudioTranscriber {
                     modelId = "whisper-1",
                     wavBytes = wavBytes,
                     hintPrompt = hintPrompt,
+                    language = whisperLanguage,
                 )
             }
             }
@@ -264,8 +273,15 @@ object AudioTranscriber {
     }
 
     internal fun sanitizeSttOutput(raw: String?, durationMs: Long): String? {
-        val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (durationMs < 1_300L && text.lowercase(Locale.ROOT).trimEnd('.', '!', '?') in SILENCE_HALLUCINATIONS) {
+        val text = raw?.trim()
+            ?.replace(Regex("(?i)\\[(?:inaudible|silence|music|noise)\\]|\\((?:inaudible|silence|music|noise)\\)"), " ")
+            ?.replace(Regex("[\\u0900-\\u0B7F\\u0C00-\\u0D7F]+"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val norm = text.lowercase(Locale.ROOT).trimEnd('.', '!', '?')
+        if (norm in setOf("(inaudible)", "(silence)", "inaudible", "silence", "no speech")) return null
+        if (durationMs < 1_800L && norm in SILENCE_HALLUCINATIONS) {
             return null
         }
         return text
@@ -445,6 +461,7 @@ object AudioTranscriber {
         modelId: String,
         wavBytes: ByteArray,
         hintPrompt: String,
+        language: String? = null,
     ): String? {
         val started = System.currentTimeMillis()
         val body = MultipartBody.Builder()
@@ -453,6 +470,9 @@ object AudioTranscriber {
             .addFormDataPart("model", modelId)
             .addFormDataPart("prompt", hintPrompt)
             .addFormDataPart("response_format", "json")
+            .apply {
+                if (!language.isNullOrBlank()) addFormDataPart("language", language)
+            }
             .build()
         val req = Request.Builder()
             .url(url)

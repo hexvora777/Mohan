@@ -1698,91 +1698,94 @@ class AuraAccessibilityService : AccessibilityService() {
     fun findNodesByText(text: String) = uiTreeExtractor.findNodesByText(text)
 
     fun executeSystemAction(action: String, commandId: String? = null) {
+        val ack: (Boolean, String?) -> Unit = { ok, reason ->
+            commandId?.let { sendGestureAck(it, ok, if (ok) null else reason) }
+        }
         when (action.lowercase()) {
             "control_torch", "control_flashlight", "toggle_flashlight", "flashlight_on", "flashlight_off" -> {
-                toggleFlashlight()
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleFlashlight()
+                ack(ok, "Flashlight unavailable or failed to toggle")
             }
             "wifi_on" -> {
-                toggleWifi(true)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleWifi(true)
+                ack(ok, "Unable to toggle Wi-Fi")
             }
             "wifi_off" -> {
-                toggleWifi(false)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleWifi(false)
+                ack(ok, "Unable to toggle Wi-Fi")
             }
             "toggle_wifi" -> {
-                toggleWifi(null)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleWifi(null)
+                ack(ok, "Unable to toggle Wi-Fi")
             }
             "bluetooth_on" -> {
-                toggleBluetooth(true)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleBluetooth(true)
+                ack(ok, "Unable to toggle Bluetooth")
             }
             "bluetooth_off" -> {
-                toggleBluetooth(false)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleBluetooth(false)
+                ack(ok, "Unable to toggle Bluetooth")
             }
             "toggle_bluetooth" -> {
-                toggleBluetooth(null)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleBluetooth(null)
+                ack(ok, "Unable to toggle Bluetooth")
             }
             "volume_up" -> {
-                adjustVolume(AudioManager.ADJUST_RAISE)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = adjustVolume(AudioManager.ADJUST_RAISE)
+                ack(ok, "Unable to raise volume")
             }
             "volume_down" -> {
-                adjustVolume(AudioManager.ADJUST_LOWER)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = adjustVolume(AudioManager.ADJUST_LOWER)
+                ack(ok, "Unable to lower volume")
             }
             "mute" -> {
-                adjustVolume(AudioManager.ADJUST_MUTE)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = adjustVolume(AudioManager.ADJUST_MUTE)
+                ack(ok, "Unable to mute volume")
             }
             "unmute" -> {
-                adjustVolume(AudioManager.ADJUST_UNMUTE)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = adjustVolume(AudioManager.ADJUST_UNMUTE)
+                ack(ok, "Unable to unmute volume")
             }
             "brightness_up" -> {
-                adjustBrightness(true)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = adjustBrightness(true)
+                ack(ok, "WRITE_SETTINGS permission required to change brightness")
             }
             "brightness_down" -> {
-                adjustBrightness(false)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = adjustBrightness(false)
+                ack(ok, "WRITE_SETTINGS permission required to change brightness")
             }
             // ===== NEW SYSTEM CONTROLS (Google Assistant/Siri parity) =====
             "dnd_on", "do_not_disturb_on" -> {
-                setDoNotDisturb(true)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = setDoNotDisturb(true)
+                ack(ok, "Notification Policy access required for Do Not Disturb")
             }
             "dnd_off", "do_not_disturb_off" -> {
-                setDoNotDisturb(false)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = setDoNotDisturb(false)
+                ack(ok, "Notification Policy access required for Do Not Disturb")
             }
             "toggle_dnd", "toggle_do_not_disturb" -> {
-                toggleDoNotDisturb()
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleDoNotDisturb()
+                ack(ok, "Notification Policy access required for Do Not Disturb")
             }
             "airplane_mode_on" -> {
                 openAirplaneModeSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "airplane_mode_off" -> {
                 openAirplaneModeSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "rotation_on", "auto_rotate_on" -> {
-                setAutoRotate(true)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = setAutoRotate(true)
+                ack(ok, "WRITE_SETTINGS permission required for auto-rotate")
             }
             "rotation_off", "auto_rotate_off" -> {
-                setAutoRotate(false)
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = setAutoRotate(false)
+                ack(ok, "WRITE_SETTINGS permission required for auto-rotate")
             }
             "toggle_rotation", "toggle_auto_rotate" -> {
-                toggleAutoRotate()
-                commandId?.let { sendGestureAck(it, true, null) }
+                val ok = toggleAutoRotate()
+                ack(ok, "WRITE_SETTINGS permission required for auto-rotate")
             }
             "battery_saver_on", "power_saver_on" -> {
                 openBatterySaverSettings()

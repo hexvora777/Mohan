@@ -751,7 +751,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
         val execStartAt = System.currentTimeMillis()
         var streamedAny = false
-        val streamTts = source == "voice" && voiceOn && !voiceLoop.usesLive
+        val streamTts = source == "voice" && voiceOn
         var userLogged = false
 
         val outcome = try {
@@ -911,6 +911,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     keepOverlayHidden = outcome.didPlaceCall,
                 )
             }
+            if (source != "external" && harnessTaskText != text) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService)
+                        .mirrorSurfaceTurn(text, outcome.replyText)
+                }
+            }
             return
         } else if (streamTts && streamedAny) {
             voiceLoop.stopSpeaking()
@@ -962,7 +968,8 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     }
                     onAgentStreamEvent(event)
                 }
-                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService).runTask(agentPromptText, remember, onEvent)
+                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService)
+                    .runTaskWithContext(agentPromptText, remember, outcome.agentContextNote, onEvent)
             }
         } catch (ce: CancellationException) {
             com.aura.aura_ui.telemetry.AuraAnalytics.agentTask(
@@ -1617,13 +1624,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 if (task.isEmpty()) {
                     Log.w(TAG, "ACTION_RUN_TASK with no $EXTRA_TASK_TEXT — nothing to run")
                 } else {
-                    Log.i(TAG, "Run task requested externally: \"$task\"")
-                    harnessTaskText = task
-                    episodeWriter.excludeCurrentConversation()
+                    val isChatHandOff = com.aura.aura_ui.agentcore.AgentCore.get(this).hasPendingHandOff(task)
+                    Log.i(TAG, "Run task requested (handOff=$isChatHandOff): \"$task\"")
+                    harnessTaskText = if (isChatHandOff) null else task
+                    if (!isChatHandOff) episodeWriter.excludeCurrentConversation()
                     // Show the overlay first: the caller asked for the real user experience, and
                     // half of that is being able to watch it and hit pause.
                     showOverlay()
-                    runOnDeviceAgent(task, source = "external")
+                    runOnDeviceAgent(task, source = if (isChatHandOff) "hand_off" else "external")
                 }
             }
             ACTION_ATTACH_RUN_SURFACE -> Unit

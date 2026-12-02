@@ -56,14 +56,39 @@ object BrainChat {
         prompt: String,
         temperature: Double,
         httpClient: OkHttpClient,
+    ): String? = completeMessages(
+        brain = brain,
+        messages = listOf("user" to prompt),
+        systemPrompt = null,
+        temperature = temperature,
+        maxTokens = null,
+        httpClient = httpClient,
+    )
+
+    /** Multi-turn chat/completions request preserving system instruction and recent history. */
+    suspend fun completeMessages(
+        brain: Brain,
+        messages: List<Pair<String, String>>,
+        systemPrompt: String? = null,
+        temperature: Double = 0.5,
+        maxTokens: Int? = null,
+        httpClient: OkHttpClient,
     ): String? = withContext(Dispatchers.IO) {
+        val jsonMessages = JSONArray().apply {
+            systemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                put(JSONObject().put("role", "system").put("content", it))
+            }
+            for ((role, content) in messages) {
+                if (content.isNotBlank()) {
+                    put(JSONObject().put("role", role).put("content", content))
+                }
+            }
+        }
         val body = JSONObject().apply {
             put("model", brain.modelId)
-            put(
-                "messages",
-                JSONArray().put(JSONObject().apply { put("role", "user"); put("content", prompt) }),
-            )
+            put("messages", jsonMessages)
             put("temperature", temperature)
+            maxTokens?.let { put("max_tokens", it) }
             // Gemini thinks at its model default when no level is sent, which on 3.x can outlast
             // the lane's 15 s timeout. The agent lane already pins "low" (GeminiThinkingConfig).
             if (brain.modelId.lowercase().contains("gemini")) {

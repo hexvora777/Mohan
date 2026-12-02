@@ -27,7 +27,9 @@ class AppMediaBridge(context: Context) : MediaBridge {
     private val appContext = context.applicationContext
 
     override fun accessState(): SpecialAccessState =
-        if (AuraNotificationListenerService.isAccessGranted(appContext)) {
+        if (AuraNotificationListenerService.isAccessGranted(appContext) &&
+            AuraNotificationListenerService.current != null
+        ) {
             SpecialAccessState.ENABLED
         } else {
             SpecialAccessState.DISABLED

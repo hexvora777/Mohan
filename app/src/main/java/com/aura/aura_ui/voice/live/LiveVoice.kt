@@ -96,6 +96,9 @@ class LiveVoice(
     @Volatile private var bargeInConfirmedInTurn = false
     private val replyGen = AtomicInteger(0)
     private val spokenWords = StringBuilder()
+    private val pendingSayChunks = ConcurrentLinkedQueue<String>()
+    @Volatile private var sayStreamCompleted = true
+    @Volatile private var arbiterToken: Long = 0L
 
     override val speaking: Boolean get() = answering
 
@@ -174,11 +177,12 @@ class LiveVoice(
                 listener.onSpeakingProgress()
                 ensureDrain()
             }
-            is LiveEvent.HeardPartial -> if (!answering || bargeInConfirmedInTurn) {
+            is LiveEvent.HeardPartial -> if ((listening || speechEnded) && (!answering || bargeInConfirmedInTurn)) {
                 partial = event.text
                 listener.onHearing((heard.toString() + event.text).trim())
+                if (speechEnded) armSettle()
             }
-            is LiveEvent.Heard -> if (!answering || bargeInConfirmedInTurn) {
+            is LiveEvent.Heard -> if ((listening || speechEnded) && (!answering || bargeInConfirmedInTurn)) {
                 synchronized(heard) { heard.append(event.text) }
                 partial = ""
                 listener.onHearing(heard.toString().trim())
@@ -208,8 +212,8 @@ class LiveVoice(
                         replyGenerated = true
                         ensureDrain()
                     }
-                } else {
-                    // A turn the model kept silent about, which is how a user turn ends in relay mode.
+                } else if (!speechActive && (synchronized(heard) { heard.isNotEmpty() } || partial.isNotEmpty())) {
+                    // User's buffered spoken turn completed on the server while mic already ended speech.
                     speechEnded = true
                     armSettle()
                 }
@@ -385,6 +389,9 @@ class LiveVoice(
         if (closed || on == listening) return
         listening = on
         if (on) {
+            settleJob?.cancel()
+            synchronized(heard) { heard.setLength(0) }
+            partial = ""
             speechActive = false
             speechEnded = false
             synchronized(preRoll) { preRoll.clear() }
@@ -395,6 +402,7 @@ class LiveVoice(
             noiseIdleJob?.cancel()
             maxSpeechJob?.cancel()
             speechActive = false
+            speechEnded = false
             synchronized(preRoll) { preRoll.clear() }
             mic.stop()
             settleJob?.cancel()
@@ -411,36 +419,80 @@ class LiveVoice(
     override fun say(text: String) {
         if (closed || text.isBlank()) return
         if (answering) cutReply(notify = false, reason = "superseded_by_new_say")
-        val myGen = replyGen.incrementAndGet()
+        pendingSayChunks.clear()
+        sayStreamCompleted = true
         spokenWords.setLength(0)
-        synchronized(drainLock) { queue.clear() }
         bargeInGate.reset()
         synchronized(bargeInPreRoll) { bargeInPreRoll.clear() }
+        playbackStartedAtMs = 0L
+        sayStartedAtMs = System.currentTimeMillis()
+        dispatchSaySegment(text)
+    }
+
+    override fun sayChunk(text: String, flush: Boolean) {
+        if (closed || text.isBlank()) return
+        if (flush || !answering) {
+            if (answering) cutReply(notify = false, reason = "superseded_by_stream_say")
+            pendingSayChunks.clear()
+            sayStreamCompleted = false
+            spokenWords.setLength(0)
+            bargeInGate.reset()
+            synchronized(bargeInPreRoll) { bargeInPreRoll.clear() }
+            playbackStartedAtMs = 0L
+            sayStartedAtMs = System.currentTimeMillis()
+            dispatchSaySegment(text)
+        } else {
+            pendingSayChunks.add(text.trim())
+            listener.onSpeakingProgress()
+        }
+    }
+
+    override fun finishSayStream() {
+        sayStreamCompleted = true
+        if (!answering && pendingSayChunks.isEmpty() && !closed) {
+            listener.onSpokenWithReason(true, "empty_stream_finish")
+        }
+    }
+
+    private fun dispatchSaySegment(text: String) {
+        arbiterToken = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.GEMINI_LIVE,
+        ) {
+            if (answering) cutReply(notify = false, reason = "preempted_by_arbiter")
+        }
+        val myGen = replyGen.incrementAndGet()
+        synchronized(drainLock) { queue.clear() }
         replyAudioReceived = false
         replyGenerated = false
         bargeInConfirmedInTurn = false
         lastSpeakerRms = 0f
-        playbackStartedAtMs = 0L
-        sayStartedAtMs = System.currentTimeMillis()
         answering = true
         ws?.send(LiveWire.say(text))
         sayWatchdog?.cancel()
         sayWatchdog = scope.launch {
             delay(SAY_TIMEOUT_MS)
-            if (answering && myGen == replyGen.get() && playbackStartedAtMs == 0L) {
+            if (answering && myGen == replyGen.get() && !replyAudioReceived && playbackStartedAtMs == 0L) {
                 Log.w(TAG, "no audio for a SAY in ${SAY_TIMEOUT_MS} ms")
                 answering = false
+                pendingSayChunks.clear()
+                sayStreamCompleted = true
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(
+                    arbiterToken,
+                    com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.GEMINI_LIVE,
+                )
                 listener.onSpokenWithReason(false, "live_say_no_audio_timeout")
             }
         }
     }
 
     override fun stopSpeaking() {
-        if (answering) cutReply(reason = "explicit_stop_speaking")
+        if (answering || pendingSayChunks.isNotEmpty()) cutReply(reason = "explicit_stop_speaking")
     }
 
     private fun cutReply(notify: Boolean = true, reason: String = "interrupted") {
         answering = false
+        pendingSayChunks.clear()
+        sayStreamCompleted = true
         replyGen.incrementAndGet()
         sayWatchdog?.cancel()
         bargeInGate.reset()
@@ -450,17 +502,21 @@ class LiveVoice(
             drainJob = null
             player.interrupt()
         }
+        com.aura.aura_ui.zara.ZaraVoiceArbiter.release(
+            arbiterToken,
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.GEMINI_LIVE,
+        )
         playbackStartedAtMs = 0L
         lastSpeakerRms = 0f
         listener.onLevel(0f)
         if (notify) listener.onSpokenWithReason(false, reason)
     }
 
-    /** One writer to the speaker. Ends ONLY after all generated chunks AND kernel AudioTrack buffer drain. */
+    /** One writer to the speaker. Chains queued streamed sentences seamlessly before releasing SPEAKING. */
     private fun ensureDrain() {
         synchronized(drainLock) {
             if (drainJob?.isActive == true) return
-            val myGen = replyGen.get()
+            var myGen = replyGen.get()
             drainJob = scope.launch(Dispatchers.IO) {
                 player.start()
                 if (playbackStartedAtMs == 0L) playbackStartedAtMs = System.currentTimeMillis()
@@ -475,7 +531,38 @@ class LiveVoice(
                         listener.onSpeakingProgress()
                         player.writeChunk(chunk)
                     } else if (replyGenerated) {
-                        break
+                        val nextBatch = buildString {
+                            while (true) {
+                                val next = pendingSayChunks.poll() ?: break
+                                if (isNotEmpty()) append(' ')
+                                append(next)
+                            }
+                        }
+                        if (nextBatch.isNotEmpty()) {
+                            // Continue the active speaking session cleanly inside the same writer coroutine.
+                            myGen = replyGen.incrementAndGet()
+                            replyAudioReceived = false
+                            replyGenerated = false
+                            starvedMs = 0L
+                            sayWatchdog?.cancel()
+                            val expectedGen = myGen
+                            ws?.send(LiveWire.say(nextBatch))
+                            sayWatchdog = scope.launch {
+                                delay(SAY_TIMEOUT_MS)
+                                if (answering && expectedGen == replyGen.get() && !replyAudioReceived) {
+                                    Log.w(TAG, "no audio for chained SAY chunk in ${SAY_TIMEOUT_MS} ms")
+                                    cutReply(reason = "live_say_no_audio_timeout")
+                                }
+                            }
+                            listener.onSpeakingProgress()
+                            continue
+                        } else if (!sayStreamCompleted) {
+                            if (starvedMs >= STARVE_GIVE_UP_MS) break
+                            delay(POLL_MS)
+                            starvedMs += POLL_MS
+                        } else {
+                            break
+                        }
                     } else {
                         if (starvedMs >= STARVE_GIVE_UP_MS) break
                         delay(POLL_MS)
@@ -483,6 +570,7 @@ class LiveVoice(
                     }
                 }
                 if (!answering || myGen != replyGen.get()) return@launch
+                if (queue.isNotEmpty()) return@launch
                 // Wait cleanly for kernel AudioTrack hardware buffer to finish playing before releasing SPEAKING.
                 val remMs = player.remainingPlaybackMs().coerceIn(0L, MAX_HARDWARE_DRAIN_MS)
                 val drainDeadline = System.currentTimeMillis() + remMs + TAIL_MS
@@ -497,6 +585,10 @@ class LiveVoice(
                 playbackStartedAtMs = 0L
                 lastSpeakerRms = 0f
                 bargeInGate.reset()
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(
+                    arbiterToken,
+                    com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.GEMINI_LIVE,
+                )
                 listener.onLevel(0f)
                 listener.onSpokenWithReason(true, "live_natural_completion")
                 if (reconnectWhenIdle) reconnectNow()
@@ -553,7 +645,7 @@ class LiveVoice(
     private companion object {
         const val TAG = "LiveVoice"
         const val SETUP_TIMEOUT_MS = 8_000L
-        const val SETTLE_MS = 450L
+        const val SETTLE_MS = 950L
         const val STREAM_END_DELAY_MS = 220L
         const val PRE_ROLL_CHUNKS = 14
         const val NOISE_IDLE_TIMEOUT_MS = 9_000L

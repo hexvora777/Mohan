@@ -387,6 +387,23 @@ class AgentCore private constructor(private val app: Context) {
         )
     }
 
+    fun hasPendingHandOff(text: String): Boolean = handedOff?.second == text
+
+    /**
+     * Mirror a fast-path voice/ZARA exchange into the active surface Room thread so multi-turn
+     * voice history and subsequent [runTask] delegations share one unified conversation timeline.
+     */
+    suspend fun mirrorSurfaceTurn(userText: String, assistantReply: String) {
+        val u = userText.trim()
+        val a = assistantReply.trim()
+        if (u.isEmpty() && a.isEmpty()) return
+        runCatching {
+            val tid = surfaceThread()
+            if (u.isNotEmpty()) threads.append(tid, ItemKind.USER, u)
+            if (a.isNotEmpty()) threads.append(tid, ItemKind.ASSISTANT, a)
+        }
+    }
+
     /**
      * Run one request behind the call shape of the agent under `agent/`, so the overlay and the
      * voice companion can use either agent.
@@ -400,7 +417,15 @@ class AgentCore private constructor(private val app: Context) {
      * - Reads/Writes: `ControlLockStore`: marks a local run for its whole length, which arms
      *   pause-on-touch and shows the Pause pill, and clears the active task when it ends.
      */
-    suspend fun runTask(text: String, remember: Boolean = true, onEvent: (AgentStreamEvent) -> Unit): String {
+    suspend fun runTask(text: String, remember: Boolean = true, onEvent: (AgentStreamEvent) -> Unit): String =
+        runTaskWithContext(text, remember, contextNote = null, onEvent = onEvent)
+
+    suspend fun runTaskWithContext(
+        text: String,
+        remember: Boolean = true,
+        contextNote: String? = null,
+        onEvent: (AgentStreamEvent) -> Unit,
+    ): String {
         val fromChat = handedOff?.takeIf { it.second == text }?.first
         handedOff = null
         val threadId = fromChat ?: if (remember) surfaceThread() else threads.create().id
@@ -417,7 +442,7 @@ class AgentCore private constructor(private val app: Context) {
         var failedActions = 0
         val startedAtMs = System.currentTimeMillis()
         try {
-            engine.runTurn(threadId, text, continuesHandOff = fromChat != null).collect { event ->
+            engine.runTurn(threadId, text, continuesHandOff = fromChat != null, contextNote = contextNote).collect { event ->
                 when (event) {
                     is AgentEvent.ToolStarted -> onEvent(AgentStreamEvent.ToolStarting(event.tool, event.argsPreview))
                         .also {

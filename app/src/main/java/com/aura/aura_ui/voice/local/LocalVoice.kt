@@ -20,6 +20,7 @@ import com.aura.aura_ui.voice.MoonshineStt
 import com.aura.aura_ui.voice.PiperSpeaker
 import com.aura.aura_ui.voice.VoiceIo
 import com.aura.aura_ui.zara.AudioTranscriber
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,6 +65,7 @@ class LocalVoice(
     private var recognizer: RecognizerEars? = null
     private var activeCloudVad = false
     private var cloudSettleJob: Job? = null
+    private var activeSttJob: Job? = null
     private val bargeInGate = com.aura.aura_ui.voice.BargeInGate()
     private val listenGen = java.util.concurrent.atomic.AtomicLong(0L)
     private val speakingGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -101,6 +103,8 @@ class LocalVoice(
         if (closed || on == listening) return
         listening = on
         listenGen.incrementAndGet()
+        activeSttJob?.cancel()
+        activeSttJob = null
         bargeInGate.reset()
         cloudSettleJob?.cancel()
         cloudSettleJob = null
@@ -244,20 +248,23 @@ class LocalVoice(
         if (audio.size < MicStream.RATE * 2 * MIN_UTTERANCE_MS / 1000) return
         listener.onHearing("…")
         val wasCloudVad = activeCloudVad
-        scope.launch(Dispatchers.Default) {
+        activeSttJob?.cancel()
+        activeSttJob = scope.launch(Dispatchers.Default) {
             if (wasCloudVad) {
                 val hints = cachedHints.ifEmpty {
                     AudioTranscriber.safeContactNameHints(context).also { cachedHints = it }
                 }
                 val text = runCatching { AudioTranscriber.transcribeSpeech(context, audio, hints) }
-                    .onFailure { Log.w(TAG, "cloud audio STT failed: ${it.message}") }
+                    .onFailure {
+                        if (it !is CancellationException) Log.w(TAG, "cloud audio STT failed: ${it.message}")
+                    }
                     .getOrNull()?.trim().orEmpty()
+                if (capturedGen != listenGen.get() || speaking || closed || !listening) return@launch
                 listener.onHearing("")
-                if (capturedGen != listenGen.get() && speaking) return@launch
-                if (text.isNotEmpty() && !closed && !speaking) {
+                if (text.isNotEmpty()) {
                     consecutiveCloudMisses = 0
                     listener.onHeard(text)
-                } else if (!closed && listening && !speaking && capturedGen == listenGen.get()) {
+                } else {
                     val spokeSubstantially = audio.size >= MicStream.RATE * 2 && AudioTranscriber.hasAudibleSpeechEnergy(audio)
                     if (spokeSubstantially) consecutiveCloudMisses++
                     val shouldFallbackOffline = (!AudioTranscriber.isAvailable(context) || consecutiveCloudMisses >= 2) &&
@@ -272,10 +279,15 @@ class LocalVoice(
                 }
             } else {
                 val text = runCatching { MoonshineStt.transcribe(context, audio) }
-                    .onFailure { Log.w(TAG, "transcription failed: ${it.message}") }
+                    .onFailure {
+                        if (it !is CancellationException) Log.w(TAG, "transcription failed: ${it.message}")
+                    }
                     .getOrNull()?.trim().orEmpty()
+                if (capturedGen != listenGen.get() || closed || (!listening && !supportsBargeIn) || (speaking && !supportsBargeIn)) {
+                    return@launch
+                }
                 listener.onHearing("")
-                if (text.isNotEmpty() && !closed && (capturedGen == listenGen.get() || supportsBargeIn)) {
+                if (text.isNotEmpty()) {
                     listener.onHeard(text)
                 }
             }
@@ -301,6 +313,10 @@ class LocalVoice(
         val useEnglishPiper = !prefersTamil && !containsTamilScript && !com.aura.aura_ui.zara.ZaraLanguagePolicy.shouldUseTamilTts(text, prefersTamil)
         if (useMoonshine) CommAudio.enter(context)
         val piper = if (useEnglishPiper) {
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.PIPER) {
+                PiperSpeaker.stop()
+                systemTts.stop()
+            }
             PiperSpeaker.speak(context, text, voice, voiceChat = useMoonshine) { done(true, "piper_completed") }
         } else {
             false
@@ -377,6 +393,8 @@ class LocalVoice(
         if (closed) return
         closed = true
         activeCloudVad = false
+        activeSttJob?.cancel()
+        activeSttJob = null
         cloudSettleJob?.cancel()
         cloudSettleJob = null
         listen(false)

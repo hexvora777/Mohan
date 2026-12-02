@@ -40,9 +40,20 @@ class VoiceSessionContext(
         val lastActionSummary: String?,
         val pendingClarification: PendingClarification?,
         val contextIds: List<String>,
+        val lastVideoQuery: String? = null,
+        val lastVideoTitle: String? = null,
+        val lastVideoUrl: String? = null,
+        val lastMediaApp: String? = null,
+        val lastMediaTitle: String? = null,
     ) {
         fun isEmpty(): Boolean =
-            recentTurns.isEmpty() && lastRecommendedSong == null && lastContactName == null && lastSearchQuery == null
+            recentTurns.isEmpty() &&
+                lastRecommendedSong == null &&
+                lastVideoQuery == null &&
+                lastVideoTitle == null &&
+                lastMediaTitle == null &&
+                lastContactName == null &&
+                lastSearchQuery == null
     }
 
     private val lock = Any()
@@ -54,6 +65,11 @@ class VoiceSessionContext(
     private var lastContactName: String? = null
     private var lastOpenedApp: String? = null
     private var lastActionSummary: String? = null
+    private var lastVideoQuery: String? = null
+    private var lastVideoTitle: String? = null
+    private var lastVideoUrl: String? = null
+    private var lastMediaApp: String? = null
+    private var lastMediaTitle: String? = null
     private var pendingClarification: PendingClarification? = null
     private var pendingFollowUpTasks: List<VoiceSubTask> = emptyList()
 
@@ -64,6 +80,8 @@ class VoiceSessionContext(
         val ids = buildList {
             if (turns.isNotEmpty()) add("turns:${turns.size}")
             lastRecommendedSong?.let { add("song:${it.take(32)}") }
+            lastVideoTitle?.let { add("video:${it.take(32)}") }
+                ?: lastVideoQuery?.let { add("videoq:${it.take(32)}") }
             lastContactName?.let { add("contact:${it.take(24)}") }
             lastOpenedApp?.let { add("app:${it.take(24)}") }
             pendingClarification?.let { add("clarify:${it.task.intent.name}") }
@@ -80,6 +98,11 @@ class VoiceSessionContext(
             lastActionSummary = lastActionSummary,
             pendingClarification = pendingClarification,
             contextIds = ids,
+            lastVideoQuery = lastVideoQuery,
+            lastVideoTitle = lastVideoTitle,
+            lastVideoUrl = lastVideoUrl,
+            lastMediaApp = lastMediaApp,
+            lastMediaTitle = lastMediaTitle,
         )
     }
 
@@ -106,6 +129,11 @@ class VoiceSessionContext(
         contactName: String? = null,
         openedApp: String? = null,
         actionSummary: String? = null,
+        videoQuery: String? = null,
+        videoTitle: String? = null,
+        videoUrl: String? = null,
+        mediaApp: String? = null,
+        mediaTitle: String? = null,
     ) = synchronized(lock) {
         val clean = text.trim()
         if (clean.isEmpty()) return@synchronized
@@ -124,6 +152,11 @@ class VoiceSessionContext(
         contactName?.trim()?.takeIf { it.isNotEmpty() }?.let { lastContactName = it }
         openedApp?.trim()?.takeIf { it.isNotEmpty() }?.let { lastOpenedApp = it }
         actionSummary?.trim()?.takeIf { it.isNotEmpty() }?.let { lastActionSummary = it }
+        videoQuery?.trim()?.takeIf { it.isNotEmpty() }?.let { lastVideoQuery = it }
+        videoTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { lastVideoTitle = it }
+        videoUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { lastVideoUrl = it }
+        mediaApp?.trim()?.takeIf { it.isNotEmpty() }?.let { lastMediaApp = it }
+        mediaTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { lastMediaTitle = it }
     }
 
     fun setPendingClarification(
@@ -136,6 +169,11 @@ class VoiceSessionContext(
         lastActivityAtMs = now
         pendingClarification = PendingClarification(task, originalUtterance, question, now)
         pendingFollowUpTasks = remainingTasks
+    }
+
+    fun peekPendingClarification(): PendingClarification? = synchronized(lock) {
+        pruneIfExpiredLocked()
+        pendingClarification
     }
 
     fun consumePendingClarification(): Pair<PendingClarification, List<VoiceSubTask>>? = synchronized(lock) {
@@ -154,20 +192,22 @@ class VoiceSessionContext(
 
     /** True if [heardText] is likely an acoustic echo of Zara's very recent speech output. */
     fun isRecentAssistantContamination(heardText: String, windowMs: Long = ECHO_WINDOW_MS): Boolean = synchronized(lock) {
-        val cleanHeard = normalizeForEcho(heardText)
-        if (cleanHeard.length < 3) return@synchronized false
         val now = clockMs()
         val recentAssistant = turns.lastOrNull { it.role == "assistant" } ?: return@synchronized false
         if (now - recentAssistant.timestampMs > windowMs) return@synchronized false
-        val cleanSpoken = normalizeForEcho(recentAssistant.text)
-        if (cleanSpoken.isBlank()) return@synchronized false
-        if (cleanSpoken.contains(cleanHeard)) return@synchronized true
-        val hWords = cleanHeard.split(' ').filter { it.length >= 2 }
-        val sWords = cleanSpoken.split(' ').toSet()
-        hWords.isNotEmpty() && hWords.all { it in sWords }
+        pruneIfExpiredLocked()
+        isLikelyEchoContamination(
+            heardText = heardText,
+            spokenText = recentAssistant.text,
+            hasPendingClarification = pendingClarification != null,
+        )
     }
 
     fun clear() = synchronized(lock) {
+        resetAllLocked()
+    }
+
+    private fun resetAllLocked() {
         turns.clear()
         lastActivityAtMs = 0L
         lastRecommendedSong = null
@@ -176,6 +216,11 @@ class VoiceSessionContext(
         lastContactName = null
         lastOpenedApp = null
         lastActionSummary = null
+        lastVideoQuery = null
+        lastVideoTitle = null
+        lastVideoUrl = null
+        lastMediaApp = null
+        lastMediaTitle = null
         pendingClarification = null
         pendingFollowUpTasks = emptyList()
     }
@@ -183,16 +228,7 @@ class VoiceSessionContext(
     private fun pruneIfExpiredLocked() {
         val now = clockMs()
         if (lastActivityAtMs > 0L && now - lastActivityAtMs > contextTtlMs) {
-            turns.clear()
-            lastRecommendedSong = null
-            lastRecommendedArtist = null
-            lastSearchQuery = null
-            lastContactName = null
-            lastOpenedApp = null
-            lastActionSummary = null
-            pendingClarification = null
-            pendingFollowUpTasks = emptyList()
-            lastActivityAtMs = 0L
+            resetAllLocked()
         } else {
             // Clarifications expire sooner (2 minutes) if user moves on.
             pendingClarification?.let { p ->
@@ -211,13 +247,56 @@ class VoiceSessionContext(
             .trim()
 
     companion object {
-        private const val MAX_TURNS = 12
+        private const val MAX_TURNS = 16
         const val DEFAULT_CONTEXT_TTL_MS = 10 * 60_000L
         private const val CLARIFICATION_TTL_MS = 2 * 60_000L
         private const val ECHO_WINDOW_MS = 3_500L
 
+        private val PROTECTED_SHORT_ANSWERS = setOf(
+            "yes", "no", "ok", "okay", "yeah", "yep", "nope", "sure",
+            "continue", "resume", "cancel", "stop", "call", "play", "open",
+            "seri", "seringa", "aama", "aamam", "aamanga", "illa", "illai", "illanga",
+            "podu", "pannu", "vidu", "pothum", "niruthu",
+            "ஆமா", "ஆமாம்", "ஆமாங்க", "இல்ல", "இல்லை", "இல்லங்க", "சரி", "போதும்", "நிறுத்து",
+        )
+
         /** Shared singleton backing active voice sessions across AuraOverlayService & Engine helpers. */
         val shared = VoiceSessionContext()
+
+        /**
+         * Shared self-echo discriminator for [VoiceLoop] and [VoiceSessionContext].
+         * Exempts valid short answers ("Yes", "No", "ஆமா", "இல்ல", "Continue", "Seri") and
+         * short replies during active clarification so prompts don't silence real user input.
+         */
+        fun isLikelyEchoContamination(
+            heardText: String,
+            spokenText: String,
+            hasPendingClarification: Boolean = false,
+        ): Boolean {
+            if (spokenText.isBlank()) return false
+            val norm = { t: String ->
+                t.lowercase(Locale.ROOT)
+                    .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            }
+            val h = norm(heardText)
+            val s = norm(spokenText)
+            if (h.length < 2 || s.isBlank()) return false
+            if (h in PROTECTED_SHORT_ANSWERS) return false
+
+            val hWords = h.split(' ').filter { it.isNotEmpty() }
+            if (hasPendingClarification && hWords.size <= 4 && h.length < 28) {
+                return h.length >= 18 && s.contains(h)
+            }
+            if (hWords.size == 1 && h.length < 10) {
+                return false
+            }
+            if (h.length >= 10 && s.contains(h)) return true
+            val contentWords = hWords.filter { it.length >= 2 }
+            val sWords = s.split(' ').toSet()
+            return contentWords.size >= 3 && contentWords.all { it in sWords }
+        }
 
         /**
          * Best-effort extraction of a clean "Title - Artist" / song name from a ZARA song

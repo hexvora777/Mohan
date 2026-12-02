@@ -16,6 +16,8 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -62,7 +64,7 @@ class AppContactsBridge(context: Context) : ContactsBridge {
 
         return runCatching {
             if (syncedThisProcess.compareAndSet(false, true)) {
-                runCatching { entryPoint.contactSyncService().syncContacts(appContext) }
+                runCatching { entryPoint.contactSyncService().syncIfPermitted(appContext) }
                     .onFailure {
                         syncedThisProcess.set(false) // retry on the next resolve
                         Log.w(TAG, "contact sync failed, resolving against stale mirror: ${it.message}")
@@ -75,8 +77,37 @@ class AppContactsBridge(context: Context) : ContactsBridge {
         }
     }
 
-    private companion object {
-        const val TAG = "AppContactsBridge"
+    companion object {
+        private const val TAG = "AppContactsBridge"
+
+        fun triggerBackgroundSync(context: Context, scope: kotlinx.coroutines.CoroutineScope) {
+            val appCtx = context.applicationContext
+            if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CONTACTS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    EntryPointAccessors.fromApplication(appCtx, ContactsEntryPoint::class.java)
+                        .contactSyncService()
+                        .syncIfPermitted(appCtx)
+                }
+            }
+        }
+
+        fun recordDisambiguationChoice(
+            context: Context,
+            sttHeard: String,
+            displayName: String,
+            phoneNumber: String? = null,
+        ) {
+            runCatching {
+                EntryPointAccessors.fromApplication(context.applicationContext, ContactsEntryPoint::class.java)
+                    .contactSyncService()
+                    .recordCorrectionByDisplayName(sttHeard, displayName, phoneNumber)
+            }
+        }
     }
 }
 

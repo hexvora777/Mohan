@@ -29,6 +29,8 @@ object ZaraLanguagePolicy {
         "venum", "vendam", "kitta", "kudu", "kaattu", "anuppu", "mudiyuma",
         "aaguthu", "aagala", "enna", "yaaru", "yaru", "evlo", "apram", "nalaikku",
         "innikku", "kaalaila", "rathiri", "vanakkam", "nandri", "machan", "bro",
+        "seri", "aama", "aamam", "illa", "illai", "thodaru", "niruthu", "nillu",
+        "paru", "kelu", "pesu", "youtubela", "whatsappla",
     )
 
     const val GLOBAL_AGENT_STYLE_RULE: String =
@@ -53,8 +55,14 @@ object ZaraLanguagePolicy {
         val lang = VoiceIntelligenceEngine.detectLanguage(clean)
         return when (lang) {
             SpokenLanguage.TAMIL,
-            SpokenLanguage.TANGLISH,
             SpokenLanguage.MIXED, -> ReplyMode.TAMIL_ENGLISH_MIX
+            SpokenLanguage.TANGLISH -> if (tamilConfigured) {
+                ReplyMode.TAMIL_ENGLISH_MIX
+            } else {
+                // Even if config defaulted off, clear multi-word Tanglish utterances still get Tamil-English warmth.
+                val words = clean.lowercase(Locale.ROOT).split(Regex("[^a-z]+"))
+                if (words.count { it in TANGLISH_SPEECH_HINTS } >= 2) ReplyMode.TAMIL_ENGLISH_MIX else ReplyMode.ENGLISH
+            }
             SpokenLanguage.ENGLISH -> ReplyMode.ENGLISH
         }
     }
