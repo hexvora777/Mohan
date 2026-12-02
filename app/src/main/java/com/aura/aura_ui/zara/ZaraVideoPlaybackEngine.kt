@@ -268,7 +268,7 @@ object ZaraVideoPlaybackEngine {
             delay(if (attempt == 0) 900L else 350L)
             val fg = deviceBridge.foregroundPackage()
             if (fg == YOUTUBE_PACKAGE || fg == "com.android.chrome") {
-                val (sw, sh) = ScreenGeometry.displaySizePx(svc)
+                val (sw, sh) = ScreenGeometry.realSizePx(svc)
                 val elements = runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList())
                 bestNode = selectBestVideoCandidate(elements, clean, sw, sh)
             }
@@ -365,7 +365,7 @@ object ZaraVideoPlaybackEngine {
         if (svc != null) {
             val fg = AppDeviceBridge(context).foregroundPackage()
             if (fg != null && fg in VIDEO_PLAYER_PACKAGES) {
-                val (sw, sh) = ScreenGeometry.displaySizePx(svc)
+                val (sw, sh) = ScreenGeometry.realSizePx(svc)
                 val elements = runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList())
                 if (isVideoPlayerActiveInUi(elements, fg)) {
                     val media = AppMediaBridge(context)
@@ -561,15 +561,15 @@ object ZaraVideoPlaybackEngine {
                 true
             }.getOrDefault(false)
         } else {
-            filesBridge.openFile(first.uri).launched
+            filesBridge.openFile(first.uri).success
         }
 
         if (!launched) {
             return PlaybackResult(
                 status = PlaybackStatus.FAILED,
                 query = query,
-                videoTitle = first.name,
-                replyText = if (tamil) "'${first.name}' video open பண்ண முடியல." else "Could not open '${first.name}'.",
+                videoTitle = first.displayName,
+                replyText = if (tamil) "'${first.displayName}' video open பண்ண முடியல." else "Could not open '${first.displayName}'.",
                 verificationEvidence = "local_open_failed",
             )
         }
@@ -579,12 +579,12 @@ object ZaraVideoPlaybackEngine {
         return PlaybackResult(
             status = snap.status,
             query = query,
-            videoTitle = first.name,
+            videoTitle = first.displayName,
             targetPackage = snap.activePackage ?: pkg,
             replyText = if (snap.status == PlaybackStatus.PLAYING) {
-                if (tamil) "'${first.name}' video இப்போ play ஆகுது." else "Now playing '${first.name}'."
+                if (tamil) "'${first.displayName}' video இப்போ play ஆகுது." else "Now playing '${first.displayName}'."
             } else {
-                if (tamil) "'${first.name}' video file open பண்ணிருக்கேன் — playback start ஆச்சான்னு confirm ஆகல." else "Opened '${first.name}', though active playback wasn't confirmed yet."
+                if (tamil) "'${first.displayName}' video file open பண்ணிருக்கேன் — playback start ஆச்சான்னு confirm ஆகல." else "Opened '${first.displayName}', though active playback wasn't confirmed yet."
             },
             verificationEvidence = snap.evidence,
         )

@@ -101,7 +101,7 @@ object BrainChat {
             }
         }.toString()
         val startedAt = System.currentTimeMillis()
-        Log.i(TAG, "brain call → ${brain.endpoint.id}/${brain.modelId}, prompt ${prompt.length} chars")
+        Log.i(TAG, "brain call → ${brain.endpoint.id}/${brain.modelId}, ${messages.size} messages (${body.length} chars)")
         runCatching {
             val builder = Request.Builder()
                 .url(brain.endpoint.baseUrl.trimEnd('/') + brain.endpoint.chatCompletionsPath)

@@ -912,7 +912,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 )
             }
             if (source != "external" && harnessTaskText != text) {
-                lifecycleScope.launch(Dispatchers.IO) {
+                serviceScope.launch(Dispatchers.IO) {
                     com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService)
                         .mirrorSurfaceTurn(text, outcome.replyText)
                 }
