@@ -139,9 +139,18 @@ object VoiceIntelligenceEngine {
         "athu", "ithu", "atha", "athaye", "athai", "ithaye", "athukku", "adhukku",
         "apram", "appram", "appuram", "modhala", "mothala", "innikku", "nalaikku",
         "kaalaila", "kalaila", "rathiri", "saayangaalam", "madhiyam", "manikku", "mani",
-        "paattu", "pattu", "padal", "purinjucha", "sonnadhu", "sonnathu", "epdi",
-        "eppadi", "evlo", "evalavu", "irukka", "irukku", "irukkinga", "venum",
-        "vendam", "kitta", "padi", "padichu", "solra", "pothum", "podhum",
+        "paattu", "pattu", "padal", "purinjucha", "puriyala", "sonnadhu", "sonnathu", "epdi",
+        "eppadi", "evlo", "evalavu", "irukka", "irukku", "irukkinga", "venum", "mudiyuma",
+        "mudiyumaa", "mudiyaadha", "aaguthu", "aagala", "vendam", "kitta", "padi", "padichu",
+        "solra", "pothum", "podhum",
+    )
+
+    private val POLITE_REQUEST_LATIN_REGEX = Regex(
+        "(?i)\\b(?:mudiyuma|mudiyumaa|mudiyumaanu|mudiyaadha|mudiyum|can\\s+you|could\\s+you|would\\s+you|will\\s+you|kudunga|tharuviya|taruma)\\b",
+    )
+
+    private val POLITE_REQUEST_TA_REGEX = Regex(
+        "(?:^|\\s)(?:முடியுமா|முடியாதா|முடியும்|கொடுங்க|தருவியா)(?=\\s|$|[,.!?-])",
     )
 
     private val KNOWN_APPS = linkedMapOf(
@@ -821,7 +830,8 @@ object VoiceIntelligenceEngine {
         val variants = ZaraTamilCommandEngine.extractCallTargetVariants(clause)
         val nonContactWords = setOf(
             "number", "contact", "call", "phone", "dial", "someone", "somebody", "anyone",
-            "person", "friend", "yarukku", "yaarukku", "யாருக்கு",
+            "person", "friend", "yarukku", "yaarukku", "mudiyuma", "mudiyumaa", "mudiyaadha",
+            "யாருக்கு", "முடியுமா",
         )
         val picked = variants.firstOrNull { candidate ->
             val low = candidate.trim().lowercase(Locale.ROOT)
@@ -829,6 +839,10 @@ object VoiceIntelligenceEngine {
         } ?: return null
         return cleanTrailingCaseMarkers(picked)
     }
+
+    private fun stripPoliteRequestFillers(text: String): String =
+        text.replace(POLITE_REQUEST_LATIN_REGEX, " ")
+            .replace(POLITE_REQUEST_TA_REGEX, " ")
 
     private fun cleanTrailingCaseMarkers(raw: String): String =
         raw.trim()
@@ -839,7 +853,7 @@ object VoiceIntelligenceEngine {
 
     /** Extract clean YouTube/media query preserving artist+descriptor phrases like "Anirudh songs". */
     internal fun extractSearchOrMediaQuery(clean: String, preserveSongsPlural: Boolean = true): String? {
-        var s = ZaraTamilCommandEngine.stripLeadingWakePhrase(clean)
+        var s = stripPoliteRequestFillers(ZaraTamilCommandEngine.stripLeadingWakePhrase(clean))
             .replace(Regex("(?i)\\b(?:youtubela|youtube-la|youtube\\s+la|youtube|in\\s+youtube|on\\s+youtube|from\\s+youtube)\\b"), " ")
             .replace(Regex("(?:^|\\s)(?:யூடியூப்ல|யூடியூபில்|யூடியூப்)(?=\\s|$|[,.!?-])"), " ")
             // Strip framing verbs cleanly (without deleting meaningful topic nouns like "songs"!)
@@ -1011,18 +1025,20 @@ object VoiceIntelligenceEngine {
         }?.value
 
     private fun extractAppNameCandidate(rawClause: String): String? {
-        val cleaned = rawClause
+        val cleaned = stripPoliteRequestFillers(rawClause)
             .replace(Regex("(?i)\\b(?:open|launch|start|run|app|pannu|panna|pannunga|panra|pls|please|ippo|first|settings)\\b"), " ")
             .replace(Regex("(?:^|\\s)(?:ஓபன்|திற|திறக்க|பண்ணு|ஆப்)(?=\\s|$)"), " ")
+            .replace(Regex("\\s*[,.!?-]+\\s*"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         return cleaned.takeIf { it.length in 2..40 }
     }
 
     private fun extractWebSearchQuery(rawClause: String): String? =
-        rawClause
+        stripPoliteRequestFillers(rawClause)
             .replace(Regex("(?i)\\b(?:google-la|google|web|search|find|look\\s+up|pannu|panna|panni|for|about|in|on|the|what\\s+is)\\b"), " ")
             .replace(Regex("(?:தேடி|தேடு|கூகுள்|பண்ணு|என்ன)"), " ")
+            .replace(Regex("\\s*[,.!?-]+\\s*"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
             .takeIf { it.length >= 2 }
