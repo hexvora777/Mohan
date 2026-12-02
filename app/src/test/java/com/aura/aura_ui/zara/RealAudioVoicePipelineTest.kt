@@ -89,9 +89,13 @@ class RealAudioVoicePipelineTest {
         assertEquals(MicStream.RATE, hdr.getInt(24))
         assertEquals(speechPcm.size, hdr.getInt(40))
 
-        // Short phantom Whisper outputs rejected, real Tanglish commands preserved
+        // Short phantom Whisper outputs rejected, real Tanglish/Tamil commands preserved
         assertNull(AudioTranscriber.sanitizeSttOutput("Thank you.", durationMs = 900L))
         assertNull(AudioTranscriber.sanitizeSttOutput("நன்றி.", durationMs = 1_100L))
+        assertEquals(
+            "Thank you Zara.",
+            AudioTranscriber.sanitizeSttOutput("Thank you Zara.", durationMs = 1_100L),
+        )
         assertEquals(
             "YouTube open panni Anirudh songs search pannu.",
             AudioTranscriber.sanitizeSttOutput("YouTube open panni Anirudh songs search pannu.", durationMs = 2_400L),

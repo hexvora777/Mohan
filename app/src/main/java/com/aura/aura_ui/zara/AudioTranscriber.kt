@@ -48,7 +48,8 @@ object AudioTranscriber {
     private const val MIN_SPEECH_RMS = 0.006f
 
     private val SILENCE_HALLUCINATIONS = setOf(
-        "thank you", "thanks for watching", "you", "bye", "subtitles by", "amara.org",
+        "thank you", "thank you for watching", "thanks for watching", "you", "bye",
+        "subtitles by", "amara.org", "நன்றி",
     )
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -264,7 +265,7 @@ object AudioTranscriber {
 
     internal fun sanitizeSttOutput(raw: String?, durationMs: Long): String? {
         val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (durationMs < 1_800L && text.lowercase(Locale.ROOT).trimEnd('.', '!') in SILENCE_HALLUCINATIONS) {
+        if (durationMs < 1_300L && text.lowercase(Locale.ROOT).trimEnd('.', '!', '?') in SILENCE_HALLUCINATIONS) {
             return null
         }
         return text
