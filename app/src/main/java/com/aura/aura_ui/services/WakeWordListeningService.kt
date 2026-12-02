@@ -401,7 +401,7 @@ class WakeWordListeningService : Service() {
         watchdogJob = serviceScope.launch {
             while (isActive && isWakeWordEnabled) {
                 delay(15_000L)
-                if (AuraOverlayService.isVisible()) continue
+                if (AuraOverlayService.isVisible() || AuraOverlayService.isVoiceSessionActive()) continue
                 val mode = listeningModeController?.currentMode?.value
                 val stuck = activeModeSince > 0L &&
                     (System.currentTimeMillis() - activeModeSince) > 40_000L
@@ -517,7 +517,7 @@ class WakeWordListeningService : Service() {
 
         if (isDeviceLocked) {
             Log.i(TAG, "🔒 Device is locked - requesting unlock first")
-            requestUnlockAndShowOverlay()
+            requestUnlockAndShowOverlay(trailingCmd)
         } else {
             // Device is unlocked, show overlay directly
             AuraOverlayService.showAndListen(this, source = "wake_word", wakeCommand = trailingCmd)
@@ -525,8 +525,8 @@ class WakeWordListeningService : Service() {
     }
     
     /** Locked phone: wait for the unlock, light the screen, and let MainActivity ask for it. */
-    private fun requestUnlockAndShowOverlay() {
-        awaitUnlockThenListen()
+    private fun requestUnlockAndShowOverlay(trailingCmd: String? = null) {
+        awaitUnlockThenListen(trailingCmd)
         wakeUpScreen()
         launchUnlockActivity()
     }
@@ -540,7 +540,7 @@ class WakeWordListeningService : Service() {
      *   into nothing. USER_PRESENT is sent for every unlock (PIN, fingerprint, face, Smart Lock).
      * - Contract: at most one wait at a time; a newer wake word replaces it. Cleared in onDestroy.
      */
-    private fun awaitUnlockThenListen() {
+    private fun awaitUnlockThenListen(trailingCmd: String? = null) {
         clearUnlockWait()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -548,7 +548,7 @@ class WakeWordListeningService : Service() {
                 Log.i(TAG, "🔓 Unlocked after wake word, opening overlay")
                 serviceScope.launch {
                     delay(300) // let the unlock animation finish
-                    AuraOverlayService.showAndListen(this@WakeWordListeningService, source = "wake_word")
+                    AuraOverlayService.showAndListen(this@WakeWordListeningService, source = "wake_word", wakeCommand = trailingCmd)
                 }
             }
         }

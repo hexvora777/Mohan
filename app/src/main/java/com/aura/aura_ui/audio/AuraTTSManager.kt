@@ -62,10 +62,26 @@ class AuraTTSManager(context: Context) {
             }
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String) {}
-            override fun onDone(utteranceId: String) = fireCallback(utteranceId)
+            override fun onStart(utteranceId: String) {
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("speaking")
+            }
+            override fun onDone(utteranceId: String) {
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("done")
+                fireCallback(utteranceId)
+            }
             @Deprecated("Deprecated in API level 21")
-            override fun onError(utteranceId: String) = fireCallback(utteranceId)
+            override fun onError(utteranceId: String) {
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("error")
+                fireCallback(utteranceId)
+            }
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("error:$errorCode")
+                utteranceId?.let(::fireCallback)
+            }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus(if (interrupted) "interrupted" else "stopped")
+                utteranceId?.let(::fireCallback)
+            }
         })
     }
 
@@ -81,10 +97,10 @@ class AuraTTSManager(context: Context) {
         onComplete: (() -> Unit)? = null,
     ) {
         val containsTamilScript = text.any { it in '\u0B80'..'\u0BFF' }
-        val preferTamilLocale = containsTamilScript || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)
+        val preferTamilLocale = containsTamilScript
         // Guard: if any LLM accidentally outputs Telugu/Malayalam/Kannada/Devanagari scripts
         // when speaking in Tamil mode, replace with safe Tamil so TTS never speaks another language.
-        val safeText = if (preferTamilLocale && containsForeignIndicScript(text)) {
+        val safeText = if ((preferTamilLocale || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) && containsForeignIndicScript(text)) {
             Log.w(TAG, "Blocked non-Tamil Indic script from TTS playback")
             "மன்னிக்கவும், தமிழில் மீண்டும் சொல்லுகிறேன்."
         } else {
@@ -127,7 +143,12 @@ class AuraTTSManager(context: Context) {
             com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
             onComplete?.invoke()
         }
-        tts!!.speak(safeText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val status = tts!!.speak(safeText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (status == TextToSpeech.ERROR) {
+            Log.w(TAG, "TTS speak() returned ERROR; firing completion immediately")
+            com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("speak_error")
+            fireCallback(utteranceId)
+        }
     }
 
     /**
@@ -143,8 +164,8 @@ class AuraTTSManager(context: Context) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val containsTamilScript = trimmed.any { it in '\u0B80'..'\u0BFF' }
-        val preferTamilLocale = containsTamilScript || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)
-        val safeText = if (preferTamilLocale && containsForeignIndicScript(trimmed)) {
+        val preferTamilLocale = containsTamilScript
+        val safeText = if ((preferTamilLocale || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) && containsForeignIndicScript(trimmed)) {
             Log.w(TAG, "Blocked non-Tamil Indic script from streamed TTS chunk")
             "மன்னிக்கவும்."
         } else {
@@ -174,7 +195,11 @@ class AuraTTSManager(context: Context) {
         }
         if (preferTamilLocale) applyTamilVoice() else applyVoice(voiceId)
         val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-        tts!!.speak(safeText, mode, null, "chunk-${UUID.randomUUID()}")
+        val chunkStatus = tts!!.speak(safeText, mode, null, "chunk-${UUID.randomUUID()}")
+        if (chunkStatus == TextToSpeech.ERROR) {
+            Log.w(TAG, "TTS speakChunk() returned ERROR")
+            com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("chunk_error")
+        }
     }
 
     /** Enqueue an end-of-stream marker so [onComplete] runs strictly after all queued chunks finish. */

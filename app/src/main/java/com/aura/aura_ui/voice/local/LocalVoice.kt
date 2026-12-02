@@ -65,6 +65,7 @@ class LocalVoice(
     private var activeCloudVad = false
     private var cloudSettleJob: Job? = null
     @Volatile private var cachedHints: List<String> = emptyList()
+    @Volatile private var consecutiveCloudMisses = 0
 
     @Volatile override var listening = false
         private set
@@ -228,13 +229,20 @@ class LocalVoice(
                     .getOrNull()?.trim().orEmpty()
                 listener.onHearing("")
                 if (text.isNotEmpty() && !closed) {
+                    consecutiveCloudMisses = 0
                     listener.onHeard(text)
-                } else if (!closed && listening && !AudioTranscriber.isAvailable(context) &&
-                    SpeechRecognizer.isRecognitionAvailable(context)
-                ) {
-                    activeCloudVad = false
-                    cloudMic.stop()
-                    startRecognizerEars()
+                } else if (!closed && listening) {
+                    val spokeSubstantially = audio.size >= MicStream.RATE * 2 && AudioTranscriber.hasAudibleSpeechEnergy(audio)
+                    if (spokeSubstantially) consecutiveCloudMisses++
+                    val shouldFallbackOffline = (!AudioTranscriber.isAvailable(context) || consecutiveCloudMisses >= 2) &&
+                        SpeechRecognizer.isRecognitionAvailable(context)
+                    if (shouldFallbackOffline) {
+                        Log.w(TAG, "Switching to RecognizerEars fallback (misses=$consecutiveCloudMisses)")
+                        consecutiveCloudMisses = 0
+                        activeCloudVad = false
+                        cloudMic.stop()
+                        startRecognizerEars()
+                    }
                 }
             } else {
                 val text = runCatching { MoonshineStt.transcribe(context, audio) }
@@ -295,7 +303,13 @@ class LocalVoice(
     }
 
     override fun finishSayStream() {
-        if (closed || !speaking || !streamStarted) return
+        if (closed) return
+        if (!streamStarted) {
+            speaking = false
+            listener.onLevel(0f)
+            listener.onSpoken(true)
+            return
+        }
         streamStarted = false
         systemTts.finishChunkStream {
             if (speaking) {
@@ -333,9 +347,9 @@ class LocalVoice(
 
     private companion object {
         const val TAG = "LocalVoice"
-        const val PRE_ROLL_MS = 440
-        const val MIN_UTTERANCE_MS = 280
-        const val MAX_UTTERANCE_MS = 30_000
+        const val PRE_ROLL_MS = 640
+        const val MIN_UTTERANCE_MS = 240
+        const val MAX_UTTERANCE_MS = 35_000
         const val AEC_SETTLE_MS = 500L
         const val CLOUD_TAIL_SETTLE_MS = 280L
     }
@@ -424,14 +438,18 @@ private class RecognizerEars(
                             scheduleRestart(450L)
                         } else {
                             Log.w("RecognizerEars", "recogniser stopped after retries: error=$error")
+                            listener.onTrouble("Speech recognition temporarily unavailable (error $error). Tap mic to try again.")
                             onFatalError()
                         }
                     }
                     else -> {
                         Log.w("RecognizerEars", "recogniser fatal error $error")
-                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                            listener.onTrouble("Microphone permission is needed for Tamil voice input.")
+                        val trouble = if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            "Microphone permission is needed for voice input."
+                        } else {
+                            "Voice recognition interrupted (error $error)."
                         }
+                        listener.onTrouble(trouble)
                         onFatalError()
                     }
                 }
@@ -453,6 +471,7 @@ private class RecognizerEars(
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: return
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.notePartialTranscript(p)
                 listener.onHearing(p)
                 if (p.length >= 2 && p != latestPartial) {
                     latestPartial = p
@@ -532,6 +551,6 @@ private class RecognizerEars(
 
     private companion object {
         const val SPEAKER_TAIL_SETTLE_MS = 320L
-        const val PARTIAL_STABLE_MS = 1_250L
+        const val PARTIAL_STABLE_MS = 2_200L
     }
 }

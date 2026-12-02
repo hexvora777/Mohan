@@ -90,11 +90,83 @@ class VoiceLoop(
     private var idleJob: Job? = null
     private var opening: Job? = null
     private var listenPrepJob: Job? = null
+    private var thinkingWatchdogJob: Job? = null
+    private var speakingWatchdogJob: Job? = null
+    @Volatile private var agentRunActive: Boolean = false
     private val standbyWake by lazy { StandbyWakeListener(context, scope) }
     @Volatile private var lastSpokenText: String = ""
     @Volatile private var lastSpokenAtMs: Long = 0L
     @Volatile private var userSpeakingNow = false
     @Volatile private var lastVoiceActivityAtMs: Long = 0L
+    private val audioManager by lazy { context.getSystemService(android.media.AudioManager::class.java) }
+    private var voiceAudioFocusRequest: android.media.AudioFocusRequest? = null
+
+    private fun requestTransientVoiceFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                if (voiceAudioFocusRequest == null) {
+                    voiceAudioFocusRequest = android.media.AudioFocusRequest.Builder(
+                        android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                    ).setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    ).setOnAudioFocusChangeListener { }.build()
+                }
+                voiceAudioFocusRequest?.let { am.requestAudioFocus(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            }
+        }
+    }
+
+    private fun abandonVoiceFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                voiceAudioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        }
+    }
+
+    /** Called by orchestrator when an AgentCore automation run begins/ends so THINKING watchdog extends cleanly. */
+    fun setExternalRunActive(running: Boolean) {
+        agentRunActive = running
+        if (!running && _phase.value == Phase.THINKING) {
+            armThinkingWatchdog()
+        }
+    }
+
+    private fun armThinkingWatchdog() {
+        thinkingWatchdogJob?.cancel()
+        val timeout = if (agentRunActive) AGENT_THINKING_WATCHDOG_MS else THINKING_WATCHDOG_MS
+        thinkingWatchdogJob = scope.launch {
+            delay(timeout)
+            if (_phase.value == Phase.THINKING && !agentRunActive && io != null) {
+                Log.w(TAG, "Thinking watchdog fired after ${timeout}ms — recovering cleanly to LISTENING")
+                _trouble.value = "Request timed out — I'm listening again."
+                listen()
+            }
+        }
+    }
+
+    private fun armSpeakingWatchdog() {
+        speakingWatchdogJob?.cancel()
+        speakingWatchdogJob = scope.launch {
+            delay(SPEAKING_WATCHDOG_MS)
+            if (_phase.value == Phase.SPEAKING && io != null) {
+                Log.w(TAG, "Speaking watchdog fired after ${SPEAKING_WATCHDOG_MS}ms — recovering cleanly")
+                io?.stopSpeaking()
+                applyAfter(after)
+            }
+        }
+    }
 
     /** True from [start] until [end]. */
     val active: Boolean get() = io != null || opening?.isActive == true
@@ -145,7 +217,31 @@ class VoiceLoop(
 
         override fun onTrouble(message: String) {
             Log.w(TAG, message)
+            if (message.startsWith("LIVE_LINK_LOST:")) {
+                val cleanMsg = message.removePrefix("LIVE_LINK_LOST:")
+                _trouble.value = cleanMsg
+                scope.launch {
+                    val current = io
+                    if (current is LiveVoice) {
+                        current.close()
+                        val fallback = LocalVoice(context, scope, listener)
+                        if (fallback.open()) {
+                            io = fallback
+                            Log.i(TAG, "Recovered from dropped Gemini Live session via LocalVoice fallback")
+                            listen()
+                        } else {
+                            fallback.close()
+                            io = null
+                            setPhase(Phase.OFF)
+                        }
+                    }
+                }
+                return
+            }
             _trouble.value = message
+            if (_phase.value == Phase.LISTENING || _phase.value == Phase.THINKING) {
+                quiet(keepStandbyWake = true)
+            }
         }
 
         override fun onIdleNoiseTimeout() {
@@ -179,10 +275,13 @@ class VoiceLoop(
     /** Open the mic indefinitely until the person speaks, says "Standby", or taps Pause (zero timeout). */
     fun listen(@Suppress("UNUSED_PARAMETER") windowMs: Long? = null) {
         listenPrepJob?.cancel()
+        thinkingWatchdogJob?.cancel()
+        speakingWatchdogJob?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
         val voice = io ?: return
         if (voice.speaking) voice.stopSpeaking()
+        requestTransientVoiceFocus()
         userSpeakingNow = false
         lastVoiceActivityAtMs = System.currentTimeMillis()
         _hearing.value = ""
@@ -198,10 +297,13 @@ class VoiceLoop(
     /** Enter unlimited Standby (`IDLE`) listening silently for "Hey Zara" or offline "Hey AURA". */
     fun quiet(keepStandbyWake: Boolean = true) {
         listenPrepJob?.cancel()
+        thinkingWatchdogJob?.cancel()
+        speakingWatchdogJob?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
         standbyWake.stop()
         io?.listen(false)
+        abandonVoiceFocus()
         userSpeakingNow = false
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
@@ -234,6 +336,7 @@ class VoiceLoop(
      */
     fun reply(text: String, then: After) {
         listenPrepJob?.cancel()
+        thinkingWatchdogJob?.cancel()
         standbyWake.stop()
         userSpeakingNow = false
         val voice = io ?: return
@@ -246,7 +349,9 @@ class VoiceLoop(
         lastSpokenAtMs = System.currentTimeMillis()
         windowJob?.cancel()
         idleJob?.cancel()
+        requestTransientVoiceFocus()
         setPhase(Phase.SPEAKING, text.take(40))
+        armSpeakingWatchdog()
         if (voice.supportsBargeIn) {
             if (!voice.listening) voice.listen(true)
         } else {
@@ -260,6 +365,7 @@ class VoiceLoop(
     fun replyChunk(chunk: String, isFirst: Boolean, fullSoFar: String, then: After) {
         if (isFirst) {
             listenPrepJob?.cancel()
+            thinkingWatchdogJob?.cancel()
             standbyWake.stop()
             userSpeakingNow = false
         }
@@ -271,7 +377,9 @@ class VoiceLoop(
         if (isFirst) {
             windowJob?.cancel()
             idleJob?.cancel()
+            requestTransientVoiceFocus()
             setPhase(Phase.SPEAKING, chunk.take(40))
+            armSpeakingWatchdog()
             if (voice.supportsBargeIn) {
                 if (!voice.listening) voice.listen(true)
             } else {
@@ -317,13 +425,17 @@ class VoiceLoop(
     /** End the conversation and release the mic, the speaker and any Live connection. */
     fun end() {
         listenPrepJob?.cancel()
+        thinkingWatchdogJob?.cancel()
+        speakingWatchdogJob?.cancel()
         standbyWake.release()
         opening?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
         userSpeakingNow = false
+        agentRunActive = false
         io?.close()
         io = null
+        abandonVoiceFocus()
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
         _level.value = 0f
@@ -334,18 +446,23 @@ class VoiceLoop(
         val clean = text.trim()
         // Drop speaker-tail acoustic echo matching what Zara AI just said within 3 seconds.
         val sinceSpoken = System.currentTimeMillis() - lastSpokenAtMs
-        if (clean.length < 2 || (sinceSpoken in 0L..ECHO_GUARD_MS && isLikelyEcho(clean, lastSpokenText))) {
+        if (clean.length < 2 ||
+            (sinceSpoken in 0L..ECHO_GUARD_MS &&
+                (isLikelyEcho(clean, lastSpokenText) || com.aura.aura_ui.zara.VoiceSessionContext.shared.isRecentAssistantContamination(clean)))
+        ) {
             Log.d(TAG, "Dropped likely self-echo or noise: '$clean'")
             if (io != null && _phase.value != Phase.SPEAKING) listen()
             return
         }
         listenPrepJob?.cancel()
+        speakingWatchdogJob?.cancel()
         windowJob?.cancel()
         userSpeakingNow = false
         io?.listen(false)
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
         setPhase(Phase.THINKING, clean.take(40))
+        armThinkingWatchdog()
         AgentStatusRegistry.setHeard(clean)
         brain.onHeard(clean)
     }
@@ -361,6 +478,7 @@ class VoiceLoop(
     }
 
     private fun spoken(completed: Boolean) {
+        speakingWatchdogJob?.cancel()
         lastSpokenAtMs = System.currentTimeMillis()
         if (!completed) {
             // Cut off: the person is talking, so keep listening indefinitely.
@@ -418,7 +536,10 @@ class VoiceLoop(
     private companion object {
         const val TAG = "VoiceLoop"
         const val ACTIVE_SPEECH_LEVEL = 0.025f
-        const val ECHO_GUARD_MS = 3_000L
+        const val ECHO_GUARD_MS = 3_500L
         const val VOCABULARY_MAX = 100
+        const val THINKING_WATCHDOG_MS = 35_000L
+        const val AGENT_THINKING_WATCHDOG_MS = 180_000L
+        const val SPEAKING_WATCHDOG_MS = 30_000L
     }
 }

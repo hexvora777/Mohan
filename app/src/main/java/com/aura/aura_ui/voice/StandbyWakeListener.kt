@@ -257,7 +257,7 @@ class StandbyWakeListener(
                 startThreshold = 0.34f,
                 endThreshold = 0.22f,
                 minSpeechMs = 64,
-                silenceEndMs = 460,
+                silenceEndMs = 850,
             ),
             audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION,
         )
@@ -358,8 +358,8 @@ class StandbyWakeListener(
     companion object {
         private const val TAG = "StandbyWakeListener"
         private const val PRE_ROLL_CHUNKS = 30 // ~1,200 ms pre-roll so "Hey" is never clipped
-        private const val MAX_CLIP_UTTERANCE_MS = 2_800
-        private const val MAX_PIPE_UTTERANCE_MS = 3_400
+        private const val MAX_CLIP_UTTERANCE_MS = 7_500
+        private const val MAX_PIPE_UTTERANCE_MS = 8_000
         @Volatile var pipeSupported = true
 
         /**

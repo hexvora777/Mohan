@@ -62,7 +62,17 @@ class LiveVoice(
     @Volatile private var reconnecting = false
     @Volatile private var reconnectWhenIdle = false
 
-    private val mic = MicStream(context, scope, ::onMic)
+    private val mic = MicStream(
+        context = context,
+        scope = scope,
+        onChunk = ::onMic,
+        segmenterConfig = com.aura.aura_ui.agent.voice.vad.SegmenterConfig(
+            startThreshold = 0.50f,
+            endThreshold = 0.34f,
+            minSpeechMs = 96,
+            silenceEndMs = 980,
+        ),
+    )
     @Volatile override var listening = false
         private set
     @Volatile private var sentAudio = false
@@ -184,10 +194,13 @@ class LiveVoice(
             is LiveEvent.UserActivity -> {
                 listener.onUserSpeech(event.started)
                 if (!event.started) {
-                    speechEnded = true
-                    armSettle()
+                    if (!speechActive) {
+                        speechEnded = true
+                        armSettle()
+                    }
                 } else {
                     speechEnded = false
+                    settleJob?.cancel()
                 }
             }
             is LiveEvent.Resumption -> if (event.resumable && event.handle != null) resumeHandle = event.handle
@@ -398,7 +411,7 @@ class LiveVoice(
             try {
                 drops++
                 if (drops > MAX_DROPS) {
-                    listener.onTrouble("Lost the connection to Gemini Live.")
+                    listener.onTrouble("LIVE_LINK_LOST:Lost the connection to Gemini Live.")
                     return@launch
                 }
                 if (answering) cutReply()
@@ -434,11 +447,11 @@ class LiveVoice(
     private companion object {
         const val TAG = "LiveVoice"
         const val SETUP_TIMEOUT_MS = 8_000L
-        const val SETTLE_MS = 280L
-        const val STREAM_END_DELAY_MS = 140L
-        const val PRE_ROLL_CHUNKS = 8
+        const val SETTLE_MS = 450L
+        const val STREAM_END_DELAY_MS = 220L
+        const val PRE_ROLL_CHUNKS = 14
         const val NOISE_IDLE_TIMEOUT_MS = 9_000L
-        const val MAX_SPEECH_MS = 12_000L
+        const val MAX_SPEECH_MS = 22_000L
         const val SAY_TIMEOUT_MS = 8_000L
         const val AEC_SETTLE_MS = 500L
         const val POLL_MS = 15L

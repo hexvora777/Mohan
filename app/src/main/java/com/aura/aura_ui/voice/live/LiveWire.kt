@@ -159,11 +159,11 @@ Rules:
     private fun JsonObject.str(key: String): String? = runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()
     private fun JsonObject.bool(key: String): Boolean? = runCatching { this[key]?.jsonPrimitive?.booleanOrNull }.getOrNull()
 
-    /** The docs recommend 500–800 ms; a pause mid-sentence must not end the turn. */
-    const val SILENCE_MS = 700
+    /** Allow natural mid-sentence breathing pauses (1.1 s) before finalizing multi-clause turns. */
+    const val SILENCE_MS = 1_100
 
-    /** Enough leading audio that the first consonant is not clipped. */
-    const val PREFIX_PADDING_MS = 200
+    /** Enough leading audio that the first word after wake is never clipped. */
+    const val PREFIX_PADDING_MS = 320
 
     const val TRIGGER_TOKENS = 25_000
     const val TARGET_TOKENS = 8_000

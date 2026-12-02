@@ -45,6 +45,11 @@ object AudioTranscriber {
     private const val GEMINI_DEFAULT_AUDIO_MODEL = "gemini-2.5-flash"
     private const val HINT_CACHE_TTL_MS = 60_000L
     private const val MAX_CONTACT_HINTS = 80
+    private const val MIN_SPEECH_RMS = 0.006f
+
+    private val SILENCE_HALLUCINATIONS = setOf(
+        "thank you", "thanks for watching", "you", "bye", "subtitles by", "amara.org",
+    )
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val WAV_MEDIA = "audio/wav".toMediaType()
@@ -68,30 +73,41 @@ object AudioTranscriber {
 
     /** True when a multimodal STT backend key AND active internet connection are available. */
     fun isAvailable(context: Context): Boolean =
-        resolveProvider(context) != null && hasNetwork(context)
+        orderedProviders(context).isNotEmpty() && hasNetwork(context)
 
-    private fun resolveProvider(context: Context): AudioProvider? = runCatching {
+    private fun orderedProviders(context: Context): List<AudioProvider> = runCatching {
+        val list = mutableListOf<AudioProvider>()
         val brain = BrainChat.resolve(context)
         if (brain != null && brain.apiKey.isNotBlank()) {
             when (brain.endpoint.id) {
-                LlmEndpointCatalog.GEMINI_ID -> return AudioProvider.Gemini(brain.apiKey, brain.modelId)
-                LlmEndpointCatalog.GROQ_ID -> return AudioProvider.Groq(brain.apiKey)
-                LlmEndpointCatalog.OPENAI_ID -> return AudioProvider.OpenAi(brain.apiKey)
+                LlmEndpointCatalog.GEMINI_ID -> list += AudioProvider.Gemini(brain.apiKey, brain.modelId)
+                LlmEndpointCatalog.GROQ_ID -> list += AudioProvider.Groq(brain.apiKey)
+                LlmEndpointCatalog.OPENAI_ID -> list += AudioProvider.OpenAi(brain.apiKey)
             }
         }
         val store = ProviderKeyStore(context)
-        val geminiKey = store.getKey(LlmEndpointCatalog.GEMINI_ID)?.takeIf { it.isNotBlank() }
-        if (geminiKey != null) {
+        store.getKey(LlmEndpointCatalog.GEMINI_ID)?.takeIf { it.isNotBlank() }?.let { key ->
             val savedModel = store.getSelectedModel(LlmEndpointCatalog.GEMINI_ID)
                 ?.takeIf { it.isNotBlank() } ?: GEMINI_DEFAULT_AUDIO_MODEL
-            return AudioProvider.Gemini(geminiKey, savedModel)
+            if (list.none { it is AudioProvider.Gemini }) list += AudioProvider.Gemini(key, savedModel)
         }
-        val groqKey = store.getKey(LlmEndpointCatalog.GROQ_ID)?.takeIf { it.isNotBlank() }
-        if (groqKey != null) return AudioProvider.Groq(groqKey)
-        val openAiKey = store.getKey(LlmEndpointCatalog.OPENAI_ID)?.takeIf { it.isNotBlank() }
-        if (openAiKey != null) return AudioProvider.OpenAi(openAiKey)
-        null
-    }.getOrNull()
+        store.getKey(LlmEndpointCatalog.GROQ_ID)?.takeIf { it.isNotBlank() }?.let { key ->
+            if (list.none { it is AudioProvider.Groq }) list += AudioProvider.Groq(key)
+        }
+        store.getKey(LlmEndpointCatalog.OPENAI_ID)?.takeIf { it.isNotBlank() }?.let { key ->
+            if (list.none { it is AudioProvider.OpenAi }) list += AudioProvider.OpenAi(key)
+        }
+        list
+    }.getOrDefault(emptyList())
+
+    private fun resolveProvider(context: Context): AudioProvider? =
+        orderedProviders(context).firstOrNull()
+
+    /** Checks whether raw 16 kHz mono PCM contains audible vocal energy above ambient floor. */
+    internal fun hasAudibleSpeechEnergy(pcm16Le: ByteArray): Boolean {
+        val rms = MicStream.level(pcm16Le, pcm16Le.size)
+        return rms >= MIN_SPEECH_RMS
+    }
 
     private fun hasNetwork(context: Context): Boolean = runCatching {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
@@ -175,32 +191,40 @@ object AudioTranscriber {
         contactHints: List<String> = emptyList(),
     ): String? = withContext(Dispatchers.IO) {
         if (pcm16.size < MicStream.RATE / 4) return@withContext null
-        val provider = resolveProvider(context) ?: return@withContext null
-        if (!hasNetwork(context)) return@withContext null
+        val durationMs = (pcm16.size.toLong() * 1000L) / (MicStream.RATE * 2L)
+        if (!hasAudibleSpeechEnergy(pcm16)) {
+            ZaraDiagnosticTracer.noteAudioCapture("vad_low_energy_skip", durationMs)
+            return@withContext null
+        }
+        val providers = orderedProviders(context)
+        if (providers.isEmpty() || !hasNetwork(context)) return@withContext null
 
         val wavBytes = pcm16ToWav(pcm16, MicStream.RATE)
-        val allHints = (listOf("Zara", "Mohanraj", "WhatsApp", "YouTube", "ChatGPT", "Chrome") + contactHints)
+        val allHints = (listOf("Zara", "Mohanraj", "Mohan", "Amma", "WhatsApp", "YouTube", "Bluetooth", "Settings", "ChatGPT", "Chrome", "Anirudh") + contactHints)
             .distinct()
             .take(85)
         val hintsLine = allHints.joinToString(", ")
 
-        when (provider) {
+        val started = System.currentTimeMillis()
+        for (provider in providers) {
+            val raw = when (provider) {
             is AudioProvider.Gemini -> {
                 val prompt = buildString {
-                    appendLine("Transcribe this audio accurately word-for-word.")
-                    appendLine("The speaker naturally mixes spoken colloquial Tamil (பேச்சு வழக்கு) and English words.")
-                    appendLine("CRITICAL SCRIPT RULES:")
-                    appendLine("1. ALWAYS write ALL person/contact names, app names, tech words, and spoken English words in ENGLISH / LATIN script matching the spellings below (e.g. 'Karthik-க்கு call பண்ணு', 'YouTube-ல் Leo song play பண்ணு', 'Wi-Fi on பண்ணு').")
-                    appendLine("2. NEVER transliterate English or Indian person names into Tamil script (write 'Priya', 'Karthik', 'Dinesh', 'Bala', 'Hari', 'Monisha', 'Amma' in Latin letters — NEVER 'பிரியா', 'கார்த்திக்', 'தினேஷ்').")
-                    appendLine("3. Write phone numbers strictly as digits (e.g. '9876543210').")
-                    appendLine("4. Write Tamil particles/verbs cleanly in spoken Tamil (or Tanglish).")
-                    appendLine("Saved contacts & app names to match in English: $hintsLine")
-                    append("If the audio has only background noise or no clear human speech, return empty text.")
+                    appendLine("Transcribe this audio word-for-word accurately as spoken.")
+                    appendLine("The speaker naturally uses spoken colloquial Tamil (பேச்சு வழக்கு), Tanglish (Tamil in English script), English, or natural Tamil-English code-mixing.")
+                    appendLine("CRITICAL TRANSCRIPTION RULES:")
+                    appendLine("1. ALWAYS keep person/contact names, song titles, artists, app names, numbers, and English tech words in exact ENGLISH / LATIN script (e.g., 'Anirudh songs', 'Leo', 'Mohan-ku call pannu', 'YouTube open panni Anirudh songs search pannu', 'First settings open pannu, athukku apram Bluetooth off pannu').")
+                    appendLine("2. NEVER translate or rewrite Tanglish into formal/literary book Tamil, and NEVER modify song titles or proper names.")
+                    appendLine("3. NEVER transliterate English or Indian person names into Tamil script ('Priya', 'Karthik', 'Dinesh', 'Bala', 'Hari', 'Mohan', 'Amma' in Latin script).")
+                    appendLine("4. Preserve multi-clause sentence boundaries cleanly (commas / periods) and write spoken numbers as digits (e.g., '9876543210').")
+                    appendLine("5. Keep genuine Tamil words in spoken Tamil or faithful Tanglish without changing meaning.")
+                    appendLine("Saved contacts & app names to prefer in English spelling: $hintsLine")
+                    append("If the audio contains only background noise or no clear human speech, return empty text.")
                 }
-                callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 220)
+                callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 260)
             }
             is AudioProvider.Groq -> {
-                val hintPrompt = "Colloquial Tamil + English speech. Keep person names & apps in English script: ${hintsLine.take(500)}"
+                val hintPrompt = "Colloquial Tamil, Tanglish & English speech. Preserve contact names, song titles, numbers & apps in English script without literary Tamil translation: ${hintsLine.take(460)}"
                 callWhisperMultipart(
                     url = "https://api.groq.com/openai/v1/audio/transcriptions",
                     apiKey = provider.apiKey,
@@ -210,7 +234,7 @@ object AudioTranscriber {
                 )
             }
             is AudioProvider.OpenAi -> {
-                val hintPrompt = "Colloquial Tamil + English speech. Keep person names & apps in English script: ${hintsLine.take(500)}"
+                val hintPrompt = "Colloquial Tamil, Tanglish & English speech. Preserve contact names, song titles, numbers & apps in English script without literary Tamil translation: ${hintsLine.take(460)}"
                 callWhisperMultipart(
                     url = "https://api.openai.com/v1/audio/transcriptions",
                     apiKey = provider.apiKey,
@@ -219,7 +243,31 @@ object AudioTranscriber {
                     hintPrompt = hintPrompt,
                 )
             }
+            }
+            val cleaned = sanitizeSttOutput(raw, durationMs)
+            if (cleaned != null) {
+                ZaraDiagnosticTracer.noteAudioCapture(
+                    status = "cloud_stt_ok:${provider::class.simpleName}",
+                    durationMs = durationMs,
+                    sttLatencyMs = System.currentTimeMillis() - started,
+                )
+                return@withContext cleaned
+            }
         }
+        ZaraDiagnosticTracer.noteAudioCapture(
+            status = "cloud_stt_empty_or_failed",
+            durationMs = durationMs,
+            sttLatencyMs = System.currentTimeMillis() - started,
+        )
+        null
+    }
+
+    internal fun sanitizeSttOutput(raw: String?, durationMs: Long): String? {
+        val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (durationMs < 1_800L && text.lowercase(Locale.ROOT).trimEnd('.', '!') in SILENCE_HALLUCINATIONS) {
+            return null
+        }
+        return text
     }
 
     /**

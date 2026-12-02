@@ -37,50 +37,81 @@ object VoiceFastBrain {
             .build()
     }
 
-    private val ACTION_OR_LIVE_KEYWORDS = listOf(
-        // App launch / UI control / Search / Media
-        "open", "launch", "close", "exit", "app", "browser", "chrome", "google",
-        "youtube", "whatsapp", "instagram", "facebook", "telegram", "chatgpt", "gemini",
-        "claude", "perplexity", "spotify", "maps", "settings", "play store", "gallery",
-        "search", "find", "browse", "website", "url", "link", "screen", "tap", "click",
-        "scroll", "type", "enter", "download", "upload", "install", "uninstall", "share",
-        "save", "copy", "paste", "edit", "delete", "remove", "clear", "read notification",
-        // Calls / Messages / Email
-        "call", "dial", "phone", "ring", "message", "msg", "sms", "text", "email",
-        "mail", "reply", "send", "notification", "notifications", "contact", "number",
-        // Device / Utility / Navigation / Commerce / Real-time info
-        "alarm", "timer", "reminder", "schedule", "calendar", "meeting", "torch",
-        "flashlight", "volume", "brightness", "wifi", "wi-fi", "bluetooth", "hotspot",
-        "airplane", "dnd", "silent", "mute", "battery", "storage", "file", "pdf",
-        "photo", "image", "camera", "selfie", "screenshot", "navigate", "route",
-        "direction", "uber", "rapido", "ola", "swiggy", "zomato", "order", "book",
-        "buy", "pay", "transfer", "upi", "weather", "news", "score", "price", "rate",
-        "stock", "live",
-        // Tamil / Tanglish action verbs & colloquial பேச்சு வழக்கு keywords
-        "திற", "ஓபன்", "மூடு", "தேடு", "ஆப்", "ஸ்கிரீன்", "அனுப்பு", "பண்ணு", "பண்ண", "பண்ற",
-        "போடு", "காட்டு", "கால்", "போன்", "அழை", "கூப்பிடு", "கூப்டு", "பேசு", "மெசேஜ்", "வாட்ஸ்அப்",
-        "நோட்டிபிகேஷன்", "அலாரம்", "டைமர்", "பேட்டரி", "வால்யூம்", "வைஃபை", "புளூடூத்",
-        "கேமரா", "ஃபோட்டோ", "ஆர்டர்", "புக்", "மழை", "வானிலை", "செய்தி", "விலை",
-        "pannu", "panna", "panra", "pannunga", "podu", "podunga", "thira", "anuppu", "thedu", "kaattu",
-    )
-
     /**
-     * True only when [rawText] is purely conversational QA/chat that needs no phone tools,
-     * device state, app launches, or web browsing.
+     * True when [rawText] is conversational QA/chat or a music/topic recommendation that needs no
+     * phone automation, settings, call, or app-launch tools.
+     * Uses [VoiceIntelligenceEngine] rather than brittle keyword blacklists (so conversational Tamil/
+     * Tanglish using "pannu" like `"Enakku oru nalla Tamil song suggest pannu"` stays fast & natural!).
      */
     fun isPureConversationalQuery(rawText: String): Boolean {
         val clean = rawText.trim()
         if (clean.isEmpty() || clean.length > 350 || clean.startsWith("/")) return false
-        val lower = clean.lowercase(Locale.ROOT)
-        return ACTION_OR_LIVE_KEYWORDS.none { kw ->
-            val escaped = Regex.escape(kw)
-            if (kw.any { it in '\u0B80'..'\u0BFF' }) {
-                lower.contains(kw)
-            } else {
-                Regex("\\b$escaped\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower)
-            }
+        val analysis = VoiceIntelligenceEngine.analyze(clean)
+        if (analysis.subTasks.isEmpty()) return false
+        return analysis.subTasks.all {
+            it.intent == ZaraIntent.CONVERSATION ||
+                it.intent == ZaraIntent.QUESTION_ANSWER ||
+                it.intent == ZaraIntent.RECOMMEND_MUSIC
         }
     }
+
+    /**
+     * Structured music recommendation helper: asks the configured AI model (or falls back cleanly)
+     * to recommend one specific Tamil/appropriate song in `"Title" (Artist)` format plus a warm
+     * natural voice line, so dependent follow-ups (`"... panni atha YouTube-la play pannu"` or
+     * `"Athaye YouTube-la play pannu"`) have an exact playable song title.
+     */
+    suspend fun recommendSong(
+        context: Context,
+        userRequest: String,
+        recentTurns: List<Pair<String, String>> = emptyList(),
+    ): SongSuggestion = withContext(Dispatchers.IO) {
+        val tamilPrimary = ZaraConfigStore.isTamilPrimary(context)
+        val brain = BrainChat.resolve(context)
+        if (brain != null) {
+            val prompt = buildString {
+                appendLine(buildVoiceSystemPrompt(tamilPrimary, contextSummary = null))
+                appendLine("TASK: Recommend ONE great Tamil (or matching user request) song that actually fits what the user asked for.")
+                appendLine("Respond in 1-2 short warm spoken sentences, putting the exact song title in double quotes like \"Munbe Vaa\" followed by artist/movie (e.g., \"Munbe Vaa\" by AR Rahman).")
+                if (recentTurns.isNotEmpty()) {
+                    appendLine("Recent conversation (avoid repeating these if recently suggested):")
+                    recentTurns.takeLast(4).forEach { (r, t) -> appendLine("- $r: ${t.take(160)}") }
+                }
+                append("User: $userRequest")
+            }
+            val aiReply = BrainChat.complete(brain, prompt, temperature = 0.7, httpClient = streamClient)
+                ?.let { cleanForSpeech(it, tamilPrimary) }
+                ?.takeIf { it.isNotBlank() }
+            if (aiReply != null) {
+                val extracted = VoiceSessionContext.extractRecommendedSongTitle(aiReply)
+                return@withContext SongSuggestion(
+                    spokenReply = aiReply,
+                    songTitle = extracted ?: "Munbe Vaa AR Rahman",
+                    artist = null,
+                    providerModel = "${brain.endpoint.id}/${brain.modelId}",
+                )
+            }
+        }
+        // Offline / keyless graceful suggestion
+        val fallbackReply = if (tamilPrimary) {
+            "ஒரு நல்ல Tamil song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
+        } else {
+            "I'd suggest \"Munbe Vaa\" by AR Rahman — it's a timeless Tamil melody."
+        }
+        SongSuggestion(
+            spokenReply = fallbackReply,
+            songTitle = "Munbe Vaa AR Rahman",
+            artist = "AR Rahman",
+            providerModel = "offline_fallback",
+        )
+    }
+
+    data class SongSuggestion(
+        val spokenReply: String,
+        val songTitle: String,
+        val artist: String?,
+        val providerModel: String,
+    )
 
     /**
      * Stream a conversational answer via SSE and invoke [onChunk] on each complete sentence.
@@ -90,16 +121,17 @@ object VoiceFastBrain {
         context: Context,
         userText: String,
         recentTurns: List<Pair<String, String>> = emptyList(),
+        contextSummary: String? = null,
         onChunk: suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit,
     ): String? = withContext(Dispatchers.IO) {
         val brain = BrainChat.resolve(context) ?: return@withContext null
         val tamilPrimary = ZaraConfigStore.isTamilPrimary(context)
-        val systemPrompt = buildVoiceSystemPrompt(tamilPrimary)
+        val systemPrompt = buildVoiceSystemPrompt(tamilPrimary, contextSummary)
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
-            for ((role, msg) in recentTurns.takeLast(4)) {
-                if (msg.isNotBlank()) put(JSONObject().put("role", role).put("content", msg.take(300)))
+            for ((role, msg) in recentTurns.takeLast(6)) {
+                if (msg.isNotBlank()) put(JSONObject().put("role", role).put("content", msg.take(360)))
             }
             put(JSONObject().put("role", "user").put("content", userText))
         }
@@ -215,17 +247,20 @@ object VoiceFastBrain {
         return s
     }
 
-    private fun buildVoiceSystemPrompt(tamilPrimary: Boolean): String = buildString {
+    private fun buildVoiceSystemPrompt(tamilPrimary: Boolean, contextSummary: String? = null): String = buildString {
         append("You are ZARA AI, a smart, fast, warm voice assistant created and founded by MOHANRAJ ")
         append("(Computer Science & Engineering graduate, AI Developer | Independent Creator | Technology Innovator from Pudukkottai, Tamil Nadu, India; ")
         append("Founder & Lead Architect – ZARA AI; GitHub: @Hexvora777; \"தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.\").\n")
         if (tamilPrimary) {
             append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. ")
-            append("Reply in natural everyday spoken Tamil mixed comfortably with common English words, just like people in Tamil Nadu actually speak (e.g., 'Music play பண்ணவா?', 'Wi-Fi on பண்ணிட்டேன்', 'Adhu super idea!'). ")
-            append("AVOID stiff textbook Tamil words like 'ஒலிக்கச் செய்' or 'சேமிப்பகம்'. NEVER output Telugu, Malayalam, Kannada, or Hindi/Devanagari characters.\n")
+            append("Reply in natural everyday spoken Tamil mixed comfortably with common English words (e.g., 'உங்களுக்கு என்ன help வேணும்?', 'ஒரு நல்ல song suggest பண்றேன்.', 'Music play பண்ணவா?', 'Adhu super idea!'). ")
+            append("AVOID stiff textbook Tamil words like 'ஒலிக்கச் செய்' or 'சேமிப்பகம்', repeated greetings, or unnecessary robotic confirmations. NEVER output Telugu, Malayalam, Kannada, or Hindi/Devanagari characters.\n")
         } else {
             append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. Reply naturally in concise spoken English or Tamil matching the user.\n")
         }
-        append("STYLE: Give direct, accurate answers in 2 to 4 short conversational sentences suited for voice playback. Do not use markdown formatting, bullet lists, or asterisks.")
+        if (!contextSummary.isNullOrBlank()) {
+            append("ACTIVE CONVERSATION CONTEXT: ").append(contextSummary).append('\n')
+        }
+        append("STYLE: Answer directly and accurately in 1 to 3 short conversational sentences suited for voice playback. If asked whether you understood ('purinjucha?'), confirm warmly referencing what they just said. Do not use markdown, bullet lists, or asterisks.")
     }
 }

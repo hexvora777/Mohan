@@ -359,6 +359,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         /** True while the overlay is up (shown or minimized) and may own the microphone. */
         fun isVisible(): Boolean = instance?.isOverlayVisible?.value == true
 
+        /** True only while an overlay voice loop session is actively holding microphone resources. */
+        fun isVoiceSessionActive(): Boolean = instance?.voiceOn == true
+
         /**
          * Get the service instance
          */
@@ -730,118 +733,192 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // "continue" first, to continue nothing, is a dead end dressed up as safety.
         if (lock.isPausedByHuman) lock.resume()
 
-        // Zara AI Fast-Path: instant execution for clear Tamil/Tanglish direct commands
-        // (Creator Q&A, Standby, Flashlight, Battery, Storage, Volume, Wi-Fi/Bluetooth, YouTube play, Alarm, Quick Call, App Open).
-        val isActiveChat = conversationViewModel.messages.value.isNotEmpty()
-        val direct = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryDirectTamilCommandSuspending(
-            context = this@AuraOverlayService,
-            rawText = text,
-            isActiveConversation = isActiveChat,
-            onBeforeCall = { minimizeOverlay(showExecutingNotification = false) },
+        // Unified Global Voice Intelligence Pipeline (NLU + Multi-Intent Task Planner + Context Memory + 16-Point Tracing)
+        val turnStartedAt = System.currentTimeMillis()
+        val preAudioSnap = com.aura.aura_ui.zara.ZaraDiagnosticTracer.snapshotAudioCapture()
+        val sessionSnapshot = com.aura.aura_ui.zara.VoiceSessionContext.shared.snapshot()
+        val tamilPrimary = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this@AuraOverlayService)
+
+        val nluStartAt = System.currentTimeMillis()
+        val understanding = com.aura.aura_ui.zara.VoiceIntelligenceEngine.analyze(
+            originalTranscript = text,
+            finalTranscript = text,
+            contextSnapshot = sessionSnapshot,
+            tamilConfigured = tamilPrimary,
         )
-        if (direct != null) {
-            conversationViewModel.clearAgentOutputs()
-            conversationViewModel.clearAgentSteps()
-            conversationViewModel.addUserMessage(text)
-            conversationViewModel.addAssistantMessage(direct.replyText)
-            com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, direct.summaryTitle)
-            com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(direct.replyText)
-            finishRun(
-                reply = direct.replyText,
-                card = null,
-                after = when {
-                    direct.didPlaceCall -> com.aura.aura_ui.voice.VoiceLoop.After.CALL_HANDOFF
-                    direct.didEnterStandby -> com.aura.aura_ui.voice.VoiceLoop.After.CLOSE
-                    else -> com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP
+        val nluLatencyMs = System.currentTimeMillis() - nluStartAt
+        val isActiveChat = conversationViewModel.messages.value.isNotEmpty() || !sessionSnapshot.isEmpty()
+
+        val execStartAt = System.currentTimeMillis()
+        var streamedAny = false
+        val streamTts = source == "voice" && voiceOn && !voiceLoop.usesLive
+        var userLogged = false
+
+        val outcome = try {
+            // Prepare conversation UI for fast conversational streaming if all steps are conversational QA
+            if (source == "voice" && com.aura.aura_ui.zara.VoiceFastBrain.isPureConversationalQuery(text) &&
+                understanding.subTasks.size == 1 &&
+                understanding.intent in setOf(
+                    com.aura.aura_ui.zara.ZaraIntent.CONVERSATION,
+                    com.aura.aura_ui.zara.ZaraIntent.QUESTION_ANSWER,
+                )
+            ) {
+                conversationViewModel.clearAgentOutputs()
+                conversationViewModel.clearAgentSteps()
+                conversationViewModel.addUserMessage(text)
+                userLogged = true
+                conversationViewModel.updatePhase(ConversationPhase.THINKING)
+                com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
+            }
+
+            com.aura.aura_ui.zara.VoiceTaskExecutor.execute(
+                context = this@AuraOverlayService,
+                understanding = understanding,
+                isActiveConversation = isActiveChat,
+                source = source,
+                onBeforeCall = { minimizeOverlay(showExecutingNotification = false) },
+                onStreamSentence = if (streamTts) {
+                    { chunk, isFirst, fullSoFar ->
+                        streamedAny = true
+                        withContext(Dispatchers.Main) {
+                            if (isFirst) {
+                                com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, "Zara AI")
+                            }
+                            voiceLoop.replyChunk(chunk, isFirst, fullSoFar, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
+                        }
+                    }
+                } else {
+                    null
                 },
-                keepOverlayHidden = direct.didPlaceCall,
             )
+        } catch (ce: CancellationException) {
+            if (streamTts && streamedAny) {
+                withContext(NonCancellable + Dispatchers.Main) { voiceLoop.stopSpeaking() }
+            }
+            withContext(NonCancellable) {
+                com.aura.aura_ui.agent.AgentRunBridge.publishCancelled(text)
+            }
+            throw ce
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unified voice executor error: ${t.message}", t)
+            if (streamTts && streamedAny) {
+                runCatching { voiceLoop.stopSpeaking() }
+            }
+            val safeError = if (tamilPrimary) {
+                "மன்னிக்கவும், அந்த request process பண்ணும் போது error வந்தது. மீண்டும் சொல்லுங்க."
+            } else {
+                "Sorry, I ran into an unexpected error handling that request. Please try again."
+            }
+            if (!userLogged) {
+                conversationViewModel.clearAgentOutputs()
+                conversationViewModel.clearAgentSteps()
+                conversationViewModel.addUserMessage(text)
+            }
+            conversationViewModel.addAssistantMessage(safeError)
+            com.aura.aura_ui.zara.ZaraDiagnosticTracer.record(
+                applicationContext,
+                com.aura.aura_ui.zara.ZaraDiagnosticTrace(
+                    captureStatus = preAudioSnap.captureStatus,
+                    audioDurationMs = preAudioSnap.audioDurationMs,
+                    audioFormat = preAudioSnap.audioFormat,
+                    asrPartial = preAudioSnap.asrPartial,
+                    originalTranscript = understanding.originalTranscript,
+                    finalTranscript = understanding.finalTranscript,
+                    detectedLanguage = understanding.language.name,
+                    normalizedTranscript = understanding.normalizedText,
+                    aiInputSummary = understanding.normalizedText.take(140),
+                    contextIds = sessionSnapshot.contextIds,
+                    detectedIntent = understanding.intent.name,
+                    extractedEntities = understanding.subTasks.firstOrNull()?.entities?.toDiagnosticMap().orEmpty(),
+                    multiTaskPlan = understanding.subTasks.map { "${it.order}:${it.action}" },
+                    providerModel = "native_executor_error",
+                    responseStatus = "error",
+                    ttsStatus = preAudioSnap.ttsStatus,
+                    errors = listOf(t.message ?: "executor_throwable"),
+                    totalLatencyMs = System.currentTimeMillis() - turnStartedAt,
+                    sttLatencyMs = preAudioSnap.sttLatencyMs,
+                    nluLatencyMs = nluLatencyMs,
+                    executionLatencyMs = System.currentTimeMillis() - execStartAt,
+                ),
+            )
+            finishRun(safeError, null)
             return
         }
 
-        // Guard against noisy voice transcriptions (e.g. "Morphe") accidentally triggering launch_app
-        // when the user never asked to open any app.
-        if (source == "voice") {
-            val unrequestedApp = com.aura.aura_ui.zara.ZaraTamilCommandEngine.findUnrequestedBareAppMatch(this@AuraOverlayService, text)
-            if (unrequestedApp != null) {
-                val confirmReply = if (com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(this@AuraOverlayService)) {
-                    "நீங்கள் '$unrequestedApp' ஆப்பைத் திறக்கச் சொன்னீர்களா? திறக்க '$unrequestedApp open pannu' என்று சொல்லுங்கள். இல்லை என்றால் வேறு என்ன செய்ய வேண்டும் என்று சொல்லுங்கள்."
-                } else {
-                    "Did you want to open $unrequestedApp? Say \"Open $unrequestedApp\" to launch it, or tell me what you need."
-                }
+        if (outcome.handled) {
+            val execLatencyMs = System.currentTimeMillis() - execStartAt
+            com.aura.aura_ui.telemetry.AuraAnalytics.agentTask(
+                this, source, "done", understanding.subTasks.size, outcome.errors.size,
+                System.currentTimeMillis() - turnStartedAt,
+            )
+            if (!userLogged) {
+                conversationViewModel.clearAgentOutputs()
+                conversationViewModel.clearAgentSteps()
                 conversationViewModel.addUserMessage(text)
-                conversationViewModel.addAssistantMessage(confirmReply)
-                finishRun(confirmReply, null)
-                return
             }
-        }
-
-        var userLogged = false
-        if (source == "voice" && com.aura.aura_ui.zara.VoiceFastBrain.isPureConversationalQuery(text)) {
-            val recentTurns = conversationViewModel.messages.value
-                .filter { !it.isPartial && it.text.isNotBlank() }
-                .takeLast(4)
-                .map { (if (it.isUser) "user" else "assistant") to it.text }
-            conversationViewModel.clearAgentOutputs()
-            conversationViewModel.clearAgentSteps()
-            conversationViewModel.addUserMessage(text)
-            userLogged = true
-            conversationViewModel.updatePhase(ConversationPhase.THINKING)
-            com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
-
-            val fastStartedAt = System.currentTimeMillis()
-            var streamedAny = false
-            val streamTts = voiceOn && !voiceLoop.usesLive
-            val fastReply = try {
-                com.aura.aura_ui.zara.VoiceFastBrain.streamReply(
-                    context = this@AuraOverlayService,
-                    userText = text,
-                    recentTurns = recentTurns,
-                    onChunk = { chunk, isFirst, fullSoFar ->
-                        if (streamTts) {
-                            streamedAny = true
-                            withContext(Dispatchers.Main) {
-                                if (isFirst) {
-                                    com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, "Zara AI")
-                                }
-                                voiceLoop.replyChunk(chunk, isFirst, fullSoFar, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
-                            }
-                        }
+            conversationViewModel.addAssistantMessage(outcome.replyText)
+            com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(outcome.replyText)
+            com.aura.aura_ui.agent.AgentRunBridge.publish(
+                com.aura.aura_ui.agent.AgentRunBridge.Outcome(goal = text, reply = outcome.replyText, error = null),
+            )
+            val entityDiagMap = buildMap<String, String> {
+                understanding.subTasks.forEach { st -> putAll(st.entities.toDiagnosticMap()) }
+            }
+            com.aura.aura_ui.zara.ZaraDiagnosticTracer.record(
+                applicationContext,
+                com.aura.aura_ui.zara.ZaraDiagnosticTrace(
+                    captureStatus = preAudioSnap.captureStatus,
+                    audioDurationMs = preAudioSnap.audioDurationMs,
+                    audioFormat = preAudioSnap.audioFormat,
+                    asrPartial = preAudioSnap.asrPartial,
+                    originalTranscript = understanding.originalTranscript,
+                    finalTranscript = understanding.finalTranscript,
+                    detectedLanguage = understanding.language.name,
+                    normalizedTranscript = understanding.normalizedText,
+                    aiInputSummary = outcome.aiInputSummary.ifBlank { understanding.normalizedText.take(140) },
+                    contextIds = sessionSnapshot.contextIds,
+                    detectedIntent = understanding.intent.name,
+                    extractedEntities = entityDiagMap,
+                    multiTaskPlan = understanding.subTasks.map { "${it.order}:${it.action}" },
+                    providerModel = outcome.providerModel,
+                    toolArguments = outcome.toolArguments,
+                    toolResult = outcome.toolResultSummary,
+                    responseStatus = outcome.responseStatus,
+                    ttsStatus = if (outcome.streamedViaTts) "streamed" else preAudioSnap.ttsStatus,
+                    errors = outcome.errors,
+                    totalLatencyMs = System.currentTimeMillis() - turnStartedAt,
+                    sttLatencyMs = preAudioSnap.sttLatencyMs,
+                    nluLatencyMs = nluLatencyMs,
+                    executionLatencyMs = execLatencyMs,
+                ),
+            )
+            if (streamTts && streamedAny && outcome.streamedViaTts) {
+                agentDriving = false
+                hitlAwaitingInput = false
+                if (_isMinimized.value) restoreOverlay() else setOverlayTouchable(true)
+                voiceLoop.finishStreamReply(outcome.replyText, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
+            } else {
+                if (streamTts && streamedAny) voiceLoop.stopSpeaking()
+                com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, outcome.summaryTitle)
+                finishRun(
+                    reply = outcome.replyText,
+                    card = null,
+                    after = when {
+                        outcome.didPlaceCall -> com.aura.aura_ui.voice.VoiceLoop.After.CALL_HANDOFF
+                        outcome.didEnterStandby -> com.aura.aura_ui.voice.VoiceLoop.After.CLOSE
+                        else -> com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP
                     },
+                    keepOverlayHidden = outcome.didPlaceCall,
                 )
-            } catch (ce: CancellationException) {
-                if (streamTts && streamedAny) {
-                    withContext(NonCancellable + Dispatchers.Main) { voiceLoop.stopSpeaking() }
-                }
-                withContext(NonCancellable) {
-                    com.aura.aura_ui.agent.AgentRunBridge.publishCancelled(text)
-                }
-                throw ce
             }
-
-            if (fastReply != null) {
-                com.aura.aura_ui.telemetry.AuraAnalytics.agentTask(
-                    this, source, "done", 0, 0, System.currentTimeMillis() - fastStartedAt,
-                )
-                conversationViewModel.addAssistantMessage(fastReply)
-                com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(fastReply)
-                com.aura.aura_ui.agent.AgentRunBridge.publish(
-                    com.aura.aura_ui.agent.AgentRunBridge.Outcome(goal = text, reply = fastReply, error = null),
-                )
-                if (streamTts && streamedAny) {
-                    agentDriving = false
-                    hitlAwaitingInput = false
-                    if (_isMinimized.value) restoreOverlay() else setOverlayTouchable(true)
-                    voiceLoop.finishStreamReply(fastReply, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
-                } else {
-                    finishRun(fastReply, null)
-                }
-                return
-            } else if (streamTts && streamedAny) {
-                voiceLoop.stopSpeaking()
-            }
+            return
+        } else if (streamTts && streamedAny) {
+            voiceLoop.stopSpeaking()
         }
 
+        // Delegation path: Koog/MCP AgentCore for multi-step screen automation, web search,
+        // calendar, reminders, or complex requests needing tools.
+        val agentPromptText = outcome.agentPromptOverride ?: text
         lock.noteTaskStarted(text)
 
         val remember = harnessTaskText != text
@@ -865,13 +942,16 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // Only steps that drove the phone make a report card; an answer alone needs none.
         var phoneActions = 0
         var failedPhoneActions = 0
+        val executedTools = mutableListOf<String>()
         val startedAt = System.currentTimeMillis()
+        if (voiceOn) voiceLoop.setExternalRunActive(true)
         val reply = try {
             withContext(Dispatchers.IO) {
                 val onEvent: (com.aura.aura_ui.agent.AgentStreamEvent) -> Unit = { event ->
                     when (event) {
                         is com.aura.aura_ui.agent.AgentStreamEvent.ToolStarting -> {
                             steps++
+                            executedTools += event.tool
                             if (McpToolScopes.requiredScopeFor(event.tool) == McpScope.WRITE) phoneActions++
                         }
                         is com.aura.aura_ui.agent.AgentStreamEvent.ToolFailed -> {
@@ -882,7 +962,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     }
                     onAgentStreamEvent(event)
                 }
-                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService).runTask(text, remember, onEvent)
+                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService).runTask(agentPromptText, remember, onEvent)
             }
         } catch (ce: CancellationException) {
             com.aura.aura_ui.telemetry.AuraAnalytics.agentTask(
@@ -904,12 +984,46 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             releaseAgentControl()
             failure = t
             t.message ?: "The on-device agent hit an error. Check Settings → Agent Brain."
+        } finally {
+            if (voiceOn) voiceLoop.setExternalRunActive(false)
         }
         com.aura.aura_ui.telemetry.AuraAnalytics.agentTask(
             this, source, if (failure == null) "done" else "failed", steps, toolFailures,
             System.currentTimeMillis() - startedAt, failure,
         )
         conversationViewModel.addAssistantMessage(reply)
+        com.aura.aura_ui.zara.VoiceSessionContext.shared.recordAssistantTurn(
+            text = reply,
+            actionSummary = executedTools.joinToString(",").ifBlank { "agent_core" },
+        )
+        com.aura.aura_ui.zara.ZaraDiagnosticTracer.record(
+            applicationContext,
+            com.aura.aura_ui.zara.ZaraDiagnosticTrace(
+                captureStatus = preAudioSnap.captureStatus,
+                audioDurationMs = preAudioSnap.audioDurationMs,
+                audioFormat = preAudioSnap.audioFormat,
+                asrPartial = preAudioSnap.asrPartial,
+                originalTranscript = understanding.originalTranscript,
+                finalTranscript = understanding.finalTranscript,
+                detectedLanguage = understanding.language.name,
+                normalizedTranscript = understanding.normalizedText,
+                aiInputSummary = agentPromptText.take(140),
+                contextIds = sessionSnapshot.contextIds,
+                detectedIntent = understanding.intent.name,
+                extractedEntities = understanding.subTasks.firstOrNull()?.entities?.toDiagnosticMap().orEmpty(),
+                multiTaskPlan = understanding.subTasks.map { "${it.order}:${it.action}" },
+                providerModel = outcome.providerModel,
+                toolArguments = executedTools,
+                toolResult = reply.take(160),
+                responseStatus = if (failure == null) "ok" else "error",
+                ttsStatus = com.aura.aura_ui.zara.ZaraDiagnosticTracer.snapshotAudioCapture().ttsStatus,
+                errors = failure?.message?.let { listOf(it) }.orEmpty(),
+                totalLatencyMs = System.currentTimeMillis() - turnStartedAt,
+                sttLatencyMs = preAudioSnap.sttLatencyMs,
+                nluLatencyMs = nluLatencyMs,
+                executionLatencyMs = System.currentTimeMillis() - startedAt,
+            ),
+        )
         // Tell anyone waiting on this run that it finished. startService() is fire-and-forget, so
         // without this the eval cockpit would have no way to know a task it asked for is done.
         // Published before speaking: the waiter should not be held hostage to TTS finishing.
@@ -1202,7 +1316,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         conversationViewModel.addRecentCommand(effectiveText)
         if (answerPendingQuestion(effectiveText)) return
         if (agentRunJob?.isActive != true) {
-            runOnDeviceAgent(effectiveText, source = "voice")
+            // Preserve the raw heard utterance so VoiceIntelligenceEngine records both originalTranscript
+            // and wake-stripped normalizedText accurately across Tamil/Tanglish/English speech.
+            runOnDeviceAgent(text, source = "voice")
             return
         }
         serviceScope.launch {
@@ -2799,6 +2915,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             onClearChat = {
                 runCatching { episodeWriter.onConversationEnded(conversationViewModel.messages.value) }
                 conversationViewModel.clearAllMessages()
+                com.aura.aura_ui.zara.VoiceSessionContext.shared.clear()
             },
             onInputActivate = { activateTextInput() },
             onRunResume = { com.aura.aura_ui.services.ControlLockStore.shared.resume() },
