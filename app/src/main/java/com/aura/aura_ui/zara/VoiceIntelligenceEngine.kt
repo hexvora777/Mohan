@@ -958,11 +958,12 @@ object VoiceIntelligenceEngine {
             )
         }
 
-        // 8e. Direct Song / Pronoun Playback without "YouTube" ("Athaye podu", "In the End song play pannu", "Play Beat It")
+        // 8e. Direct Song / Pronoun Playback without "YouTube" ("Athaye podu", "In the End song play pannu", "Play Beat It", "Send Me On My Way play pannu")
         val mentionsSpotify = containsAny(lower, "spotify", "ஸ்பாட்டிஃபை")
         val implicitPlaySongPrefix = (Regex("(?i)^(?:play|listen\\s+to)\\s+.{2,}").containsMatchIn(lower) ||
-            (isPlayVerb && containsAny(lower, "podu", "போடு", "ப்ளே", "பிளே"))) &&
-            !containsAny(lower, "play store", "game", "cricket", "football", "chess", "ludo", "free fire", "bgmi", "pubg")
+            (isPlayVerb && (containsAny(lower, "podu", "போடு", "ப்ளே", "பிளே", "pannu", "pannunga", "panra") ||
+                Regex("(?i)\\b(?:play|listen|hear)\\s*$").containsMatchIn(lower)))) &&
+            !containsAny(lower, "play store", "google play", "game", "cricket", "football", "chess", "ludo", "free fire", "bgmi", "pubg")
         if (!mentionsSpotify && !isFactualMediaQuestion &&
             (mentionsMusicWord || (hasPronounMediaRef && isPlayVerb) || implicitPlaySongPrefix)
         ) {
@@ -1218,9 +1219,18 @@ object VoiceIntelligenceEngine {
     }
 
     private fun inferArtistFromQuery(query: String): String? {
-        val m = Regex("^(?:([A-Za-z][A-Za-z.'-]{1,24})(?:\\s+[A-Za-z]{1,20})?)\\s+(?:songs?|hits?|melodies|bgm|playlist)\\b", RegexOption.IGNORE_CASE)
-            .find(query.trim())
-        return m?.value?.replace(Regex("(?i)\\s+(?:songs?|hits?|melodies|bgm|playlist)$"), "")?.trim()?.takeIf { it.length >= 2 }
+        val modifier = "(?:new|latest|best|top|hit|all|old|recent)"
+        val noun = "(?:songs?|hits?|melodies|bgm|playlist|videos?|clips?|trailers?)"
+        val m = Regex("^([A-Za-z][A-Za-z.'-]{1,24}(?:\\s+[A-Za-z]{1,20})??)(?:\\s+$modifier)*\\s+$noun\\b", RegexOption.IGNORE_CASE)
+            .find(query.trim()) ?: return null
+        val candidate = m.groupValues[1].trim()
+        val lowerCand = candidate.lowercase(Locale.ROOT)
+        if (lowerCand in setOf("tamil", "hindi", "english", "telugu", "malayalam", "comedy", "sad", "love", "melody", "local") ||
+            lowerCand.startsWith("tamil ")
+        ) {
+            return null
+        }
+        return candidate.takeIf { it.length >= 2 }
     }
 
     private fun extractMessageEntities(clause: String, channel: String): Pair<String?, String?> {
@@ -1343,9 +1353,21 @@ object VoiceIntelligenceEngine {
     }
 
     private fun detectKnownApp(lower: String): String? =
-        KNOWN_APPS.entries.firstOrNull { (k, _) ->
-            if (k.any { it in '\u0B80'..'\u0BFF' }) lower.contains(k) else Regex("\\b${Regex.escape(k)}\\b").containsMatchIn(lower)
-        }?.value
+        KNOWN_APPS.entries
+            .sortedByDescending { it.key.length }
+            .firstOrNull { (k, _) ->
+                if (k == "google" &&
+                    Regex("(?i)\\bgoogle\\s+(?:pay|wallet|authenticator|meet|photos|drive|docs|sheets|play)\\b")
+                        .containsMatchIn(lower)
+                ) {
+                    return@firstOrNull false
+                }
+                if (k.any { it in '\u0B80'..'\u0BFF' }) {
+                    lower.contains(k)
+                } else {
+                    Regex("\\b${Regex.escape(k)}\\b").containsMatchIn(lower)
+                }
+            }?.value
 
     private fun extractAppNameCandidate(rawClause: String): String? {
         val cleaned = stripPoliteRequestFillers(rawClause)

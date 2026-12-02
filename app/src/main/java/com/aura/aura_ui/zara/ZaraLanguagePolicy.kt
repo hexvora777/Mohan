@@ -48,21 +48,14 @@ object ZaraLanguagePolicy {
         userText: String,
         tamilConfigured: Boolean,
     ): ReplyMode {
+        if (!tamilConfigured) return ReplyMode.ENGLISH
         val clean = userText.trim()
-        if (clean.isEmpty()) {
-            return if (tamilConfigured) ReplyMode.TAMIL_ENGLISH_MIX else ReplyMode.ENGLISH
-        }
+        if (clean.isEmpty()) return ReplyMode.TAMIL_ENGLISH_MIX
         val lang = VoiceIntelligenceEngine.detectLanguage(clean)
         return when (lang) {
             SpokenLanguage.TAMIL,
+            SpokenLanguage.TANGLISH,
             SpokenLanguage.MIXED, -> ReplyMode.TAMIL_ENGLISH_MIX
-            SpokenLanguage.TANGLISH -> if (tamilConfigured) {
-                ReplyMode.TAMIL_ENGLISH_MIX
-            } else {
-                // Even if config defaulted off, clear multi-word Tanglish utterances still get Tamil-English warmth.
-                val words = clean.lowercase(Locale.ROOT).split(Regex("[^a-z]+"))
-                if (words.count { it in TANGLISH_SPEECH_HINTS } >= 2) ReplyMode.TAMIL_ENGLISH_MIX else ReplyMode.ENGLISH
-            }
             SpokenLanguage.ENGLISH -> ReplyMode.ENGLISH
         }
     }
