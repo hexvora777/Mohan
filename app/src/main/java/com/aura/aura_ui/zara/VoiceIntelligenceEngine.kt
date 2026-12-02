@@ -819,10 +819,13 @@ object VoiceIntelligenceEngine {
     /** Extract clean contact name from a call clause ("Mohan-ku call pannu" -> "Mohan"). */
     internal fun extractCleanContactEntity(clause: String): String? {
         val variants = ZaraTamilCommandEngine.extractCallTargetVariants(clause)
+        val nonContactWords = setOf(
+            "number", "contact", "call", "phone", "dial", "someone", "somebody", "anyone",
+            "person", "friend", "yarukku", "yaarukku", "யாருக்கு",
+        )
         val picked = variants.firstOrNull { candidate ->
-            candidate.isNotBlank() &&
-                !ZaraTamilCommandEngine.isNonContactPlaceholder(candidate) &&
-                !containsAny(candidate.lowercase(Locale.ROOT), "number", "contact", "call", "phone", "dial")
+            val low = candidate.trim().lowercase(Locale.ROOT)
+            low.isNotBlank() && low !in nonContactWords
         } ?: return null
         return cleanTrailingCaseMarkers(picked)
     }
@@ -890,8 +893,11 @@ object VoiceIntelligenceEngine {
 
         val withoutQuotes = if (quoted != null) clause.removeRange(quoted.range) else clause
 
-        // 2. Find explicit recipient marker "<Name>-ku / <Name> kitta / to <Name>"
+        // 2. Find explicit phone-number or contact recipient marker "<Name/Number>-ku / <Name> kitta / to <Name>"
         var recipient: String? = null
+        val digitRecipientMatch = Regex(
+            "(?i)\\b((?:\\+?\\d[\\d\\s-]{5,15}\\d))(?:\\s*number)?(?:\\s*-\\s*(?:ukku|kku|ku|kitta)|\\s+(?:ukku|kku|ku|kitta))\\b",
+        ).find(withoutQuotes)
         val tanglishRecipientMatch = Regex(
             "(?i)\\b([A-Za-z][A-Za-z0-9\\s]{0,24}?)(?:-(?:ukku|kku|ku|kitta)|\\s+(?:ukku|kku|ku|kitta))\\b",
         ).find(withoutQuotes)
@@ -900,6 +906,10 @@ object VoiceIntelligenceEngine {
 
         val matchEndIndex: Int
         when {
+            digitRecipientMatch != null -> {
+                recipient = digitRecipientMatch.groupValues[1].filter { it.isDigit() }
+                matchEndIndex = digitRecipientMatch.range.last + 1
+            }
             tanglishRecipientMatch != null -> {
                 recipient = cleanTrailingCaseMarkers(tanglishRecipientMatch.groupValues[1])
                 matchEndIndex = tanglishRecipientMatch.range.last + 1
@@ -917,7 +927,7 @@ object VoiceIntelligenceEngine {
 
         // Remove channel/filler words from recipient if they accidentally prefixed it ("WhatsApp la Amma" -> "Amma")
         recipient = recipient
-            ?.replace(Regex("(?i)\\b(?:whatsapp|watsapp|whatsapp-la|whatsappa|message|msg|sms|text|to|on|in|for|apram|first|வாட்ஸ்அப்|வாட்ஸ்அப்ல)\\b"), " ")
+            ?.replace(Regex("(?i)\\b(?:whatsapp|watsapp|whatsapp-la|whatsappa|message|msg|sms|text|number|to|on|in|for|apram|first|வாட்ஸ்அப்|வாட்ஸ்அப்ல)\\b"), " ")
             ?.replace(Regex("^(?i)(?:la|-la)\\s+"), " ")
             ?.replace(Regex("\\s+"), " ")
             ?.trim()

@@ -481,7 +481,8 @@ object VoiceTaskExecutor {
                         SingleStepResult(reply = q, toolArg = "whatsapp(clarify_recipient)", toolResult = "clarification_requested", pausedForClarification = true)
                     }
                     task.clarificationRequired || body.isNullOrBlank() -> {
-                        val q = task.clarificationQuestion ?: if (tamil) "WhatsApp-ல $recipient-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $recipient on WhatsApp?"
+                        val q = understanding.clarificationQuestion?.takeIf { understanding.subTasks.size == 1 }
+                            ?: if (tamil) "WhatsApp-ல $recipient-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $recipient on WhatsApp?"
                         VoiceSessionContext.shared.setPendingClarification(
                             task = task.copy(entities = entities.copy(contactName = recipient)),
                             originalUtterance = understanding.originalTranscript,
@@ -519,7 +520,8 @@ object VoiceTaskExecutor {
                         SingleStepResult(reply = q, toolArg = "sms(clarify_recipient)", toolResult = "clarification_requested", pausedForClarification = true)
                     }
                     task.clarificationRequired || body.isNullOrBlank() -> {
-                        val q = task.clarificationQuestion ?: if (tamil) "$recipient-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $recipient?"
+                        val q = understanding.clarificationQuestion?.takeIf { understanding.subTasks.size == 1 }
+                            ?: if (tamil) "$recipient-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $recipient?"
                         VoiceSessionContext.shared.setPendingClarification(
                             task = task.copy(entities = entities.copy(contactName = recipient)),
                             originalUtterance = understanding.originalTranscript,
@@ -573,7 +575,8 @@ object VoiceTaskExecutor {
                 val hour = entities.alarmHour
                 val minute = entities.alarmMinute ?: 0
                 if (hour == null) {
-                    val q = task.clarificationQuestion ?: if (tamil) "எந்த நேரத்துக்கு alarm set பண்ணணும்?" else "What time should I set the alarm for?"
+                    val q = understanding.clarificationQuestion?.takeIf { understanding.subTasks.size == 1 }
+                        ?: if (tamil) "எந்த நேரத்துக்கு alarm set பண்ணணும்?" else "What time should I set the alarm for?"
                     VoiceSessionContext.shared.setPendingClarification(task, understanding.originalTranscript, q, remainingTasks)
                     SingleStepResult(reply = q, toolArg = "set_alarm(clarify_time)", toolResult = "clarification_requested", pausedForClarification = true)
                 } else {
@@ -783,7 +786,12 @@ object VoiceTaskExecutor {
                 }
                 append("User: ").append(inputToModel)
             }
-            val reply = BrainChat.complete(brain, prompt, temperature = 0.5)
+            val reply = BrainChat.complete(
+                brain = brain,
+                prompt = prompt,
+                temperature = 0.5,
+                httpClient = VoiceFastBrain.streamClient,
+            )
                 ?.let { VoiceFastBrain.cleanForSpeech(it, tamil) }
                 ?.takeIf { it.isNotBlank() }
             if (reply != null) {

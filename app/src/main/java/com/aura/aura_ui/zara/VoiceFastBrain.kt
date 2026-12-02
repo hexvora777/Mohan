@@ -29,7 +29,7 @@ object VoiceFastBrain {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val NON_TAMIL_INDIC_REGEX = Regex("[\\u0900-\\u0B7F\\u0C00-\\u0D7F]+")
 
-    private val streamClient: OkHttpClient by lazy {
+    internal val streamClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)

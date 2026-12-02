@@ -6,7 +6,6 @@ import com.aura.aura_ui.agent.voice.vad.SpeechEvent
 import com.aura.aura_ui.agent.voice.vad.SpeechSegmenter
 import com.aura.aura_ui.voice.MicStream
 import com.aura.mcp.bridge.SystemIntentSpec
-import com.aura.mcp.tools.SystemIntentPlan
 import com.aura.mcp.tools.SystemIntentPlanner
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -117,11 +116,13 @@ class RealAudioVoicePipelineTest {
 
         val plan = SystemIntentPlanner.plan(
             action = "compose_sms",
-            phoneNumber = understanding.phoneNumber,
-            message = understanding.messageContent,
+            args = mapOf(
+                "phone_number" to understanding.phoneNumber,
+                "body" to understanding.messageContent,
+            ),
         )
-        assertTrue(plan is SystemIntentPlan.Ready)
-        val spec = (plan as SystemIntentPlan.Ready).spec
+        assertTrue(plan is SystemIntentPlanner.Outcome.Plan)
+        val spec = (plan as SystemIntentPlanner.Outcome.Plan).spec
         assertTrue(spec is SystemIntentSpec.ComposeSms)
 
         ZaraDiagnosticTracer.noteAudioCapture("vad_end", durationMs = 1_400L, sttLatencyMs = 210L)

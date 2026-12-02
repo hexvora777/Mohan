@@ -224,7 +224,7 @@ class VoiceLoop(
                     val current = io
                     if (current is LiveVoice) {
                         current.close()
-                        val fallback = LocalVoice(context, scope, listener)
+                        val fallback: VoiceIo = LocalVoice(context, scope, listener)
                         if (fallback.open()) {
                             io = fallback
                             Log.i(TAG, "Recovered from dropped Gemini Live session via LocalVoice fallback")
