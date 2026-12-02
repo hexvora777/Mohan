@@ -177,7 +177,7 @@ class VoiceLoop(
 
     val usesLive: Boolean get() = io is LiveVoice
 
-    private val listener = object : VoiceIo.Listener {
+    private val listener: VoiceIo.Listener = object : VoiceIo.Listener {
         override fun onUserSpeech(started: Boolean) {
             userSpeakingNow = started
             lastVoiceActivityAtMs = System.currentTimeMillis()
