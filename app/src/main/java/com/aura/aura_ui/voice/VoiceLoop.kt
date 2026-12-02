@@ -43,6 +43,19 @@ class VoiceLoop(
 
     enum class Phase { OFF, CONNECTING, LISTENING, THINKING, SPEAKING, IDLE }
 
+    /** Granular 9-state lifecycle mirror for complete diagnostic traceability & state synchronization. */
+    enum class VoiceSessionState {
+        IDLE,
+        WAKE_WORD_DETECTED,
+        LISTENING,
+        PROCESSING,
+        THINKING,
+        SPEAKING,
+        INTERRUPTED,
+        RECONNECTING,
+        ERROR,
+    }
+
     /** What the mic does once AURA has finished saying something. */
     enum class After {
         /** A short window for a follow-up, then closed. */
@@ -61,8 +74,72 @@ class VoiceLoop(
     private val _phase = MutableStateFlow(Phase.OFF)
     val phase: StateFlow<Phase> = _phase.asStateFlow()
 
-    private fun setPhase(newPhase: Phase, detail: String? = null) {
+    private val _sessionState = MutableStateFlow(VoiceSessionState.IDLE)
+    val sessionState: StateFlow<VoiceSessionState> = _sessionState.asStateFlow()
+
+    @Volatile private var sessionId: String = java.util.UUID.randomUUID().toString()
+    private val turnCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val speakingGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var lastBargeInDecision: String = ""
+    @Volatile private var lastVadResult: String = ""
+    @Volatile private var queuedReplyBeforeOpen: Pair<String, After>? = null
+
+    private fun defaultSessionStateFor(phase: Phase): VoiceSessionState = when (phase) {
+        Phase.OFF, Phase.IDLE -> VoiceSessionState.IDLE
+        Phase.CONNECTING -> VoiceSessionState.RECONNECTING
+        Phase.LISTENING -> VoiceSessionState.LISTENING
+        Phase.THINKING -> VoiceSessionState.THINKING
+        Phase.SPEAKING -> VoiceSessionState.SPEAKING
+    }
+
+    private fun setPhase(
+        newPhase: Phase,
+        detail: String? = null,
+        reason: String = "transition",
+        sessionStateOverride: VoiceSessionState? = null,
+        echoDetected: Boolean = false,
+        unexpectedExit: Boolean = false,
+    ) {
+        val prevPhase = _phase.value
+        val prevSessionState = _sessionState.value
+        val mappedSessionState = sessionStateOverride ?: defaultSessionStateFor(newPhase)
         _phase.value = newPhase
+        _sessionState.value = mappedSessionState
+
+        val isUnexpectedSpeakingExit = unexpectedExit || (
+            prevPhase == Phase.SPEAKING &&
+                newPhase == Phase.LISTENING &&
+                reason !in setOf(
+                    "natural_completion",
+                    "live_natural_completion",
+                    "tts_natural_completion",
+                    "tts_stream_natural_completion",
+                    "piper_completed",
+                    "empty_stream_finish",
+                    "confirmed_barge_in",
+                    "manual_mic_tap",
+                    "after_follow_up",
+                    "after_answer",
+                )
+            )
+
+        com.aura.aura_ui.zara.ZaraDiagnosticTracer.recordStateTransition(
+            context = context,
+            event = com.aura.aura_ui.zara.VoiceStateTransitionRecord(
+                sessionId = sessionId,
+                turnSeq = turnCounter.get(),
+                previousState = prevSessionState.name,
+                currentState = mappedSessionState.name,
+                reason = reason,
+                micStatus = if (io?.listening == true) "open" else "closed",
+                vadResult = lastVadResult,
+                echoDetected = echoDetected,
+                bargeInDecision = lastBargeInDecision,
+                ttsStatus = com.aura.aura_ui.zara.ZaraDiagnosticTracer.snapshotAudioCapture().ttsStatus,
+                unexpectedExit = isUnexpectedSpeakingExit,
+            ),
+        )
+
         when (newPhase) {
             Phase.CONNECTING,
             Phase.LISTENING,
@@ -158,12 +235,13 @@ class VoiceLoop(
 
     private fun armSpeakingWatchdog() {
         speakingWatchdogJob?.cancel()
+        val capturedGen = speakingGeneration.get()
         speakingWatchdogJob = scope.launch {
             delay(SPEAKING_WATCHDOG_MS)
-            if (_phase.value == Phase.SPEAKING && io != null) {
-                Log.w(TAG, "Speaking watchdog fired after ${SPEAKING_WATCHDOG_MS}ms — recovering cleanly")
+            if (_phase.value == Phase.SPEAKING && io != null && capturedGen == speakingGeneration.get()) {
+                Log.w(TAG, "Speaking stall watchdog fired after ${SPEAKING_WATCHDOG_MS}ms without playback progress — recovering cleanly")
                 io?.stopSpeaking()
-                applyAfter(after)
+                applyAfter(after, reason = "speaking_watchdog_recovery")
             }
         }
     }
@@ -180,11 +258,14 @@ class VoiceLoop(
     private val listener: VoiceIo.Listener = object : VoiceIo.Listener {
         override fun onUserSpeech(started: Boolean) {
             userSpeakingNow = started
+            lastVadResult = if (started) "speech_start" else "speech_end"
             lastVoiceActivityAtMs = System.currentTimeMillis()
             if (started) {
                 windowJob?.cancel()
                 idleJob?.cancel()
-                if (_phase.value != Phase.SPEAKING) setPhase(Phase.LISTENING)
+                if (_phase.value != Phase.SPEAKING && _phase.value != Phase.LISTENING) {
+                    setPhase(Phase.LISTENING, reason = "vad_user_speech_start")
+                }
             }
         }
 
@@ -204,8 +285,56 @@ class VoiceLoop(
             AgentStatusRegistry.setSpoken(words)
         }
 
+        override fun onSpeakingProgress() {
+            if (_phase.value == Phase.SPEAKING) {
+                scope.launch { armSpeakingWatchdog() }
+            }
+        }
+
+        override fun onBargeInEvaluated(confirmed: Boolean, reason: String) {
+            lastBargeInDecision = "${if (confirmed) "accepted" else "rejected"}:$reason"
+            if (!confirmed && reason.contains("echo")) {
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.recordStateTransition(
+                    context = context,
+                    event = com.aura.aura_ui.zara.VoiceStateTransitionRecord(
+                        sessionId = sessionId,
+                        turnSeq = turnCounter.get(),
+                        previousState = _sessionState.value.name,
+                        currentState = _sessionState.value.name,
+                        reason = "echo_suppressed_during_speaking",
+                        micStatus = if (io?.listening == true) "open" else "closed",
+                        vadResult = lastVadResult,
+                        echoDetected = true,
+                        bargeInDecision = lastBargeInDecision,
+                    ),
+                )
+            }
+        }
+
+        override fun onReconnecting(reason: String) {
+            if (io != null) {
+                _sessionState.value = VoiceSessionState.RECONNECTING
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.recordStateTransition(
+                    context = context,
+                    event = com.aura.aura_ui.zara.VoiceStateTransitionRecord(
+                        sessionId = sessionId,
+                        turnSeq = turnCounter.get(),
+                        previousState = _sessionState.value.name,
+                        currentState = VoiceSessionState.RECONNECTING.name,
+                        reason = reason,
+                        micStatus = if (io?.listening == true) "open" else "closed",
+                    ),
+                )
+            }
+        }
+
         override fun onSpoken(completed: Boolean) {
-            scope.launch { spoken(completed) }
+            onSpokenWithReason(completed, if (completed) "natural_completion" else "interrupted")
+        }
+
+        override fun onSpokenWithReason(completed: Boolean, reason: String) {
+            val spGen = speakingGeneration.get()
+            scope.launch { spoken(completed, reason, spGen) }
         }
 
         override fun onLevel(level: Float) {
@@ -220,6 +349,7 @@ class VoiceLoop(
             if (message.startsWith("LIVE_LINK_LOST:")) {
                 val cleanMsg = message.removePrefix("LIVE_LINK_LOST:")
                 _trouble.value = cleanMsg
+                _sessionState.value = VoiceSessionState.RECONNECTING
                 scope.launch {
                     val current = io
                     if (current is LiveVoice) {
@@ -228,11 +358,11 @@ class VoiceLoop(
                         if (fallback.open()) {
                             io = fallback
                             Log.i(TAG, "Recovered from dropped Gemini Live session via LocalVoice fallback")
-                            listen()
+                            listen(reason = "local_voice_fallback")
                         } else {
                             fallback.close()
                             io = null
-                            setPhase(Phase.OFF)
+                            setPhase(Phase.OFF, reason = "fallback_open_failed", sessionStateOverride = VoiceSessionState.ERROR)
                         }
                     }
                 }
@@ -255,30 +385,44 @@ class VoiceLoop(
      */
     fun start(greet: Boolean) {
         if (active) {
-            listen()
+            listen(reason = "restart_active_session")
             return
         }
+        sessionId = java.util.UUID.randomUUID().toString()
+        turnCounter.set(0L)
         _trouble.value = null
-        setPhase(Phase.CONNECTING)
+        setPhase(Phase.CONNECTING, reason = "session_start", sessionStateOverride = VoiceSessionState.RECONNECTING)
         opening = scope.launch {
             val voice = chooseVoice()
             if (!voice.open()) {
                 voice.close()
-                setPhase(Phase.OFF)
+                queuedReplyBeforeOpen = null
+                setPhase(Phase.OFF, reason = "voice_open_failed", sessionStateOverride = VoiceSessionState.ERROR)
                 return@launch
             }
             io = voice
-            if (greet) reply(greeting(), After.FOLLOW_UP) else listen()
+            val queued = queuedReplyBeforeOpen
+            queuedReplyBeforeOpen = null
+            when {
+                queued != null -> reply(queued.first, queued.second)
+                greet -> reply(greeting(), After.FOLLOW_UP)
+                else -> listen(reason = "initial_listen")
+            }
         }
     }
 
     /** Open the mic indefinitely until the person speaks, says "Standby", or taps Pause (zero timeout). */
-    fun listen(@Suppress("UNUSED_PARAMETER") windowMs: Long? = null) {
+    fun listen(
+        @Suppress("UNUSED_PARAMETER") windowMs: Long? = null,
+        reason: String = "listen_requested",
+    ) {
+        queuedReplyBeforeOpen = null
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         speakingWatchdogJob?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
+        speakingGeneration.incrementAndGet()
         val voice = io ?: return
         if (voice.speaking) voice.stopSpeaking()
         requestTransientVoiceFocus()
@@ -286,7 +430,7 @@ class VoiceLoop(
         lastVoiceActivityAtMs = System.currentTimeMillis()
         _hearing.value = ""
         ControlLockStore.shared.userWithAura = true
-        setPhase(Phase.LISTENING)
+        setPhase(Phase.LISTENING, reason = reason)
         listenPrepJob = scope.launch {
             standbyWake.stopAndAwaitRelease()
             if (io !== voice || _phase.value != Phase.LISTENING) return@launch
@@ -296,11 +440,13 @@ class VoiceLoop(
 
     /** Enter unlimited Standby (`IDLE`) listening silently for "Hey Zara" or offline "Hey AURA". */
     fun quiet(keepStandbyWake: Boolean = true) {
+        queuedReplyBeforeOpen = null
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         speakingWatchdogJob?.cancel()
         windowJob?.cancel()
         idleJob?.cancel()
+        speakingGeneration.incrementAndGet()
         standbyWake.stop()
         io?.listen(false)
         abandonVoiceFocus()
@@ -309,7 +455,7 @@ class VoiceLoop(
         _hearing.value = ""
         _level.value = 0f
         if (io != null) {
-            setPhase(Phase.IDLE)
+            setPhase(Phase.IDLE, reason = "enter_standby")
             if (keepStandbyWake) armStandbyWake()
         }
     }
@@ -319,38 +465,41 @@ class VoiceLoop(
             scope.launch {
                 if (_phase.value != Phase.IDLE || io == null) return@launch
                 Log.i(TAG, "Woke from Standby via voice (trailing=${trailing != null})")
+                _sessionState.value = VoiceSessionState.WAKE_WORD_DETECTED
                 standbyWake.stopAndAwaitRelease()
                 if (!trailing.isNullOrBlank()) {
                     heard(trailing)
                 } else {
-                    listen()
+                    listen(reason = "wake_word_detected")
                 }
             }
         }
     }
 
-    /**
-     * Speak [text], then do [then] with the mic. Keeps the mic open during speech only when the
-     * voice backend supports echo-cancelled barge-in; otherwise pauses it cleanly and reopens right
-     * after speaking finishes so continuous follow-up never stalls.
-     */
     fun reply(text: String, then: After) {
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         standbyWake.stop()
         userSpeakingNow = false
-        val voice = io ?: return
-        if (text.isBlank()) {
-            applyAfter(then)
+        val voice = io
+        if (voice == null) {
+            if (opening?.isActive == true && text.isNotBlank()) {
+                queuedReplyBeforeOpen = text to then
+            }
             return
         }
+        if (text.isBlank()) {
+            applyAfter(then, reason = "empty_reply")
+            return
+        }
+        speakingGeneration.incrementAndGet()
         after = then
         lastSpokenText = text
         lastSpokenAtMs = System.currentTimeMillis()
         windowJob?.cancel()
         idleJob?.cancel()
         requestTransientVoiceFocus()
-        setPhase(Phase.SPEAKING, text.take(40))
+        setPhase(Phase.SPEAKING, text.take(40), reason = "reply_started")
         armSpeakingWatchdog()
         if (voice.supportsBargeIn) {
             if (!voice.listening) voice.listen(true)
@@ -363,14 +512,17 @@ class VoiceLoop(
 
     /** Stream one sentence chunk of a conversational reply so TTS begins immediately. */
     fun replyChunk(chunk: String, isFirst: Boolean, fullSoFar: String, then: After) {
+        val voice = io ?: return
+        if (chunk.isBlank()) return
         if (isFirst) {
             listenPrepJob?.cancel()
             thinkingWatchdogJob?.cancel()
             standbyWake.stop()
             userSpeakingNow = false
+            speakingGeneration.incrementAndGet()
+        } else if (_phase.value != Phase.SPEAKING) {
+            return
         }
-        val voice = io ?: return
-        if (chunk.isBlank()) return
         after = then
         lastSpokenText = fullSoFar
         lastSpokenAtMs = System.currentTimeMillis()
@@ -378,7 +530,7 @@ class VoiceLoop(
             windowJob?.cancel()
             idleJob?.cancel()
             requestTransientVoiceFocus()
-            setPhase(Phase.SPEAKING, chunk.take(40))
+            setPhase(Phase.SPEAKING, chunk.take(40), reason = "stream_reply_started")
             armSpeakingWatchdog()
             if (voice.supportsBargeIn) {
                 if (!voice.listening) voice.listen(true)
@@ -386,6 +538,8 @@ class VoiceLoop(
                 if (voice.listening) voice.listen(false)
             }
             ControlLockStore.shared.userWithAura = true
+        } else {
+            armSpeakingWatchdog()
         }
         voice.sayChunk(chunk, flush = isFirst)
     }
@@ -395,11 +549,12 @@ class VoiceLoop(
         val voice = io ?: return
         after = then
         if (fullText.isBlank()) {
-            applyAfter(then)
+            applyAfter(then, reason = "empty_stream_reply")
             return
         }
         lastSpokenText = fullText
         lastSpokenAtMs = System.currentTimeMillis()
+        armSpeakingWatchdog()
         voice.finishSayStream()
     }
 
@@ -424,9 +579,11 @@ class VoiceLoop(
 
     /** End the conversation and release the mic, the speaker and any Live connection. */
     fun end() {
+        queuedReplyBeforeOpen = null
         listenPrepJob?.cancel()
         thinkingWatchdogJob?.cancel()
         speakingWatchdogJob?.cancel()
+        speakingGeneration.incrementAndGet()
         standbyWake.release()
         opening?.cancel()
         windowJob?.cancel()
@@ -439,21 +596,50 @@ class VoiceLoop(
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
         _level.value = 0f
-        setPhase(Phase.OFF)
+        setPhase(Phase.OFF, reason = "session_ended")
     }
 
     private fun heard(text: String) {
         val clean = text.trim()
-        // Drop speaker-tail acoustic echo matching what Zara AI just said within 3 seconds.
+        // Never let stale async STT callbacks from a non-barge-in engine (or speaker tail echo)
+        // interrupt active SPEAKING!
+        if (_phase.value == Phase.SPEAKING) {
+            Log.w(TAG, "Ignored stale/unconfirmed transcript while SPEAKING: '${clean.take(40)}'")
+            com.aura.aura_ui.zara.ZaraDiagnosticTracer.recordStateTransition(
+                context = context,
+                event = com.aura.aura_ui.zara.VoiceStateTransitionRecord(
+                    sessionId = sessionId,
+                    turnSeq = turnCounter.get(),
+                    previousState = VoiceSessionState.SPEAKING.name,
+                    currentState = VoiceSessionState.SPEAKING.name,
+                    reason = "blocked_transcript_while_speaking",
+                    echoDetected = isLikelyEcho(clean, lastSpokenText),
+                ),
+            )
+            return
+        }
+        // Drop speaker-tail acoustic echo matching what Zara AI just said within 3.5 seconds.
         val sinceSpoken = System.currentTimeMillis() - lastSpokenAtMs
         if (clean.length < 2 ||
             (sinceSpoken in 0L..ECHO_GUARD_MS &&
                 (isLikelyEcho(clean, lastSpokenText) || com.aura.aura_ui.zara.VoiceSessionContext.shared.isRecentAssistantContamination(clean)))
         ) {
             Log.d(TAG, "Dropped likely self-echo or noise: '$clean'")
-            if (io != null && _phase.value != Phase.SPEAKING) listen()
+            com.aura.aura_ui.zara.ZaraDiagnosticTracer.recordStateTransition(
+                context = context,
+                event = com.aura.aura_ui.zara.VoiceStateTransitionRecord(
+                    sessionId = sessionId,
+                    turnSeq = turnCounter.get(),
+                    previousState = _sessionState.value.name,
+                    currentState = VoiceSessionState.LISTENING.name,
+                    reason = "dropped_self_echo",
+                    echoDetected = true,
+                ),
+            )
+            if (io != null && _phase.value != Phase.SPEAKING) listen(reason = "echo_filtered_relisten")
             return
         }
+        turnCounter.incrementAndGet()
         listenPrepJob?.cancel()
         speakingWatchdogJob?.cancel()
         windowJob?.cancel()
@@ -461,7 +647,8 @@ class VoiceLoop(
         io?.listen(false)
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
-        setPhase(Phase.THINKING, clean.take(40))
+        _sessionState.value = VoiceSessionState.PROCESSING
+        setPhase(Phase.THINKING, clean.take(40), reason = "utterance_received")
         armThinkingWatchdog()
         AgentStatusRegistry.setHeard(clean)
         brain.onHeard(clean)
@@ -477,24 +664,49 @@ class VoiceLoop(
         return hWords.isNotEmpty() && hWords.all { it in sWords }
     }
 
-    private fun spoken(completed: Boolean) {
+    private fun spoken(completed: Boolean, reason: String = if (completed) "natural_completion" else "interrupted", spGen: Long = speakingGeneration.get()) {
+        // Ignore stale callbacks after a newer reply, listen, quiet, or end superseded this turn.
+        if (spGen != speakingGeneration.get()) {
+            Log.d(TAG, "Ignored stale onSpoken(completed=$completed, reason=$reason, gen=$spGen != ${speakingGeneration.get()})")
+            return
+        }
+        if (reason.startsWith("superseded") || reason == "explicit_stop_speaking") {
+            return
+        }
+        if (_phase.value != Phase.SPEAKING) {
+            Log.d(TAG, "Ignored onSpoken($completed, $reason) while phase=${_phase.value}")
+            return
+        }
         speakingWatchdogJob?.cancel()
         lastSpokenAtMs = System.currentTimeMillis()
         if (!completed) {
-            // Cut off: the person is talking, so keep listening indefinitely.
-            if (io?.listening == true) {
-                setPhase(Phase.LISTENING)
+            val isGenuineBargeIn = reason == "confirmed_barge_in" || reason == "server_interrupted"
+            if (isGenuineBargeIn) {
+                _sessionState.value = VoiceSessionState.INTERRUPTED
+                if (io?.listening == true) {
+                    setPhase(Phase.LISTENING, reason = reason, sessionStateOverride = VoiceSessionState.LISTENING)
+                } else {
+                    listen(reason = reason)
+                }
             } else {
-                listen()
+                // Unexpected TTS / audio failure: record explicitly and recover safely to LISTENING.
+                setPhase(
+                    Phase.LISTENING,
+                    reason = reason,
+                    sessionStateOverride = VoiceSessionState.LISTENING,
+                    unexpectedExit = true,
+                )
+                if (io?.listening != true) listen(reason = reason)
             }
             return
         }
-        applyAfter(after)
+        applyAfter(after, reason = reason)
     }
 
-    private fun applyAfter(then: After) {
+    private fun applyAfter(then: After, reason: String = "natural_completion") {
         when (then) {
-            After.FOLLOW_UP, After.ANSWER -> listen()
+            After.FOLLOW_UP -> listen(reason = if (reason == "natural_completion") "after_follow_up" else reason)
+            After.ANSWER -> listen(reason = if (reason == "natural_completion") "after_answer" else reason)
             After.CLOSE -> quiet()
             After.CALL_HANDOFF -> end()
         }
@@ -523,14 +735,14 @@ class VoiceLoop(
                 in 12..16 -> "மதிய வணக்கம்"
                 else -> "மாலை வணக்கம்"
             }
-            return "$part! நான் ஜாரா. சொல்லுங்க, என்ன செய்யட்டும்?"
+            return "Hey! $part! நான் ஜாரா. சொல்லுங்க, என்ன help வேணும்?"
         }
         val part = when (hour) {
             in 5..11 -> "Good morning"
             in 12..16 -> "Good afternoon"
             else -> "Good evening"
         }
-        return "$part. What can I do for you?"
+        return "$part! Hey, I'm Zara. How can I help you today?"
     }
 
     private companion object {
@@ -540,6 +752,6 @@ class VoiceLoop(
         const val VOCABULARY_MAX = 100
         const val THINKING_WATCHDOG_MS = 35_000L
         const val AGENT_THINKING_WATCHDOG_MS = 180_000L
-        const val SPEAKING_WATCHDOG_MS = 30_000L
+        const val SPEAKING_WATCHDOG_MS = 28_000L
     }
 }

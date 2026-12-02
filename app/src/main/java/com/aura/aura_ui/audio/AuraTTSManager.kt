@@ -28,10 +28,14 @@ class AuraTTSManager(context: Context) {
     private val TAG = "AuraTTSManager"
     private var tts: TextToSpeech? = null
     @Volatile private var isReady = false
-    private val pendingCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val callbackLock = Any()
+    private val pendingCallbacks = ConcurrentHashMap<String, (Boolean) -> Unit>()
+    @Volatile private var activeUtteranceId: String? = null
+    @Volatile private var intentionalStopAtMs: Long = 0L
     @Volatile private var cachedTamilVoice: Voice? = null
     private val cachedVoiceById = ConcurrentHashMap<String, Voice>()
     @Volatile private var streamToken: Long = 0L
+    @Volatile private var streamLockedTamil: Boolean = false
     private val streamSpoken = StringBuilder()
 
     // (locale, gender, index-within-gender) per edge-tts voice ID
@@ -67,20 +71,36 @@ class AuraTTSManager(context: Context) {
             }
             override fun onDone(utteranceId: String) {
                 com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("done")
-                fireCallback(utteranceId)
+                fireCallback(utteranceId, completed = true)
             }
             @Deprecated("Deprecated in API level 21")
             override fun onError(utteranceId: String) {
                 com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("error")
-                fireCallback(utteranceId)
+                fireCallback(utteranceId, completed = false)
             }
             override fun onError(utteranceId: String?, errorCode: Int) {
                 com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("error:$errorCode")
-                utteranceId?.let(::fireCallback)
+                utteranceId?.let { fireCallback(it, completed = false) }
             }
             override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus(if (interrupted) "interrupted" else "stopped")
-                utteranceId?.let(::fireCallback)
+                val id = utteranceId ?: return
+                val isCurrent = synchronized(callbackLock) { id == activeUtteranceId }
+                val intentional = (System.currentTimeMillis() - intentionalStopAtMs) <= 450L
+                val status = when {
+                    !isCurrent -> "stale_stopped"
+                    intentional -> "stopped_by_caller"
+                    interrupted -> "unexpected_interrupted"
+                    else -> "stopped"
+                }
+                com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus(status)
+                if (isCurrent) {
+                    if (interrupted && !intentional) {
+                        Log.w(TAG, "Unexpected TTS stop on active utterance ($id)")
+                    }
+                    fireCallback(id, completed = false)
+                } else {
+                    synchronized(callbackLock) { pendingCallbacks.remove(id) }
+                }
             }
         })
     }
@@ -95,9 +115,20 @@ class AuraTTSManager(context: Context) {
         cache: Boolean = false,
         onStart: () -> Unit = {},
         onComplete: (() -> Unit)? = null,
+    ) = speakWithStatus(text, voiceId, cache, onStart) { _ -> onComplete?.invoke() }
+
+    /**
+     * Speak [text] and report whether playback completed naturally (`true`) or was stopped/errored (`false`).
+     */
+    fun speakWithStatus(
+        text: String,
+        voiceId: String,
+        cache: Boolean = false,
+        onStart: () -> Unit = {},
+        onCompleteStatus: ((completed: Boolean) -> Unit)? = null,
     ) {
-        val containsTamilScript = text.any { it in '\u0B80'..'\u0BFF' }
-        val preferTamilLocale = containsTamilScript
+        val prefersTamilConfig = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(appContext)
+        val preferTamilLocale = com.aura.aura_ui.zara.ZaraLanguagePolicy.shouldUseTamilTts(text, prefersTamilConfig)
         // Guard: if any LLM accidentally outputs Telugu/Malayalam/Kannada/Devanagari scripts
         // when speaking in Tamil mode, replace with safe Tamil so TTS never speaks another language.
         val safeText = if ((preferTamilLocale || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) && containsForeignIndicScript(text)) {
@@ -109,17 +140,23 @@ class AuraTTSManager(context: Context) {
         val token = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
             com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
         ) {
+            intentionalStopAtMs = System.currentTimeMillis()
             PiperSpeaker.stop()
             tts?.stop()
         }
 
+        intentionalStopAtMs = System.currentTimeMillis()
+        synchronized(callbackLock) {
+            pendingCallbacks.clear()
+            activeUtteranceId = null
+        }
         tts?.stop()
-        // PiperSpeaker ships English voices only — skip it when speaking Tamil so Android's
+        // PiperSpeaker ships English voices only — skip it when speaking Tamil/Tanglish so Android's
         // ta-IN TTS pronounces Tamil clearly.
         val voice = LocalVoices.byId(voiceId)
         if (!preferTamilLocale && PiperSpeaker.speak(appContext, safeText, voice, cache, onStart = onStart) {
                 com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
-                onComplete?.invoke()
+                onCompleteStatus?.invoke(true)
             }
         ) return
         // System TTS starts within a few ms of the request, so "started" is signalled up front.
@@ -127,10 +164,9 @@ class AuraTTSManager(context: Context) {
         if (!isReady || tts == null) {
             Log.w(TAG, "TTS not ready, skipping utterance")
             com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
-            onComplete?.invoke()
+            onCompleteStatus?.invoke(false)
             return
         }
-        tts!!.stop()
         // The status strip shows what Zara AI said.
         com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(safeText)
         if (preferTamilLocale) {
@@ -139,21 +175,25 @@ class AuraTTSManager(context: Context) {
             applyVoice(voiceId)
         }
         val utteranceId = UUID.randomUUID().toString()
-        pendingCallbacks[utteranceId] = {
-            com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
-            onComplete?.invoke()
+        synchronized(callbackLock) {
+            activeUtteranceId = utteranceId
+            pendingCallbacks[utteranceId] = { completed ->
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
+                onCompleteStatus?.invoke(completed)
+            }
         }
         val status = tts!!.speak(safeText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (status == TextToSpeech.ERROR) {
             Log.w(TAG, "TTS speak() returned ERROR; firing completion immediately")
             com.aura.aura_ui.zara.ZaraDiagnosticTracer.noteTtsStatus("speak_error")
-            fireCallback(utteranceId)
+            fireCallback(utteranceId, completed = false)
         }
     }
 
     /**
      * Queue a streamed sentence chunk onto Android TTS for instant first-sentence playback.
-     * Call [finishChunkStream] once the LLM stream terminates to receive playback completion.
+     * Locks the TTS voice once on [flush]=true so mixed Tamil-English streams NEVER switch voices
+     * mid-sentence and flush active Android TTS playback.
      */
     fun speakChunk(
         text: String,
@@ -163,23 +203,35 @@ class AuraTTSManager(context: Context) {
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        val containsTamilScript = trimmed.any { it in '\u0B80'..'\u0BFF' }
-        val preferTamilLocale = containsTamilScript
-        val safeText = if ((preferTamilLocale || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) && containsForeignIndicScript(trimmed)) {
+        val prefersTamilConfig = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(appContext)
+        val hasTamilOrTanglish = com.aura.aura_ui.zara.ZaraLanguagePolicy.shouldUseTamilTts(trimmed, prefersTamilConfig)
+        val safeText = if ((hasTamilOrTanglish || com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(appContext)) && containsForeignIndicScript(trimmed)) {
             Log.w(TAG, "Blocked non-Tamil Indic script from streamed TTS chunk")
             "மன்னிக்கவும்."
         } else {
             trimmed
         }
         if (flush) {
+            intentionalStopAtMs = System.currentTimeMillis()
+            synchronized(callbackLock) {
+                pendingCallbacks.clear()
+                activeUtteranceId = null
+            }
             streamToken = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
                 com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
             ) {
+                intentionalStopAtMs = System.currentTimeMillis()
                 PiperSpeaker.stop()
                 tts?.stop()
             }
             PiperSpeaker.stop()
             tts?.stop()
+            // Lock voice at start of stream: in Tamil-primary mode keep ta-IN if ANY Tamil/Tanglish
+            // is used so subsequent English-worded sentences stay smooth instead of resetting TTS.
+            streamLockedTamil = hasTamilOrTanglish || shouldLockTamilForStream(prefersTamilConfig, trimmed)
+            if (isReady && tts != null) {
+                if (streamLockedTamil) applyTamilVoice() else applyVoice(voiceId)
+            }
             synchronized(streamSpoken) { streamSpoken.setLength(0) }
             onStart()
         }
@@ -193,7 +245,6 @@ class AuraTTSManager(context: Context) {
             Log.w(TAG, "TTS not ready, skipping streamed chunk")
             return
         }
-        if (preferTamilLocale) applyTamilVoice() else applyVoice(voiceId)
         val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val chunkStatus = tts!!.speak(safeText, mode, null, "chunk-${UUID.randomUUID()}")
         if (chunkStatus == TextToSpeech.ERROR) {
@@ -202,25 +253,37 @@ class AuraTTSManager(context: Context) {
         }
     }
 
+    private fun shouldLockTamilForStream(prefersTamil: Boolean, sample: String): Boolean {
+        if (!prefersTamil) return false
+        // Only stay on English TTS when the first streamed chunk is clearly an all-English sentence (> 2 words)
+        val asciiWords = sample.trim().split(Regex("\\s+")).filter { it.any { c -> c in 'A'..'Z' || c in 'a'..'z' } }
+        return asciiWords.size < 3
+    }
+
     /** Enqueue an end-of-stream marker so [onComplete] runs strictly after all queued chunks finish. */
-    fun finishChunkStream(onComplete: () -> Unit) {
+    fun finishChunkStream(onComplete: () -> Unit) = finishChunkStreamWithStatus { _ -> onComplete() }
+
+    fun finishChunkStreamWithStatus(onComplete: (completed: Boolean) -> Unit) {
         val tok = streamToken
         streamToken = 0L
-        val releaseAndComplete: () -> Unit = {
+        val releaseAndComplete: (Boolean) -> Unit = { completed ->
             if (tok != 0L) {
                 com.aura.aura_ui.zara.ZaraVoiceArbiter.release(tok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
             }
-            onComplete()
+            onComplete(completed)
         }
         if (!isReady || tts == null) {
-            releaseAndComplete()
+            releaseAndComplete(false)
             return
         }
         val markerId = "stream-end-${UUID.randomUUID()}"
-        pendingCallbacks[markerId] = releaseAndComplete
+        synchronized(callbackLock) {
+            activeUtteranceId = markerId
+            pendingCallbacks[markerId] = releaseAndComplete
+        }
         val status = tts!!.playSilentUtterance(5L, TextToSpeech.QUEUE_ADD, markerId)
         if (status == TextToSpeech.ERROR) {
-            fireCallback(markerId)
+            fireCallback(markerId, completed = false)
         }
     }
 
@@ -243,15 +306,19 @@ class AuraTTSManager(context: Context) {
 
     /** Stop any ongoing utterance and clear pending callbacks. */
     fun stop() {
+        intentionalStopAtMs = System.currentTimeMillis()
         val tok = streamToken
         streamToken = 0L
         if (tok != 0L) {
             com.aura.aura_ui.zara.ZaraVoiceArbiter.release(tok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
         }
         synchronized(streamSpoken) { streamSpoken.setLength(0) }
+        synchronized(callbackLock) {
+            activeUtteranceId = null
+            pendingCallbacks.clear()
+        }
         PiperSpeaker.stop()
         tts?.stop()
-        pendingCallbacks.clear()
     }
 
     /** Release the TTS engine. Call when the owning component is destroyed. */
@@ -341,7 +408,11 @@ class AuraTTSManager(context: Context) {
         }
     }
 
-    private fun fireCallback(utteranceId: String) {
-        pendingCallbacks.remove(utteranceId)?.invoke()
+    private fun fireCallback(utteranceId: String, completed: Boolean) {
+        val cb = synchronized(callbackLock) {
+            if (activeUtteranceId == utteranceId) activeUtteranceId = null
+            pendingCallbacks.remove(utteranceId)
+        }
+        cb?.invoke(completed)
     }
 }

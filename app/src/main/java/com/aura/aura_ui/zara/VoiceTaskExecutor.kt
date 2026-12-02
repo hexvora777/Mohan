@@ -49,7 +49,8 @@ object VoiceTaskExecutor {
         onBeforeCall: (() -> Unit)? = null,
         onStreamSentence: (suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit)? = null,
     ): ExecutionOutcome {
-        val tamil = ZaraConfigStore.prefersTamil(context)
+        val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, understanding.normalizedText)
+        val tamil = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
         val rawText = understanding.finalTranscript.trim()
         val lower = rawText.lowercase(Locale.ROOT)
         val snapshot = VoiceSessionContext.shared.snapshot()
@@ -775,15 +776,16 @@ object VoiceTaskExecutor {
         // Single-sentence completion if invoked inside multi-step plan (or if stream wasn't passed)
         val brain = BrainChat.resolve(context)
         if (brain != null) {
+            val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, raw)
+            val tamilMix = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
             val prompt = buildString {
-                if (contextSummary.isNotBlank()) {
-                    appendLine("Active conversation context: $contextSummary")
-                }
-                if (tamil) {
-                    appendLine("Reply warmly in natural everyday spoken Tamil with common English words (Tanglish allowed, never stiff textbook Tamil, no non-Tamil Indic scripts) in 1-2 short sentences.")
-                } else {
-                    appendLine("Reply naturally and concisely in 1-2 short spoken sentences.")
-                }
+                appendLine(
+                    ZaraLanguagePolicy.buildConversationalSystemPrompt(
+                        mode = replyMode,
+                        contextSummary = contextSummary,
+                        detailedRequested = ZaraLanguagePolicy.isExplanationRequest(raw),
+                    ),
+                )
                 append("User: ").append(inputToModel)
             }
             val reply = BrainChat.complete(
@@ -792,7 +794,7 @@ object VoiceTaskExecutor {
                 temperature = 0.5,
                 httpClient = VoiceFastBrain.streamClient,
             )
-                ?.let { VoiceFastBrain.cleanForSpeech(it, tamil) }
+                ?.let { VoiceFastBrain.cleanForSpeech(it, tamilMix) }
                 ?.takeIf { it.isNotBlank() }
             if (reply != null) {
                 return SingleStepResult(
@@ -973,6 +975,7 @@ object VoiceTaskExecutor {
 
     internal fun buildContextSummaryForPrompt(snapshot: VoiceSessionContext.ContextSnapshot): String = buildList {
         snapshot.lastUserUtterance?.let { add("Last user utterance: \"${it.take(140)}\"") }
+        snapshot.lastAssistantReply?.let { add("Last Zara reply: \"${it.take(220)}\"") }
         snapshot.lastRecommendedSong?.let { add("Last recommended/played song: \"$it\"") }
         snapshot.lastSearchQuery?.let { add("Last search query: \"$it\"") }
         snapshot.lastContactName?.let { add("Last contact: \"$it\"") }

@@ -1343,18 +1343,22 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      */
     private fun followVoice(loop: com.aura.aura_ui.voice.VoiceLoop) {
         serviceScope.launch {
-            loop.phase.collect { phase ->
+            loop.sessionState.collect { st ->
                 val running = agentRunJob?.isActive == true
                 conversationViewModel.updatePhase(
-                    when (phase) {
-                        com.aura.aura_ui.voice.VoiceLoop.Phase.LISTENING -> ConversationPhase.LISTENING
-                        com.aura.aura_ui.voice.VoiceLoop.Phase.SPEAKING -> ConversationPhase.RESPONDING
-                        com.aura.aura_ui.voice.VoiceLoop.Phase.CONNECTING,
-                        com.aura.aura_ui.voice.VoiceLoop.Phase.THINKING,
+                    when (st) {
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.LISTENING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.WAKE_WORD_DETECTED,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.INTERRUPTED,
+                        -> ConversationPhase.LISTENING
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.SPEAKING -> ConversationPhase.RESPONDING
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.PROCESSING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.RECONNECTING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.THINKING,
                         -> ConversationPhase.THINKING
-                        com.aura.aura_ui.voice.VoiceLoop.Phase.IDLE,
-                        com.aura.aura_ui.voice.VoiceLoop.Phase.OFF,
-                        -> if (running) ConversationPhase.THINKING else ConversationPhase.IDLE
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.ERROR -> ConversationPhase.ERROR
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.IDLE ->
+                            if (running) ConversationPhase.THINKING else ConversationPhase.IDLE
                     },
                 )
             }
@@ -2855,7 +2859,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     }
                     voiceLoop.isSpeaking -> {
                         voiceLoop.stopSpeaking()
-                        voiceLoop.listen()
+                        voiceLoop.listen(reason = "manual_mic_tap")
                     }
                     voiceLoop.isIdle -> voiceLoop.listen()
                     else -> {

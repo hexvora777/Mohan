@@ -86,10 +86,15 @@ class LiveVoice(
 
     /** True from [say] until that reply has played out or been cut: the output gate. */
     @Volatile private var answering = false
+    @Volatile private var replyAudioReceived = false
 
     /** The server has finished generating the reply being played. */
     @Volatile private var replyGenerated = false
+    @Volatile private var sayStartedAtMs = 0L
     @Volatile private var playbackStartedAtMs = 0L
+    @Volatile private var lastSpeakerRms = 0f
+    @Volatile private var bargeInConfirmedInTurn = false
+    private val replyGen = AtomicInteger(0)
     private val spokenWords = StringBuilder()
 
     override val speaking: Boolean get() = answering
@@ -101,6 +106,8 @@ class LiveVoice(
     private var noiseIdleJob: Job? = null
     private var maxSpeechJob: Job? = null
     private val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_CHUNKS + 1)
+    private val bargeInPreRoll = ArrayDeque<ByteArray>(PRE_ROLL_CHUNKS + 1)
+    private val bargeInGate = com.aura.aura_ui.voice.BargeInGate()
     @Volatile private var speechActive = false
     @Volatile private var speechEnded = false
 
@@ -162,28 +169,45 @@ class LiveVoice(
                 setup.complete(true)
             }
             is LiveEvent.Audio -> if (answering) {
+                replyAudioReceived = true
                 queue.add(event.pcm24k)
+                listener.onSpeakingProgress()
                 ensureDrain()
             }
-            is LiveEvent.HeardPartial -> {
+            is LiveEvent.HeardPartial -> if (!answering || bargeInConfirmedInTurn) {
                 partial = event.text
                 listener.onHearing((heard.toString() + event.text).trim())
             }
-            is LiveEvent.Heard -> {
+            is LiveEvent.Heard -> if (!answering || bargeInConfirmedInTurn) {
                 synchronized(heard) { heard.append(event.text) }
                 partial = ""
                 listener.onHearing(heard.toString().trim())
                 if (speechEnded) armSettle()
             }
             is LiveEvent.Spoken -> if (answering) {
+                replyAudioReceived = true
                 spokenWords.append(event.text)
                 listener.onSpeaking(spokenWords.toString().trim())
+                listener.onSpeakingProgress()
             }
-            LiveEvent.Interrupted -> if (answering) cutReply()
+            LiveEvent.Interrupted -> if (answering) {
+                // Only accept Gemini Live server-side barge-in if audio actually started and settled
+                // and local sustained user speech confirmed barge-in (prevents speaker echo truncation!).
+                val settled = playbackStartedAtMs > 0L && (System.currentTimeMillis() - playbackStartedAtMs) >= 1_200L
+                if (replyAudioReceived && (bargeInConfirmedInTurn || (settled && speechActive))) {
+                    listener.onBargeInEvaluated(true, "server_interrupted_confirmed")
+                    cutReply(reason = "server_interrupted")
+                } else {
+                    listener.onBargeInEvaluated(false, "ignored_unconfirmed_server_interrupt")
+                }
+            }
             LiveEvent.GenerationComplete, LiveEvent.TurnComplete -> {
                 if (answering) {
-                    replyGenerated = true
-                    ensureDrain()
+                    // Ignore late TurnComplete frames from a preceding mic turn before SAY audio arrives.
+                    if (replyAudioReceived) {
+                        replyGenerated = true
+                        ensureDrain()
+                    }
                 } else {
                     // A turn the model kept silent about, which is how a user turn ends in relay mode.
                     speechEnded = true
@@ -192,15 +216,17 @@ class LiveVoice(
                 if (reconnectWhenIdle && !answering) reconnectNow()
             }
             is LiveEvent.UserActivity -> {
-                listener.onUserSpeech(event.started)
-                if (!event.started) {
-                    if (!speechActive) {
-                        speechEnded = true
-                        armSettle()
+                if (!answering) {
+                    listener.onUserSpeech(event.started)
+                    if (!event.started) {
+                        if (!speechActive) {
+                            speechEnded = true
+                            armSettle()
+                        }
+                    } else {
+                        speechEnded = false
+                        settleJob?.cancel()
                     }
-                } else {
-                    speechEnded = false
-                    settleJob?.cancel()
                 }
             }
             is LiveEvent.Resumption -> if (event.resumable && event.handle != null) resumeHandle = event.handle
@@ -217,6 +243,62 @@ class LiveVoice(
 
     private fun onMic(pcm: ByteArray, events: List<SpeechEvent>, level: Float) {
         if (!answering) listener.onLevel(level)
+
+        // While Zara is speaking, NEVER cut playback or forward mic audio to Gemini Live on raw
+        // unconfirmed 96ms speaker echo leaks. Buffer candidate speech locally and interrupt ONLY
+        // when BargeInGate confirms sustained human speech (~380 ms above adaptive echo floor).
+        if (answering) {
+            for (e in events) when (e) {
+                SpeechEvent.SpeechStart -> speechActive = true
+                SpeechEvent.SpeechEnd -> {
+                    speechActive = false
+                    bargeInGate.reset()
+                }
+            }
+            synchronized(bargeInPreRoll) {
+                bargeInPreRoll.addLast(pcm)
+                while (bargeInPreRoll.size > PRE_ROLL_CHUNKS) bargeInPreRoll.removeFirst()
+            }
+            val vadCandidate = speechActive || events.any { it is SpeechEvent.SpeechStart }
+            val decision = bargeInGate.evaluate(
+                nowMs = System.currentTimeMillis(),
+                isSpeaking = true,
+                sayStartedAtMs = sayStartedAtMs,
+                playbackStartedAtMs = playbackStartedAtMs,
+                vadSpeechActive = vadCandidate,
+                micRms = level,
+                recentSpeakerRms = lastSpeakerRms,
+            )
+            if (!decision.confirmed) {
+                if (events.any { it is SpeechEvent.SpeechStart }) {
+                    listener.onBargeInEvaluated(false, decision.reason)
+                }
+                return
+            }
+
+            // Confirmed genuine human barge-in! Stop Zara cleanly and flush buffered speech chunks.
+            bargeInConfirmedInTurn = true
+            listener.onBargeInEvaluated(true, decision.reason)
+            cutReply(notify = true, reason = "confirmed_barge_in")
+            speechActive = true
+            speechEnded = false
+            settleJob?.cancel()
+            armMaxSpeech()
+            listener.onUserSpeech(true)
+            if (listening) {
+                val buffered = synchronized(bargeInPreRoll) {
+                    val copy = bargeInPreRoll.toList()
+                    bargeInPreRoll.clear()
+                    copy
+                }
+                for (chunk in buffered) {
+                    ws?.send(LiveWire.audio(Base64.encodeToString(chunk, Base64.NO_WRAP)))
+                    sentAudio = true
+                }
+            }
+            return
+        }
+
         for (e in events) when (e) {
             SpeechEvent.SpeechStart -> {
                 speechActive = true
@@ -225,8 +307,6 @@ class LiveVoice(
                 noiseIdleJob?.cancel()
                 armMaxSpeech()
                 listener.onUserSpeech(true)
-                // The person talking over AURA. Echo of AURA's own first syllable is ignored.
-                if (answering && System.currentTimeMillis() - playbackStartedAtMs > AEC_SETTLE_MS) cutReply()
                 if (listening) {
                     val buffered = synchronized(preRoll) {
                         val copy = preRoll.toList()
@@ -247,7 +327,7 @@ class LiveVoice(
                 // Hybrid detection: close the turn on the server now rather than after its own silence.
                 scope.launch {
                     delay(STREAM_END_DELAY_MS)
-                    if (speechEnded && listening) ws?.send(LiveWire.audioStreamEnd())
+                    if (speechEnded && listening && !answering) ws?.send(LiveWire.audioStreamEnd())
                 }
                 armSettle()
             }
@@ -330,29 +410,40 @@ class LiveVoice(
 
     override fun say(text: String) {
         if (closed || text.isBlank()) return
-        if (answering) cutReply(notify = false)
+        if (answering) cutReply(notify = false, reason = "superseded_by_new_say")
+        val myGen = replyGen.incrementAndGet()
         spokenWords.setLength(0)
+        synchronized(drainLock) { queue.clear() }
+        bargeInGate.reset()
+        synchronized(bargeInPreRoll) { bargeInPreRoll.clear() }
+        replyAudioReceived = false
         replyGenerated = false
+        bargeInConfirmedInTurn = false
+        lastSpeakerRms = 0f
+        playbackStartedAtMs = 0L
+        sayStartedAtMs = System.currentTimeMillis()
         answering = true
         ws?.send(LiveWire.say(text))
         sayWatchdog?.cancel()
         sayWatchdog = scope.launch {
             delay(SAY_TIMEOUT_MS)
-            if (answering && playbackStartedAtMs == 0L) {
+            if (answering && myGen == replyGen.get() && playbackStartedAtMs == 0L) {
                 Log.w(TAG, "no audio for a SAY in ${SAY_TIMEOUT_MS} ms")
                 answering = false
-                listener.onSpoken(false)
+                listener.onSpokenWithReason(false, "live_say_no_audio_timeout")
             }
         }
     }
 
     override fun stopSpeaking() {
-        if (answering) cutReply()
+        if (answering) cutReply(reason = "explicit_stop_speaking")
     }
 
-    private fun cutReply(notify: Boolean = true) {
+    private fun cutReply(notify: Boolean = true, reason: String = "interrupted") {
         answering = false
+        replyGen.incrementAndGet()
         sayWatchdog?.cancel()
+        bargeInGate.reset()
         synchronized(drainLock) {
             queue.clear()
             drainJob?.cancel()
@@ -360,23 +451,28 @@ class LiveVoice(
             player.interrupt()
         }
         playbackStartedAtMs = 0L
+        lastSpeakerRms = 0f
         listener.onLevel(0f)
-        if (notify) listener.onSpoken(false)
+        if (notify) listener.onSpokenWithReason(false, reason)
     }
 
-    /** One writer to the speaker. Ends when the reply is generated and played out. */
+    /** One writer to the speaker. Ends ONLY after all generated chunks AND kernel AudioTrack buffer drain. */
     private fun ensureDrain() {
         synchronized(drainLock) {
             if (drainJob?.isActive == true) return
+            val myGen = replyGen.get()
             drainJob = scope.launch(Dispatchers.IO) {
                 player.start()
                 if (playbackStartedAtMs == 0L) playbackStartedAtMs = System.currentTimeMillis()
                 var starvedMs = 0L
-                while (isActive && answering) {
+                while (isActive && answering && myGen == replyGen.get()) {
                     val chunk = queue.poll()
                     if (chunk != null) {
                         starvedMs = 0L
-                        listener.onLevel(MicStream.level(chunk, chunk.size))
+                        val rms = MicStream.level(chunk, chunk.size)
+                        lastSpeakerRms = lastSpeakerRms * 0.6f + rms * 0.4f
+                        listener.onLevel(rms)
+                        listener.onSpeakingProgress()
                         player.writeChunk(chunk)
                     } else if (replyGenerated) {
                         break
@@ -386,15 +482,23 @@ class LiveVoice(
                         starvedMs += POLL_MS
                     }
                 }
-                if (!answering) return@launch
-                // Let the buffered tail reach the ear before saying it is done.
-                delay(TAIL_MS)
+                if (!answering || myGen != replyGen.get()) return@launch
+                // Wait cleanly for kernel AudioTrack hardware buffer to finish playing before releasing SPEAKING.
+                val remMs = player.remainingPlaybackMs().coerceIn(0L, MAX_HARDWARE_DRAIN_MS)
+                val drainDeadline = System.currentTimeMillis() + remMs + TAIL_MS
+                while (isActive && answering && myGen == replyGen.get() && System.currentTimeMillis() < drainDeadline) {
+                    if (player.remainingPlaybackMs() <= 20L && System.currentTimeMillis() >= drainDeadline - TAIL_MS) break
+                    delay(20L)
+                }
+                if (!answering || myGen != replyGen.get()) return@launch
                 player.stop()
                 answering = false
                 sayWatchdog?.cancel()
                 playbackStartedAtMs = 0L
+                lastSpeakerRms = 0f
+                bargeInGate.reset()
                 listener.onLevel(0f)
-                listener.onSpoken(true)
+                listener.onSpokenWithReason(true, "live_natural_completion")
                 if (reconnectWhenIdle) reconnectNow()
             }
         }
@@ -407,6 +511,7 @@ class LiveVoice(
         setup.complete(false)
         if (reconnecting) return
         reconnecting = true
+        listener.onReconnecting("gemini_live_drop_${drops + 1}")
         scope.launch {
             try {
                 drops++
@@ -414,7 +519,7 @@ class LiveVoice(
                     listener.onTrouble("LIVE_LINK_LOST:Lost the connection to Gemini Live.")
                     return@launch
                 }
-                if (answering) cutReply()
+                if (answering) cutReply(reason = "live_link_dropped")
                 delay((BASE_BACKOFF_MS shl (drops - 1).coerceAtMost(4)).coerceAtMost(MAX_BACKOFF_MS))
                 if (!closed) connect()
             } finally {
@@ -425,6 +530,7 @@ class LiveVoice(
 
     private fun reconnectNow() {
         reconnectWhenIdle = false
+        listener.onReconnecting("gemini_live_goaway_refresh")
         if (!closed) connect()
     }
 
@@ -452,11 +558,11 @@ class LiveVoice(
         const val PRE_ROLL_CHUNKS = 14
         const val NOISE_IDLE_TIMEOUT_MS = 9_000L
         const val MAX_SPEECH_MS = 22_000L
-        const val SAY_TIMEOUT_MS = 8_000L
-        const val AEC_SETTLE_MS = 500L
+        const val SAY_TIMEOUT_MS = 10_000L
         const val POLL_MS = 15L
-        const val STARVE_GIVE_UP_MS = 6_000L
-        const val TAIL_MS = 180L
+        const val STARVE_GIVE_UP_MS = 10_000L
+        const val MAX_HARDWARE_DRAIN_MS = 2_500L
+        const val TAIL_MS = 240L
         const val MAX_DROPS = 6
         const val BASE_BACKOFF_MS = 400L
         const val MAX_BACKOFF_MS = 6_000L

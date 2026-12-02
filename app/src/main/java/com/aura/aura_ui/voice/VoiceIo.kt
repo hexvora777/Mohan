@@ -27,6 +27,18 @@ interface VoiceIo {
         /** A reply ended: [completed] false when it was cut off by the person or by [stopSpeaking]. */
         fun onSpoken(completed: Boolean) {}
 
+        /** Extended completion callback carrying an explicit diagnostic reason. */
+        fun onSpokenWithReason(completed: Boolean, reason: String) = onSpoken(completed)
+
+        /** Assistant playback/chunk progress heartbeat so long replies never hit a fixed watchdog. */
+        fun onSpeakingProgress() {}
+
+        /** Called when the voice transport enters recovery/reconnection. */
+        fun onReconnecting(reason: String) {}
+
+        /** Called whenever barge-in evaluation confirms or rejects an interruption while speaking. */
+        fun onBargeInEvaluated(confirmed: Boolean, reason: String) {}
+
         /** Mic or speaker level, 0..1, for the waveform. */
         fun onLevel(level: Float) {}
 

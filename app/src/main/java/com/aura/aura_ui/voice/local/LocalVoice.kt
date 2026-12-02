@@ -64,6 +64,9 @@ class LocalVoice(
     private var recognizer: RecognizerEars? = null
     private var activeCloudVad = false
     private var cloudSettleJob: Job? = null
+    private val bargeInGate = com.aura.aura_ui.voice.BargeInGate()
+    private val listenGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val speakingGen = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var cachedHints: List<String> = emptyList()
     @Volatile private var consecutiveCloudMisses = 0
 
@@ -97,6 +100,8 @@ class LocalVoice(
     override fun listen(on: Boolean) {
         if (closed || on == listening) return
         listening = on
+        listenGen.incrementAndGet()
+        bargeInGate.reset()
         cloudSettleJob?.cancel()
         cloudSettleJob = null
 
@@ -182,6 +187,27 @@ class LocalVoice(
 
     private fun onMic(pcm: ByteArray, events: List<SpeechEvent>, level: Float) {
         if (!speaking) listener.onLevel(level)
+        if (speaking && useMoonshine) {
+            val vadActive = inSpeech || events.any { it is SpeechEvent.SpeechStart }
+            val decision = bargeInGate.evaluate(
+                nowMs = System.currentTimeMillis(),
+                isSpeaking = true,
+                sayStartedAtMs = speakingSinceMs,
+                playbackStartedAtMs = speakingSinceMs,
+                vadSpeechActive = vadActive,
+                micRms = level,
+                recentSpeakerRms = 0.05f,
+            )
+            if (!decision.confirmed) {
+                if (events.any { it is SpeechEvent.SpeechStart }) {
+                    listener.onBargeInEvaluated(false, decision.reason)
+                }
+            } else {
+                listener.onBargeInEvaluated(true, decision.reason)
+                stopSpeakingInternal("confirmed_barge_in")
+                listener.onUserSpeech(true)
+            }
+        }
         var ended = false
         synchronized(utterance) {
             for (e in events) when (e) {
@@ -191,10 +217,7 @@ class LocalVoice(
                     utterance.reset()
                     preRoll.forEach { utterance.write(it) }
                     preRoll.clear()
-                    listener.onUserSpeech(true)
-                    if (useMoonshine && speaking && System.currentTimeMillis() - speakingSinceMs > AEC_SETTLE_MS) {
-                        stopSpeaking()
-                    }
+                    if (!speaking) listener.onUserSpeech(true)
                 }
                 SpeechEvent.SpeechEnd -> ended = true
             }
@@ -211,11 +234,13 @@ class LocalVoice(
     }
 
     private fun finishUtterance() {
+        val capturedGen = listenGen.get()
         val audio = synchronized(utterance) {
             inSpeech = false
             utterance.toByteArray().also { utterance.reset() }
         }
-        listener.onUserSpeech(false)
+        if (!speaking) listener.onUserSpeech(false)
+        if (!listening && !supportsBargeIn) return
         if (audio.size < MicStream.RATE * 2 * MIN_UTTERANCE_MS / 1000) return
         listener.onHearing("…")
         val wasCloudVad = activeCloudVad
@@ -228,10 +253,11 @@ class LocalVoice(
                     .onFailure { Log.w(TAG, "cloud audio STT failed: ${it.message}") }
                     .getOrNull()?.trim().orEmpty()
                 listener.onHearing("")
-                if (text.isNotEmpty() && !closed) {
+                if (capturedGen != listenGen.get() && speaking) return@launch
+                if (text.isNotEmpty() && !closed && !speaking) {
                     consecutiveCloudMisses = 0
                     listener.onHeard(text)
-                } else if (!closed && listening) {
+                } else if (!closed && listening && !speaking && capturedGen == listenGen.get()) {
                     val spokeSubstantially = audio.size >= MicStream.RATE * 2 && AudioTranscriber.hasAudibleSpeechEnergy(audio)
                     if (spokeSubstantially) consecutiveCloudMisses++
                     val shouldFallbackOffline = (!AudioTranscriber.isAvailable(context) || consecutiveCloudMisses >= 2) &&
@@ -249,42 +275,50 @@ class LocalVoice(
                     .onFailure { Log.w(TAG, "transcription failed: ${it.message}") }
                     .getOrNull()?.trim().orEmpty()
                 listener.onHearing("")
-                if (text.isNotEmpty() && !closed) listener.onHeard(text)
+                if (text.isNotEmpty() && !closed && (capturedGen == listenGen.get() || supportsBargeIn)) {
+                    listener.onHeard(text)
+                }
             }
         }
     }
 
     override fun say(text: String) {
         if (closed || text.isBlank()) return
-        stopSpeaking()
+        stopSpeakingInternal("superseded_by_new_reply")
+        val spGen = speakingGen.incrementAndGet()
+        bargeInGate.reset()
         speaking = true
         speakingSinceMs = System.currentTimeMillis()
-        val done = { completed: Boolean ->
-            if (speaking) {
+        val done = { completed: Boolean, reason: String ->
+            if (speaking && spGen == speakingGen.get()) {
                 speaking = false
                 if (completed) lastSpokenEndedAtMs = System.currentTimeMillis()
                 listener.onLevel(0f)
-                listener.onSpoken(completed)
+                listener.onSpokenWithReason(completed, reason)
             }
         }
         val containsTamilScript = text.any { it in '\u0B80'..'\u0BFF' }
-        val useEnglishPiper = !prefersTamil && !containsTamilScript
+        val useEnglishPiper = !prefersTamil && !containsTamilScript && !com.aura.aura_ui.zara.ZaraLanguagePolicy.shouldUseTamilTts(text, prefersTamil)
         if (useMoonshine) CommAudio.enter(context)
         val piper = if (useEnglishPiper) {
-            PiperSpeaker.speak(context, text, voice, voiceChat = useMoonshine) { done(true) }
+            PiperSpeaker.speak(context, text, voice, voiceChat = useMoonshine) { done(true, "piper_completed") }
         } else {
             false
         }
         if (!piper) {
             listener.onSpeaking(text)
-            systemTts.speak(text, voice.id) { done(true) }
+            systemTts.speakWithStatus(text, voice.id) { ok ->
+                done(ok, if (ok) "tts_natural_completion" else "tts_error_or_unexpected_stop")
+            }
         }
     }
 
     override fun sayChunk(text: String, flush: Boolean) {
         if (closed || text.isBlank()) return
         if (flush) {
-            stopSpeaking()
+            stopSpeakingInternal("superseded_by_stream_reply")
+            speakingGen.incrementAndGet()
+            bargeInGate.reset()
             speaking = true
             speakingSinceMs = System.currentTimeMillis()
             streamStarted = true
@@ -293,6 +327,7 @@ class LocalVoice(
         } else if (!speaking) {
             return
         }
+        listener.onSpeakingProgress()
         val combined = synchronized(streamText) {
             if (streamText.isNotEmpty()) streamText.append(' ')
             streamText.append(text.trim())
@@ -304,32 +339,38 @@ class LocalVoice(
 
     override fun finishSayStream() {
         if (closed) return
+        val spGen = speakingGen.get()
         if (!streamStarted) {
             speaking = false
             listener.onLevel(0f)
-            listener.onSpoken(true)
+            listener.onSpokenWithReason(true, "empty_stream_finish")
             return
         }
         streamStarted = false
-        systemTts.finishChunkStream {
-            if (speaking) {
+        listener.onSpeakingProgress()
+        systemTts.finishChunkStreamWithStatus { ok ->
+            if (speaking && spGen == speakingGen.get()) {
                 speaking = false
                 lastSpokenEndedAtMs = System.currentTimeMillis()
                 listener.onLevel(0f)
-                listener.onSpoken(true)
+                listener.onSpokenWithReason(ok, if (ok) "tts_stream_natural_completion" else "tts_stream_error_or_stop")
             }
         }
     }
 
-    override fun stopSpeaking() {
+    override fun stopSpeaking() = stopSpeakingInternal("explicit_stop_speaking")
+
+    private fun stopSpeakingInternal(reason: String) {
         streamStarted = false
+        bargeInGate.reset()
         if (!speaking) return
+        speakingGen.incrementAndGet()
         speaking = false
         lastSpokenEndedAtMs = System.currentTimeMillis()
         PiperSpeaker.stop()
         systemTts.stop()
         listener.onLevel(0f)
-        listener.onSpoken(false)
+        listener.onSpokenWithReason(false, reason)
     }
 
     override fun close() {

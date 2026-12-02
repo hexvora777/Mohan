@@ -67,15 +67,13 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.15
-          name: "Zara AI Assistant v1.0.15 (Global Voice Intelligence Audit: Multi-Intent Planning, Context Continuity, Entity Cleanup, VAD/STT & State Watchdogs)"
+          tag_name: v1.0.16
+          name: "Zara AI Assistant v1.0.16 (Voice Session State & Anti-Echo Barge-In Repair + Global Natural Tamil-English Language Engine)"
           body: |
-            ### What's New in v1.0.15 — Global Voice Intelligence Audit, Repair & Optimization
-            - **Unified NLU, Clause Segmentation & Multi-Intent Planner (`VoiceIntelligenceEngine` + `VoiceTaskExecutor`)**: Cleanly understands Tamil, Tanglish, English, and code-mixed speech, splits multi-instruction requests (`"suggest panni atha YouTube-la play pannu"`, `"First settings open pannu, athukku apram Bluetooth off pannu"`, `"Mohan-ku call pannu, apram Amma-ku message anuppu"`), preserves full queries (`"Anirudh songs"`), isolates contact names (`"Mohan"`) & numbers (`"9876543210"`), and asks before executing incomplete messaging/alarm slots.
-            - **Unified Conversation & Coreference Context (`VoiceSessionContext`)**: Preserves turn history & active slot memory (last recommended song, artist, contact, app, action) across fast-brain QA, native commands, multi-task execution, and AgentCore so `"Athaye YouTube-la play pannu."` and `"Hey Zara, naan sonnadhu purinjucha?"` work reliably, with 10-minute TTL expiry and speaker echo gating.
-            - **Audio Capture, VAD & Multi-Provider STT Resilience (`MicStream`, `LiveVoice`, `LocalVoice`, `StandbyWakeListener`, `AudioTranscriber`)**: Widened pre-roll buffers (`640 ms`), tuned mid-sentence pause hysteresis (`850–980 ms`), prevented dual `AudioRecord` contention in `WakeWordListeningService` during active overlay voice sessions, added RMS energy & silence-hallucination filters plus Gemini -> Groq -> OpenAI -> Offline SpeechRecognizer fallback.
-            - **Bulletproof Voice State Machine & TTS (`VoiceLoop`, `AuraTTSManager`, `AuraOverlayService`)**: Added AudioFocus lifecycle (`CALL_HANDOFF`/`CLOSE`), Thinking & Speaking recovery watchdogs, outer `try/catch/finally` protection, TTS `onError(id, err)` / `onStop` callbacks, and `LIVE_LINK_LOST:` auto-fallback to LocalVoice.
-            - **Privacy-Safe 16-Point Diagnostic Tracing (`ZaraDiagnosticTracer`)**: Records redacted end-to-end telemetry via `PiiFirewall` & `SecretPatterns`, gated cleanly to Developer Mode.
+            ### What's New in v1.0.16
+            - **Critical Voice State & Speaking Protection (`VoiceLoop`, `LiveVoice`, `LocalVoice`, `AuraTTSManager`, `BargeInGate`, `PcmStreamPlayer`)**: Fixed unexpected mid-sentence `SPEAKING -> LISTENING` drops in total silence! Added turn/generation fencing on `LiveVoice` (`replyAudioReceived` + `replyGen`) and `AuraTTSManager` (`activeUtteranceId`), locked streamed TTS voice per turn so mixed Tamil-English replies never flush Android TTS mid-stream, added hardware `AudioTrack` drain wait in `PcmStreamPlayer.remainingPlaybackMs()`, and implemented sustained dual-signal `BargeInGate` (`900 ms` AEC settle + `380 ms` continuous echo-adaptive human vocal hold) so speaker echo never interrupts speech while preserving genuine interruption.
+            - **9-State Session Telemetry (`VoiceSessionState` + `VoiceStateTransitionRecord`)**: Tracks `IDLE`, `WAKE_WORD_DETECTED`, `LISTENING`, `PROCESSING`, `THINKING`, `SPEAKING`, `INTERRUPTED`, `RECONNECTING`, `ERROR` with explicit `unexpectedExit` audit markers in `ZaraDiagnosticTracer`.
+            - **Global Natural Tamil + English Conversational Engine (`ZaraLanguagePolicy`)**: Shared ChatGPT-style everyday Tamil + English policy wired consistently across `VoiceFastBrain`, `VoiceTaskExecutor`, `ZaraTamilCommandEngine`, `LiveWire`, `ContextAssembler`, `ProfileBlock`, `Btw`, and `AuraTTSManager` (adaptive across Tamil, Tanglish, Mixed, and English inputs).
             ---
             ### 📞 Zara AI Assistant v1.0.13 — Isolated Direct Calling, Unlimited Voice Standby & Hybrid Dual Wake Engine
             

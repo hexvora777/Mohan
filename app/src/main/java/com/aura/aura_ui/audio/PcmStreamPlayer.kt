@@ -31,7 +31,18 @@ class PcmStreamPlayer {
     @Volatile
     private var audioTrack: AudioTrack? = null
 
+    @Volatile
+    private var writtenFrames: Long = 0L
+
     val isPlaying: Boolean get() = audioTrack != null
+
+    /** Estimated milliseconds still buffered inside AudioTrack ahead of the speaker playback head. */
+    fun remainingPlaybackMs(): Long {
+        val track = audioTrack ?: return 0L
+        val played = runCatching { track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL }.getOrDefault(0L)
+        val remFrames = (writtenFrames - played).coerceAtLeast(0L)
+        return (remFrames * 1000L) / SAMPLE_RATE
+    }
 
     /**
      * Seconds of this turn's audio the user has actually HEARD.
@@ -106,6 +117,7 @@ class PcmStreamPlayer {
                 .build()
 
             audioTrack?.play()
+            writtenFrames = 0L
             if (RecordableVoiceStore.isRecordable) {
                 Log.w(TAG, "recordable-voice mode: playing as USAGE_MEDIA — screen recorders can capture, barge-in degrades")
             }
@@ -139,7 +151,10 @@ class PcmStreamPlayer {
                 return
             }
             when {
-                written > 0 -> offset += written
+                written > 0 -> {
+                    writtenFrames += written / 2L
+                    offset += written
+                }
                 written == AudioTrack.ERROR_INVALID_OPERATION -> {
                     Log.w(TAG, "AudioTrack.write: INVALID_OPERATION — track stopped?")
                     break
@@ -163,6 +178,7 @@ class PcmStreamPlayer {
     fun interrupt() {
         val track = audioTrack ?: return
         audioTrack = null
+        writtenFrames = 0L
         try {
             track.pause()
             track.flush()
@@ -184,6 +200,7 @@ class PcmStreamPlayer {
     fun stop() {
         val track = audioTrack ?: return
         audioTrack = null
+        writtenFrames = 0L
         try {
             track.stop()
             track.flush()

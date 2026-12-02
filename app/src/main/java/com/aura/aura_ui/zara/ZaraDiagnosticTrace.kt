@@ -100,8 +100,25 @@ data class ZaraDiagnosticTrace(
     }
 }
 
+@Serializable
+data class VoiceStateTransitionRecord(
+    val timestampMs: Long = System.currentTimeMillis(),
+    val sessionId: String = "",
+    val turnSeq: Long = 0L,
+    val previousState: String,
+    val currentState: String,
+    val reason: String,
+    val micStatus: String = "",
+    val vadResult: String = "",
+    val echoDetected: Boolean = false,
+    val bargeInDecision: String = "",
+    val responseId: String = "",
+    val ttsStatus: String = "",
+    val unexpectedExit: Boolean = false,
+)
+
 /**
- * Process-wide ring buffer + optional JSONL persistence for [ZaraDiagnosticTrace].
+ * Process-wide ring buffer + optional JSONL persistence for [ZaraDiagnosticTrace] & voice state transitions.
  * Active capture metadata can still be constructed safely; verbose disk writing happens ONLY when
  * [DeveloperModeStore] is enabled so user privacy and storage stay clean.
  */
@@ -109,10 +126,12 @@ object ZaraDiagnosticTracer {
 
     private const val TAG = "ZaraVoiceTrace"
     private const val MAX_RING_ENTRIES = 60
+    private const val MAX_TRANSITION_ENTRIES = 120
 
     private val json = Json { encodeDefaults = true }
     private val lock = Any()
     private val ring = ArrayDeque<ZaraDiagnosticTrace>(MAX_RING_ENTRIES + 4)
+    private val transitions = ArrayDeque<VoiceStateTransitionRecord>(MAX_TRANSITION_ENTRIES + 4)
 
     @Volatile
     private var liveCaptureStatus: String = "idle"
@@ -190,12 +209,49 @@ object ZaraDiagnosticTracer {
         }
     }
 
+    fun recordStateTransition(context: Context?, event: VoiceStateTransitionRecord) {
+        val safeReason = ZaraDiagnosticTrace.scrubText(event.reason)
+        val safe = event.copy(reason = safeReason)
+        synchronized(lock) {
+            transitions.addLast(safe)
+            while (transitions.size > MAX_TRANSITION_ENTRIES) transitions.removeFirst()
+        }
+        val devEnabled = if (context != null) {
+            runCatching {
+                DeveloperModeStore.hydrate(context)
+                DeveloperModeStore.enabled.value
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (devEnabled || safe.unexpectedExit) {
+            Log.w(
+                TAG,
+                "STATE ${safe.previousState} -> ${safe.currentState} reason=${safe.reason} " +
+                    "session=${safe.sessionId.take(8)} turn=${safe.turnSeq} echo=${safe.echoDetected} " +
+                    "bargeIn=${safe.bargeInDecision} tts=${safe.ttsStatus} unexpected=${safe.unexpectedExit}",
+            )
+            if (devEnabled && context != null) {
+                runCatching {
+                    val dir = File(context.filesDir, "agentcore/traces").apply { mkdirs() }
+                    File(dir, "voice-states-${LocalDate.now()}.jsonl")
+                        .appendText(json.encodeToString(safe) + "\n")
+                }
+            }
+        }
+    }
+
+    fun recentTransitions(limit: Int = 40): List<VoiceStateTransitionRecord> = synchronized(lock) {
+        transitions.toList().takeLast(limit)
+    }
+
     fun recent(limit: Int = 20): List<ZaraDiagnosticTrace> = synchronized(lock) {
         ring.toList().takeLast(limit)
     }
 
     fun clearForTest() = synchronized(lock) {
         ring.clear()
+        transitions.clear()
         liveCaptureStatus = "idle"
         liveAudioDurationMs = 0L
         liveAudioFormat = "16kHz_mono_pcm16"

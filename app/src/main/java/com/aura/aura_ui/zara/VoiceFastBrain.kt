@@ -66,11 +66,12 @@ object VoiceFastBrain {
         userRequest: String,
         recentTurns: List<Pair<String, String>> = emptyList(),
     ): SongSuggestion = withContext(Dispatchers.IO) {
-        val tamilPrimary = ZaraConfigStore.isTamilPrimary(context)
+        val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userRequest)
+        val tamilMix = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
         val brain = BrainChat.resolve(context)
         if (brain != null) {
             val prompt = buildString {
-                appendLine(buildVoiceSystemPrompt(tamilPrimary, contextSummary = null))
+                appendLine(ZaraLanguagePolicy.buildConversationalSystemPrompt(replyMode, contextSummary = null))
                 appendLine("TASK: Recommend ONE great Tamil (or matching user request) song that actually fits what the user asked for.")
                 appendLine("Respond in 1-2 short warm spoken sentences, putting the exact song title in double quotes like \"Munbe Vaa\" followed by artist/movie (e.g., \"Munbe Vaa\" by AR Rahman).")
                 if (recentTurns.isNotEmpty()) {
@@ -80,7 +81,7 @@ object VoiceFastBrain {
                 append("User: $userRequest")
             }
             val aiReply = BrainChat.complete(brain, prompt, temperature = 0.7, httpClient = streamClient)
-                ?.let { cleanForSpeech(it, tamilPrimary) }
+                ?.let { cleanForSpeech(it, tamilMix) }
                 ?.takeIf { it.isNotBlank() }
             if (aiReply != null) {
                 val extracted = VoiceSessionContext.extractRecommendedSongTitle(aiReply)
@@ -93,8 +94,8 @@ object VoiceFastBrain {
             }
         }
         // Offline / keyless graceful suggestion
-        val fallbackReply = if (tamilPrimary) {
-            "ஒரு நல்ல Tamil song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
+        val fallbackReply = if (tamilMix) {
+            "ஒரு நல்ல song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
         } else {
             "I'd suggest \"Munbe Vaa\" by AR Rahman — it's a timeless Tamil melody."
         }
@@ -125,8 +126,13 @@ object VoiceFastBrain {
         onChunk: suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit,
     ): String? = withContext(Dispatchers.IO) {
         val brain = BrainChat.resolve(context) ?: return@withContext null
-        val tamilPrimary = ZaraConfigStore.isTamilPrimary(context)
-        val systemPrompt = buildVoiceSystemPrompt(tamilPrimary, contextSummary)
+        val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userText)
+        val tamilPrimary = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
+        val systemPrompt = ZaraLanguagePolicy.buildConversationalSystemPrompt(
+            mode = replyMode,
+            contextSummary = contextSummary,
+            detailedRequested = ZaraLanguagePolicy.isExplanationRequest(userText),
+        )
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
@@ -236,31 +242,12 @@ object VoiceFastBrain {
         return -1
     }
 
-    internal fun cleanForSpeech(text: String, tamilPrimary: Boolean): String {
-        var s = text
-            .replace(Regex("[*#`~>]+"), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        if (tamilPrimary) {
-            s = s.replace(NON_TAMIL_INDIC_REGEX, "").replace(Regex("\\s+"), " ").trim()
-        }
-        return s
-    }
+    internal fun cleanForSpeech(text: String, tamilPrimary: Boolean): String =
+        ZaraLanguagePolicy.cleanForTextAndVoice(text, disallowNonTamilIndic = tamilPrimary)
 
-    private fun buildVoiceSystemPrompt(tamilPrimary: Boolean, contextSummary: String? = null): String = buildString {
-        append("You are ZARA AI, a smart, fast, warm voice assistant created and founded by MOHANRAJ ")
-        append("(Computer Science & Engineering graduate, AI Developer | Independent Creator | Technology Innovator from Pudukkottai, Tamil Nadu, India; ")
-        append("Founder & Lead Architect – ZARA AI; GitHub: @Hexvora777; \"தமிழன் என்ற பெருமை. தொழில்நுட்பத்தில் ஒரு புதிய பயணம்.\").\n")
-        if (tamilPrimary) {
-            append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. ")
-            append("Reply in natural everyday spoken Tamil mixed comfortably with common English words (e.g., 'உங்களுக்கு என்ன help வேணும்?', 'ஒரு நல்ல song suggest பண்றேன்.', 'Music play பண்ணவா?', 'Adhu super idea!'). ")
-            append("AVOID stiff textbook Tamil words like 'ஒலிக்கச் செய்' or 'சேமிப்பகம்', repeated greetings, or unnecessary robotic confirmations. NEVER output Telugu, Malayalam, Kannada, or Hindi/Devanagari characters.\n")
-        } else {
-            append("LANGUAGE RULE: Understand formal Tamil, colloquial spoken Tamil (பேச்சு வழக்கு), English, and Tanglish effortlessly. Reply naturally in concise spoken English or Tamil matching the user.\n")
-        }
-        if (!contextSummary.isNullOrBlank()) {
-            append("ACTIVE CONVERSATION CONTEXT: ").append(contextSummary).append('\n')
-        }
-        append("STYLE: Answer directly and accurately in 1 to 3 short conversational sentences suited for voice playback. If asked whether you understood ('purinjucha?'), confirm warmly referencing what they just said. Do not use markdown, bullet lists, or asterisks.")
-    }
+    private fun buildVoiceSystemPrompt(tamilPrimary: Boolean, contextSummary: String? = null): String =
+        ZaraLanguagePolicy.buildConversationalSystemPrompt(
+            mode = if (tamilPrimary) ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX else ZaraLanguagePolicy.ReplyMode.ENGLISH,
+            contextSummary = contextSummary,
+        )
 }

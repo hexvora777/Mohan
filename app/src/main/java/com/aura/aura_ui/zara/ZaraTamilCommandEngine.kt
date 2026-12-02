@@ -1221,8 +1221,8 @@ object ZaraTamilCommandEngine {
                 }
             "hey zara", "hey", "zara", "ஜாரா", "ஹே ஜாரா" ->
                 if (tamil) "சொல்லுங்க?" else "Yes?"
-            "how are you", "epdi irukka", "eppadi irukka", "epdi irukinga", "எப்படி இருக்க", "எப்படி இருக்கீங்க" ->
-                if (tamil) "நான் super-ஆ இருக்கேன்! உங்களுக்கு என்ன help பண்ணட்டும்?" else "I'm doing great! What can I help you with?"
+            "how are you", "epdi irukka", "eppadi irukka", "epdi irukinga", "eppadi irukkinga", "எப்படி இருக்க", "எப்படி இருக்கீங்க" ->
+                if (tamil) "Hey! நான் super-ஆ இருக்கேன்! நீங்க எப்படி இருக்கீங்க? என்ன help வேணும்?" else "Hey! I'm doing great! What can I help you with?"
             "thanks", "thank you", "nandri", "நன்றி", "ரொம்ப நன்றி" ->
                 if (tamil) "பரவாயில்லை! எப்ப வேணுமோ கூப்பிடுங்க." else "You're welcome! Let me know whenever you need help."
             else -> null
