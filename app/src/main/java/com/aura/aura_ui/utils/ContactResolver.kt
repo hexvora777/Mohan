@@ -72,17 +72,26 @@ object ContactResolver {
                     val number = it.getString(numberIndex) ?: continue
                     val normalized = it.getString(normalizedIndex) ?: number
                     
-                    // Fuzzy match: check if query matches start or is contained in name
-                    val nameLower = name.lowercase()
-                    if (nameLower.startsWith(queryLower) || 
-                        nameLower.contains(queryLower) ||
-                        queryLower in nameLower) {
+                    val nameLower = name.lowercase().trim()
+                    if (nameLower.startsWith(queryLower) || nameLower.contains(queryLower)) {
                         contacts.add(Contact(name, number, normalized))
                         Log.d(TAG, "✅ Found contact: $name → $number")
                     }
                 }
             }
-            
+
+            contacts.sortWith(
+                compareBy<Contact>(
+                    { !it.name.lowercase().trim().equals(queryLower) },
+                    { !it.name.lowercase().trim().startsWith(queryLower) },
+                    {
+                        val tokens = it.name.lowercase().split(Regex("\\s+"))
+                        !tokens.contains(queryLower)
+                    },
+                    { it.name.length },
+                ),
+            )
+
             Log.i(TAG, "🔍 Contact search '$query' found ${contacts.size} matches")
             
         } catch (e: SecurityException) {

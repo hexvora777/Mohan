@@ -140,24 +140,27 @@ class AuraTTSManager(context: Context) {
         val token = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
             com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
         ) {
-            intentionalStopAtMs = System.currentTimeMillis()
-            PiperSpeaker.stop()
-            tts?.stop()
+            preemptPlayback()
         }
 
         intentionalStopAtMs = System.currentTimeMillis()
-        synchronized(callbackLock) {
-            pendingCallbacks.clear()
-            activeUtteranceId = null
-        }
+        preemptPendingCallbacks()
+        PiperSpeaker.stop()
         tts?.stop()
         // PiperSpeaker ships English voices only — skip it when speaking Tamil/Tanglish so Android's
         // ta-IN TTS pronounces Tamil clearly.
         val voice = LocalVoices.byId(voiceId)
-        if (!preferTamilLocale && PiperSpeaker.speak(appContext, safeText, voice, cache, onStart = onStart) {
-                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
-                onCompleteStatus?.invoke(true)
-            }
+        if (!preferTamilLocale && PiperSpeaker.speak(
+                context = appContext,
+                text = safeText,
+                voice = voice,
+                cache = cache,
+                onStart = onStart,
+                onFinished = { completed ->
+                    com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
+                    onCompleteStatus?.invoke(completed)
+                },
+            )
         ) return
         // System TTS starts within a few ms of the request, so "started" is signalled up front.
         onStart()
@@ -213,16 +216,11 @@ class AuraTTSManager(context: Context) {
         }
         if (flush) {
             intentionalStopAtMs = System.currentTimeMillis()
-            synchronized(callbackLock) {
-                pendingCallbacks.clear()
-                activeUtteranceId = null
-            }
+            preemptPendingCallbacks()
             streamToken = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
                 com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
             ) {
-                intentionalStopAtMs = System.currentTimeMillis()
-                PiperSpeaker.stop()
-                tts?.stop()
+                preemptPlayback()
             }
             PiperSpeaker.stop()
             tts?.stop()
@@ -304,6 +302,23 @@ class AuraTTSManager(context: Context) {
         )
     }
 
+    private fun preemptPendingCallbacks() {
+        val stale = synchronized(callbackLock) {
+            activeUtteranceId = null
+            pendingCallbacks.values.toList().also { pendingCallbacks.clear() }
+        }
+        stale.forEach { cb -> runCatching { cb(false) } }
+    }
+
+    private fun preemptPlayback() {
+        intentionalStopAtMs = System.currentTimeMillis()
+        streamToken = 0L
+        synchronized(streamSpoken) { streamSpoken.setLength(0) }
+        preemptPendingCallbacks()
+        PiperSpeaker.stop()
+        tts?.stop()
+    }
+
     /** Stop any ongoing utterance and clear pending callbacks. */
     fun stop() {
         intentionalStopAtMs = System.currentTimeMillis()
@@ -313,10 +328,7 @@ class AuraTTSManager(context: Context) {
             com.aura.aura_ui.zara.ZaraVoiceArbiter.release(tok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
         }
         synchronized(streamSpoken) { streamSpoken.setLength(0) }
-        synchronized(callbackLock) {
-            activeUtteranceId = null
-            pendingCallbacks.clear()
-        }
+        preemptPendingCallbacks()
         PiperSpeaker.stop()
         tts?.stop()
     }

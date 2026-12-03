@@ -289,4 +289,19 @@ class ZaraTamilCommandEngineTest {
             ),
         )
     }
+
+    @Test
+    fun `phase1 - wake strip leaves Sara intact and time query excludes calendar meetings`() {
+        assertEquals("Sara-ku call pannu", ZaraTamilCommandEngine.stripLeadingWakePhrase("Sara-ku call pannu"))
+        assertEquals("Play Zara Zara", ZaraTamilCommandEngine.stripLeadingWakePhrase("Play Zara Zara"))
+        assertNull(ZaraTamilCommandEngine.tryTimeDateReply("what time is my meeting tomorrow", tamil = false))
+    }
+
+    @Test
+    fun `phase1 - disambiguated candidate matches ordinals and cleaned wake tokens`() {
+        val cands = listOf("Amma" to "+919876543210", "Amma" to "+919443007890")
+        val labels = listOf("Amma (3210)", "Amma (7890)")
+        assertEquals(cands[1], ZaraTamilCommandEngine.matchDisambiguatedCandidate("zara second one please", cands, labels))
+        assertEquals(cands[0], ZaraTamilCommandEngine.matchDisambiguatedCandidate("1", cands, labels))
+    }
 }

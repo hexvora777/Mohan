@@ -132,6 +132,7 @@ class StubWakeWordDetector : WakeWordDetector {
     override fun release() {
         stop()
         onWakeWordCallback = null
+        scope.coroutineContext[Job]?.cancel()
         Log.i(TAG, "Stub wake word detector released")
     }
 

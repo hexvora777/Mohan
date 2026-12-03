@@ -67,6 +67,16 @@ object ZaraTamilCommandEngine {
     internal data class CallExecutionResult(
         val replyText: String,
         val didPlaceCall: Boolean = false,
+        val didOpenDialer: Boolean = false,
+        val errorCode: String? = null,
+        val awaitingDisambiguation: Boolean = false,
+    )
+
+    internal data class WhatsAppOpenResult(
+        val replyText: String,
+        val success: Boolean,
+        val openedApp: String? = null,
+        val errorCode: String? = null,
     )
 
     internal sealed interface ContactLookupResult {
@@ -79,6 +89,9 @@ object ZaraTamilCommandEngine {
     @Volatile private var pendingCallCandidates: List<Pair<String, String>> = emptyList()
     @Volatile private var pendingCallSttQuery: String = ""
     @Volatile private var pendingCallExpiresAtMs: Long = 0L
+
+    internal fun hasPendingCall(): Boolean =
+        pendingCallCandidates.isNotEmpty() && System.currentTimeMillis() <= pendingCallExpiresAtMs
 
     /** Strip a leading attention/wake call ("Hey Zara", "Okay Zara", "Zara", "ஜாரா") if followed by a real command. */
     fun stripLeadingWakePhrase(rawText: String): String {
@@ -329,7 +342,9 @@ object ZaraTamilCommandEngine {
             ),
         ) { args, _ ->
             val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
-            SourceResult(toggleFlashlight(app, enabled, ZaraConfigStore.prefersTamil(app)))
+            val reply = toggleFlashlight(app, enabled, ZaraConfigStore.prefersTamil(app))
+            val failed = reply.contains("Could not", ignoreCase = true) || reply.contains("முடியல")
+            SourceResult(reply, isError = failed)
         }
 
         val volumeTool = NativeTool(
@@ -345,7 +360,9 @@ object ZaraTamilCommandEngine {
             ),
         ) { args, _ ->
             val pct = (args["percent"]?.jsonPrimitive?.intOrNull ?: 50).coerceIn(0, 100)
-            SourceResult(setVolumePercent(app, pct, ZaraConfigStore.prefersTamil(app)))
+            val reply = setVolumePercent(app, pct, ZaraConfigStore.prefersTamil(app))
+            val failed = reply.contains("Could not", ignoreCase = true) || reply.contains("முடியல")
+            SourceResult(reply, isError = failed)
         }
 
         val deviceStatusTool = NativeTool(
@@ -407,7 +424,8 @@ object ZaraTamilCommandEngine {
             if (recipient.isBlank()) {
                 SourceResult("Recipient is required.", isError = true)
             } else {
-                SourceResult(openWhatsAppChat(app, recipient, message, ZaraConfigStore.prefersTamil(app)))
+                val res = openWhatsAppChatDetailed(app, recipient, message, ZaraConfigStore.prefersTamil(app))
+                SourceResult(res.replyText, isError = !res.success)
             }
         }
 
@@ -429,8 +447,30 @@ object ZaraTamilCommandEngine {
                 SourceResult("Contact name or number is required.", isError = true)
             } else {
                 val tamil = ZaraConfigStore.prefersTamil(app)
-                val resolved = resolveCallNumberAsync(app, target)
-                SourceResult(placePhoneCall(app, target, resolved, tamil).replyText)
+                when (val lookup = resolveMessagingRecipient(app, target)) {
+                    is ContactLookupResult.ExactUnique -> {
+                        val callRes = placePhoneCall(app, target, lookup.displayName to lookup.number, tamil)
+                        SourceResult(callRes.replyText, isError = callRes.errorCode != null)
+                    }
+                    is ContactLookupResult.MissingPermission -> SourceResult(
+                        if (tamil) "Contacts permission இல்லாததால '$target'-ஐ தேட முடியல."
+                        else "Contacts permission is needed to find '$target'.",
+                        isError = true,
+                    )
+                    is ContactLookupResult.Ambiguous -> {
+                        val names = lookup.candidates.take(4).joinToString(", ") { it.first }
+                        SourceResult(
+                            if (tamil) "பல contacts பொருந்துது: $names. சரியான பெயரை சொல்லுங்க."
+                            else "Multiple contacts matched '$target': $names. Please specify the full name.",
+                            isError = true,
+                        )
+                    }
+                    is ContactLookupResult.NotFound -> SourceResult(
+                        if (tamil) "'$target' என்ற name-ல் contact கிடைக்கல."
+                        else "Could not find a contact matching '$target'.",
+                        isError = true,
+                    )
+                }
             }
         }
 
@@ -489,20 +529,26 @@ object ZaraTamilCommandEngine {
 
     internal fun adjustVolumeFromUtterance(context: Context, lower: String, tamil: Boolean): String? {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
-        val pctMatch = Regex("(\\d{1,3})\\s*%?").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (pctMatch != null && pctMatch in 0..100) {
-            return setVolumePercent(context, pctMatch, tamil)
-        }
         val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val currentPct = (current * 100) / max
+        val pctMatch = Regex("(\\d{1,3})\\s*%?").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val isDeltaUp = lower.containsAny("up", "increase", "raise", "kootu", "ethi", "அதிகம்", "ஏத்து")
+        val isDeltaDown = lower.containsAny("down", "decrease", "lower", "reduce", "kammi", "kurai", "குறை")
+        if (pctMatch != null && pctMatch in 0..100) {
+            return when {
+                isDeltaUp && lower.containsAny("by", "%") && !lower.containsAny("to") ->
+                    setVolumePercent(context, (currentPct + pctMatch).coerceAtMost(100), tamil)
+                isDeltaDown && lower.containsAny("by", "%") && !lower.containsAny("to") ->
+                    setVolumePercent(context, (currentPct - pctMatch).coerceAtLeast(0), tamil)
+                else -> setVolumePercent(context, pctMatch, tamil)
+            }
+        }
         return when {
             lower.containsAny("mute", "silent", "zero", "ம்யூட்") -> setVolumePercent(context, 0, tamil)
             lower.containsAny("full", "max", "100", "முழு") -> setVolumePercent(context, 100, tamil)
-            lower.containsAny("up", "increase", "high", "kootu", "ethi", "அதிகம்", "ஏத்து") ->
-                setVolumePercent(context, (currentPct + 20).coerceAtMost(100), tamil)
-            lower.containsAny("down", "decrease", "low", "kammi", "kurai", "குறை") ->
-                setVolumePercent(context, (currentPct - 20).coerceAtLeast(0), tamil)
+            isDeltaUp -> setVolumePercent(context, (currentPct + 20).coerceAtMost(100), tamil)
+            isDeltaDown -> setVolumePercent(context, (currentPct - 20).coerceAtLeast(0), tamil)
             else -> null
         }
     }
@@ -606,7 +652,10 @@ object ZaraTamilCommandEngine {
         val trimmed = lower.replace(Regex("[.!?,\\s]+"), " ").trim()
         if (isCancelWord(trimmed)) {
             clearPendingCall()
-            return CallExecutionResult(if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.")
+            return CallExecutionResult(
+                replyText = if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.",
+                errorCode = "call_cancelled",
+            )
         }
         val labels = buildDisambiguatedOptionLabels(candidates)
         val chosen = matchDisambiguatedCandidate(trimmed, candidates, labels)
@@ -654,11 +703,12 @@ object ZaraTamilCommandEngine {
         val variants = extractCallTargetVariants(clean)
         val contacts = loadContacts(context) ?: return PreparedCallStep.Done(
             CallExecutionResult(
-                if (tamil) {
+                replyText = if (tamil) {
                     "Contacts permission இல்லாததால call பண்ண முடியல. Settings → Permissions-ல் Contacts permission allow பண்ணுங்க."
                 } else {
                     "Contacts permission is needed to find contacts. Please enable it in Settings → Permissions Health."
                 },
+                errorCode = "missing_contacts_permission",
             ),
         )
 
@@ -725,22 +775,78 @@ object ZaraTamilCommandEngine {
         tamil: Boolean,
         onBeforeCall: (() -> Unit)? = null,
     ): CallExecutionResult {
-        val queryText = phoneNumber?.takeIf { it.isNotBlank() }
-            ?: contactName?.takeIf { it.isNotBlank() }
-            ?: rawClause
+        // Explicit digits (including short emergency/service codes like 100/108/112 when explicitly provided)
+        val explicitDigits = phoneNumber?.trim()?.takeIf { it.isNotBlank() }
+            ?: extractPhoneNumberFromUtterance(rawClause, minDigits = 3)
+        if (explicitDigits != null) {
+            clearPendingCall()
+            return placePhoneCall(context, explicitDigits, explicitDigits to explicitDigits, tamil, onBeforeCall)
+        }
+
+        // If NLU/clarification already extracted a contact name ("Mohan", "Monisha sis"),
+        // resolve & disambiguate directly without requiring a call verb in rawClause (fixes clarification "Mohan").
+        val cleanName = contactName?.trim()?.takeIf { it.length >= 2 }
+        if (cleanName != null) {
+            val variants = extractCallTargetVariants(cleanName).ifEmpty { listOf(cleanName) }
+            val contacts = loadContacts(context)
+            if (contacts != null) {
+                val lookup = matchContactsFromVariantsAndSentence(cleanName, variants, contacts)
+                val step = when (lookup) {
+                    is ContactLookupResult.ExactUnique ->
+                        PreparedCallStep.Done(placePhoneCall(context, lookup.displayName, lookup.displayName to lookup.number, tamil, onBeforeCall))
+                    is ContactLookupResult.Ambiguous ->
+                        PreparedCallStep.NeedDisambiguation(cleanName, lookup.candidates.take(4))
+                    ContactLookupResult.MissingPermission -> PreparedCallStep.Done(
+                        CallExecutionResult(
+                            if (tamil) "Contacts permission இல்லாததால் '$cleanName'-ஐ தேட முடியல. Settings → Permissions-ல் Contacts allow பண்ணுங்க."
+                            else "Contacts permission is needed to find $cleanName. Please enable it in Settings → Permissions Health.",
+                            errorCode = "missing_contacts_permission",
+                        ),
+                    )
+                    ContactLookupResult.NotFound -> {
+                        // Also try learned STT aliases from Room ContactResolver before failing
+                        val aliasHit = resolveViaBridgeAlias(context, variants.last())
+                        when (aliasHit) {
+                            is ContactLookupResult.ExactUnique ->
+                                PreparedCallStep.Done(placePhoneCall(context, aliasHit.displayName, aliasHit.displayName to aliasHit.number, tamil, onBeforeCall))
+                            is ContactLookupResult.Ambiguous ->
+                                PreparedCallStep.NeedDisambiguation(cleanName, aliasHit.candidates.take(4))
+                            else -> PreparedCallStep.Done(
+                                CallExecutionResult(
+                                    if (tamil) "'$cleanName' என்ற name-ல் contact கிடைக்கல. சரியான name அல்லது number சொல்லுங்க."
+                                    else "I couldn't find a contact named '$cleanName'. Please tell me the exact name or phone number.",
+                                    errorCode = "contact_not_found",
+                                ),
+                            )
+                        }
+                    }
+                }
+                return resolvePreparedCallStepSuspending(context, step, tamil, onBeforeCall)
+            } else {
+                return CallExecutionResult(
+                    if (tamil) {
+                        "Contacts permission இல்லாததால call பண்ண முடியல. Settings → Permissions-ல் Contacts permission allow பண்ணுங்க."
+                    } else {
+                        "Contacts permission is needed to find contacts. Please enable it in Settings → Permissions Health."
+                    },
+                    errorCode = "missing_contacts_permission",
+                )
+            }
+        }
+
         return tryQuickCallSuspending(
             context = context,
-            clean = queryText,
-            lower = queryText.lowercase(Locale.ROOT),
+            clean = rawClause,
+            lower = rawClause.lowercase(Locale.ROOT),
             tamil = tamil,
             onBeforeCall = onBeforeCall,
         ) ?: prepareQuickCallStep(context, rawClause, rawClause.lowercase(Locale.ROOT), tamil, onBeforeCall).let { step ->
             when (step) {
-                is PreparedCallStep.Done -> step.result
-                is PreparedCallStep.NeedDisambiguation -> CallExecutionResult(queueTextPendingDisambiguation(step.queryLabel, step.candidates, tamil))
                 null -> CallExecutionResult(
                     if (tamil) "யாருக்கு அல்லது எந்த number-க்கு call பண்ணணும்னு சொல்லுங்க." else "Who would you like to call?",
+                    errorCode = "missing_call_target",
                 )
+                else -> resolvePreparedCallStepSuspending(context, step, tamil, onBeforeCall)
             }
         }
     }
@@ -752,39 +858,44 @@ object ZaraTamilCommandEngine {
         tamil: Boolean,
         onBeforeCall: (() -> Unit)?,
     ): CallExecutionResult? {
-        return when (val step = prepareQuickCallStep(context, clean, lower, tamil, onBeforeCall)) {
-            null -> null
+        val step = prepareQuickCallStep(context, clean, lower, tamil, onBeforeCall) ?: return null
+        return resolvePreparedCallStepSuspending(context, step, tamil, onBeforeCall)
+    }
+
+    private suspend fun resolvePreparedCallStepSuspending(
+        context: Context,
+        step: PreparedCallStep,
+        tamil: Boolean,
+        onBeforeCall: (() -> Unit)?,
+    ): CallExecutionResult {
+        return when (step) {
             is PreparedCallStep.Done -> step.result
             is PreparedCallStep.NeedDisambiguation -> {
                 val list = step.candidates
                 val optionLabels = buildDisambiguatedOptionLabels(list)
-                val cancelLabel = if (tamil) "Cancel" else "Cancel"
+                val cancelLabel = "Cancel"
                 val question: String
                 val options: List<String>
                 if (list.size == 1) {
                     val only = list[0].first
-                    question = if (tamil) {
-                        "'$only'-க்கு call பண்ணட்டுமா?"
-                    } else {
-                        "Call $only?"
-                    }
+                    question = if (tamil) "'$only'-க்கு call பண்ணட்டுமா?" else "Call $only?"
                     options = listOf(optionLabels[0], cancelLabel)
                 } else {
-                    question = if (tamil) {
-                        "ஒன்றுக்கும் மேற்பட்ட contacts இருக்கு. யாருக்கு call பண்ணணும்?"
-                    } else {
-                        "Multiple contacts found. Who should I call?"
-                    }
+                    question = if (tamil) "ஒன்றுக்கும் மேற்பட்ட contacts இருக்கு. யாருக்கு call பண்ணணும்?" else "Multiple contacts found. Who should I call?"
                     options = optionLabels
                 }
 
                 when (val ans = AskUserBroker.shared.ask(question, options, timeoutMs = 45_000L)) {
                     is AskUserAnswer.Answered -> {
                         val trimmed = ans.text.trim()
-                        if (isCancelWord(trimmed.lowercase(Locale.ROOT))) {
-                            CallExecutionResult(if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.")
+                        val cleaned = stripLeadingWakePhrase(trimmed).ifBlank { trimmed }
+                        if (isCancelWord(cleaned.lowercase(Locale.ROOT))) {
+                            CallExecutionResult(
+                                if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.",
+                                errorCode = "call_cancelled",
+                            )
                         } else {
-                            val chosen = matchDisambiguatedCandidate(trimmed.lowercase(Locale.ROOT), list, optionLabels)
+                            val chosen = matchDisambiguatedCandidate(cleaned.lowercase(Locale.ROOT), list, optionLabels)
                             if (chosen != null) {
                                 if (step.queryLabel.isNotBlank()) {
                                     AppContactsBridge.recordDisambiguationChoice(context, step.queryLabel, chosen.first, chosen.second)
@@ -793,21 +904,24 @@ object ZaraTamilCommandEngine {
                                 placePhoneCall(context, chosen.first, chosen, tamil, onBeforeCall)
                             } else {
                                 CallExecutionResult(
-                                    if (tamil) {
-                                        "'$trimmed' புரியல. Call cancel பண்ணிட்டேன்."
-                                    } else {
-                                        "Cancelled call — '$trimmed' didn't match those contacts."
-                                    },
+                                    if (tamil) "'$cleaned' புரியல. Call cancel பண்ணிட்டேன்." else "Cancelled call — '$cleaned' didn't match those contacts.",
+                                    errorCode = "disambiguation_mismatch",
                                 )
                             }
                         }
                     }
-                    AskUserAnswer.Dismissed, AskUserAnswer.Timeout -> {
-                        CallExecutionResult(if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.")
-                    }
-                    AskUserAnswer.Busy -> {
-                        CallExecutionResult(queueTextPendingDisambiguation(step.queryLabel, list, tamil))
-                    }
+                    AskUserAnswer.Dismissed -> CallExecutionResult(
+                        if (tamil) "சரி, call cancel பண்ணிட்டேன்." else "Okay, call cancelled.",
+                        errorCode = "call_cancelled",
+                    )
+                    AskUserAnswer.Timeout -> CallExecutionResult(
+                        if (tamil) "நேரம் முடிஞ்சது, call cancel பண்ணிட்டேன்." else "Timed out waiting for contact selection, so I cancelled the call.",
+                        errorCode = "call_timeout",
+                    )
+                    AskUserAnswer.Busy -> CallExecutionResult(
+                        replyText = queueTextPendingDisambiguation(step.queryLabel, list, tamil),
+                        awaitingDisambiguation = true,
+                    )
                 }
             }
         }
@@ -862,12 +976,17 @@ object ZaraTamilCommandEngine {
         optionLabels: List<String>,
     ): Pair<String, String>? {
         if (candidates.isEmpty() || lowerTrimmed.isBlank()) return null
+        val cleaned = stripLeadingWakePhrase(lowerTrimmed)
+            .replace(Regex("^(?:option|number|no\\.?|select|pick|call)\\s+"), "")
+            .replace(Regex("\\s+(?:one|please|pls|pannu|panna|pannunga)$"), "")
+            .trim()
+            .ifBlank { lowerTrimmed }
 
-        val exactIdx = optionLabels.indexOfFirst { it.equals(lowerTrimmed, ignoreCase = true) }
+        val exactIdx = optionLabels.indexOfFirst { it.equals(cleaned, ignoreCase = true) || it.equals(lowerTrimmed, ignoreCase = true) }
         if (exactIdx in candidates.indices) return candidates[exactIdx]
 
-        if (candidates.size == 1 && lowerTrimmed in setOf(
-                "yes", "yeah", "ok", "okay", "confirm", "call", "seri", "aama", "aamam",
+        if (candidates.size == 1 && cleaned in setOf(
+                "yes", "yeah", "yep", "sure", "go ahead", "ok", "okay", "confirm", "call", "seri", "aama", "aamam",
                 "pannu", "panna", "pannunga", "ஆம்", "ஆமா", "சரி", "பண்ணு", "பண்ணுங்க", "ஓகே",
             )
         ) {
@@ -875,15 +994,15 @@ object ZaraTamilCommandEngine {
         }
 
         val ordinalIdx = when {
-            lowerTrimmed in setOf("1", "first", "one", "onnu", "முதல்", "ஒன்னு", "ஒன்று", "ஃபர்ஸ்ட்") -> 0
-            lowerTrimmed in setOf("2", "second", "two", "rendu", "ரெண்டு", "இரண்டு", "ரெண்டாவது") -> 1
-            lowerTrimmed in setOf("3", "third", "three", "moonu", "மூணு", "மூன்று", "மூன்றாவது") -> 2
-            lowerTrimmed in setOf("4", "fourth", "four", "naalu", "நாலு", "நான்கு", "நான்காவது") -> 3
+            cleaned in setOf("1", "1st", "first", "one", "onnu", "முதல்", "ஒன்னு", "ஒன்று", "ஃபர்ஸ்ட்") -> 0
+            cleaned in setOf("2", "2nd", "second", "two", "rendu", "ரெண்டு", "இரண்டு", "ரெண்டாவது") -> 1
+            cleaned in setOf("3", "3rd", "third", "three", "moonu", "மூணு", "மூன்று", "மூன்றாவது") -> 2
+            cleaned in setOf("4", "4th", "fourth", "four", "naalu", "நாலு", "நான்கு", "நான்காவது") -> 3
             else -> -1
         }
         if (ordinalIdx in candidates.indices) return candidates[ordinalIdx]
 
-        val queryDigits = lowerTrimmed.filter(Char::isDigit)
+        val queryDigits = cleaned.filter(Char::isDigit)
         if (queryDigits.length >= 4) {
             val byDigits = candidates.filter { (_, num) ->
                 num.filter(Char::isDigit).endsWith(queryDigits)
@@ -892,32 +1011,60 @@ object ZaraTamilCommandEngine {
         }
 
         val byName = candidates.filter { (name, _) ->
-            name.lowercase(Locale.ROOT).contains(lowerTrimmed) ||
-                lowerTrimmed.contains(name.lowercase(Locale.ROOT))
+            name.lowercase(Locale.ROOT).contains(cleaned) ||
+                cleaned.contains(name.lowercase(Locale.ROOT))
         }
         if (byName.size == 1) return byName[0]
 
         return null
     }
 
-    private suspend fun resolveCallNumberAsync(context: Context, rawTarget: String): Pair<String, String>? {
-        extractPhoneNumberFromUtterance(rawTarget)?.let { return it to it }
-        val variants = extractCallTargetVariants(rawTarget).ifEmpty { listOf(rawTarget.trim()) }
-        val contacts = loadContacts(context)
-        if (contacts != null) {
-            when (val lookup = matchContactsFromVariantsAndSentence(rawTarget, variants, contacts)) {
-                is ContactLookupResult.ExactUnique -> return lookup.displayName to lookup.number
-                is ContactLookupResult.Ambiguous -> if (lookup.candidates.size == 1) return lookup.candidates[0]
-                else -> Unit
-            }
-        }
-        val query = variants.last()
+    private suspend fun resolveViaBridgeAlias(context: Context, query: String): ContactLookupResult {
+        if (query.isBlank()) return ContactLookupResult.NotFound
         return runCatching {
             withContext(Dispatchers.IO) {
-                val res = com.aura.aura_ui.mcp.bridge.AppContactsBridge(context).resolveContact(query)
-                if (res.candidates.size == 1) res.candidates[0].let { it.displayName to it.phoneNumber } else null
+                val res = AppContactsBridge(context).resolveContact(query)
+                when (res.status) {
+                    com.aura.mcp.bridge.ContactResolution.STATUS_PERMISSION_DENIED -> ContactLookupResult.MissingPermission
+                    com.aura.mcp.bridge.ContactResolution.STATUS_AUTO -> {
+                        val c = res.candidates.firstOrNull()
+                        if (c != null) ContactLookupResult.ExactUnique(c.displayName, c.phoneNumber) else ContactLookupResult.NotFound
+                    }
+                    com.aura.mcp.bridge.ContactResolution.STATUS_DISAMBIGUATE -> {
+                        if (res.candidates.size == 1) {
+                            ContactLookupResult.ExactUnique(res.candidates[0].displayName, res.candidates[0].phoneNumber)
+                        } else if (res.candidates.isNotEmpty()) {
+                            ContactLookupResult.Ambiguous(res.candidates.map { it.displayName to it.phoneNumber })
+                        } else {
+                            ContactLookupResult.NotFound
+                        }
+                    }
+                    else -> ContactLookupResult.NotFound
+                }
             }
-        }.getOrNull()
+        }.getOrDefault(ContactLookupResult.NotFound)
+    }
+
+    /**
+     * Unified contact lookup for messaging (WhatsApp / SMS) and calling:
+     * preserves exact matches, strips relation honorifics (`"Monisha sis"` -> `"Monisha"`),
+     * scans whole sentences if needed, checks learned STT aliases, and distinguishes MissingPermission / Ambiguous.
+     */
+    internal suspend fun resolveMessagingRecipient(
+        context: Context,
+        rawRecipient: String,
+        rawSentence: String = rawRecipient,
+    ): ContactLookupResult {
+        extractPhoneNumberFromUtterance(rawRecipient, minDigits = 7)?.let {
+            return ContactLookupResult.ExactUnique(rawRecipient.trim(), it)
+        }
+        val contacts = loadContacts(context) ?: return ContactLookupResult.MissingPermission
+        val variants = extractCallTargetVariants(rawRecipient).ifEmpty { listOf(rawRecipient.trim()) }
+        val direct = matchContactsFromVariantsAndSentence(rawSentence, variants, contacts)
+        if (direct is ContactLookupResult.ExactUnique || direct is ContactLookupResult.Ambiguous) {
+            return direct
+        }
+        return resolveViaBridgeAlias(context, variants.last())
     }
 
     internal fun normalizeDialableNumber(raw: String): String {
@@ -941,6 +1088,7 @@ object ZaraTamilCommandEngine {
                 } else {
                     "Could not find a contact matching '$query'."
                 },
+                errorCode = "contact_not_found",
             )
         }
         val (displayLabel, rawNumber) = resolved
@@ -952,14 +1100,14 @@ object ZaraTamilCommandEngine {
                 } else {
                     "Could not find a phone number for '$displayLabel'."
                 },
+                errorCode = "missing_phone_number",
             )
         }
         val telUri = Uri.fromParts("tel", cleanNumber, null)
         val canCallDirect = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
             PackageManager.PERMISSION_GRANTED
 
-        // Minimize Zara's overlay BEFORE launching the foreground call trampoline so Android's
-        // Phone / Dual-SIM chooser UI renders cleanly in front without BAL suppression.
+        // Minimize Zara's overlay BEFORE launching dialer/call UI cleanly without BAL suppression.
         onBeforeCall?.let { runCatching { it() } }
 
         val launchedViaTrampoline = CallLauncherActivity.launch(context, cleanNumber, directCall = canCallDirect)
@@ -1018,6 +1166,8 @@ object ZaraTamilCommandEngine {
             },
             // Only dialer pre-fill happened when CALL_PHONE isn't granted — never report didPlaceCall = true
             didPlaceCall = false,
+            didOpenDialer = dialed,
+            errorCode = if (dialed) null else "call_launch_failed",
         )
     }
 
@@ -1031,26 +1181,78 @@ object ZaraTamilCommandEngine {
             localeCountry.equals("IN", ignoreCase = true)
     }
 
-    internal fun openWhatsAppChat(context: Context, recipient: String, message: String, tamil: Boolean): String {
-        val rawDigitsIn = recipient.filter { it.isDigit() }
-        val rawNumber = if (rawDigitsIn.length >= 7) {
-            recipient.trim()
-        } else {
-            resolveContactNumber(context, recipient)?.second?.trim().orEmpty()
+    internal fun openWhatsAppChat(context: Context, recipient: String, message: String, tamil: Boolean): String =
+        kotlinx.coroutines.runBlocking {
+            openWhatsAppChatDetailed(context, recipient, message, tamil).replyText
+        }
+
+    internal suspend fun openWhatsAppChatDetailed(
+        context: Context,
+        recipient: String,
+        message: String,
+        tamil: Boolean,
+        resolvedPhoneOverride: String? = null,
+    ): WhatsAppOpenResult {
+        val directDigits = recipient.filter { it.isDigit() }
+        var resolvedLabel = recipient.trim()
+        val rawNumber = when {
+            !resolvedPhoneOverride.isNullOrBlank() -> resolvedPhoneOverride.trim()
+            directDigits.length >= 7 -> recipient.trim()
+            else -> when (val lookup = resolveMessagingRecipient(context, recipient, recipient)) {
+                is ContactLookupResult.ExactUnique -> {
+                    resolvedLabel = lookup.displayName
+                    lookup.number
+                }
+                is ContactLookupResult.MissingPermission -> {
+                    return WhatsAppOpenResult(
+                        replyText = if (tamil) {
+                            "Contacts permission இல்லாததால '$recipient' number எடுக்க முடியல. Settings → Permissions-ல் Contacts permission allow பண்ணுங்க."
+                        } else {
+                            "Contacts permission is needed to find $recipient's number. Please allow Contacts access in Settings → Permissions."
+                        },
+                        success = false,
+                        errorCode = "missing_contacts_permission",
+                    )
+                }
+                is ContactLookupResult.Ambiguous -> {
+                    val names = lookup.candidates.take(4).joinToString(", ") { it.first }
+                    return WhatsAppOpenResult(
+                        replyText = if (tamil) {
+                            "'$recipient' பெயர்ல பல contacts இருக்கு ($names). யாருக்கு message அனுப்பணும்னு முழு பெயரை சொல்லுங்க."
+                        } else {
+                            "Multiple contacts match '$recipient' ($names). Which one should I message on WhatsApp?"
+                        },
+                        success = false,
+                        errorCode = "ambiguous_contact",
+                    )
+                }
+                ContactLookupResult.NotFound -> ""
+            }
         }
         val rawDigits = rawNumber.filter { it.isDigit() }
         val hasExplicitIntlPrefix = rawNumber.startsWith("+") || rawNumber.startsWith("00")
+        val normalizedLocalDigits = if (!hasExplicitIntlPrefix && rawDigits.length == 11 && rawDigits.startsWith("0")) {
+            rawDigits.drop(1)
+        } else {
+            rawDigits
+        }
         val cleanPhone = when {
             hasExplicitIntlPrefix -> rawDigits.removePrefix("00")
-            rawDigits.length == 10 && rawDigits.firstOrNull() in '6'..'9' && isIndiaTelephonyLocale(context) -> "91$rawDigits"
+            normalizedLocalDigits.length == 10 &&
+                normalizedLocalDigits.firstOrNull() in '6'..'9' &&
+                isIndiaTelephonyLocale(context) -> "91$normalizedLocalDigits"
             else -> rawDigits
         }
-        if (cleanPhone.isBlank() && rawDigitsIn.length < 7 && message.isBlank()) {
-            return if (tamil) {
-                "'$recipient' contact கிடைக்கல, மேலும் என்ன message அனுப்பணும்னு சொல்லுங்க."
-            } else {
-                "I couldn't find '$recipient' in your contacts. Please share their name or number and the message."
-            }
+        if (cleanPhone.isBlank() && directDigits.length < 7 && message.isBlank()) {
+            return WhatsAppOpenResult(
+                replyText = if (tamil) {
+                    "'$recipient' contact கிடைக்கல, மேலும் என்ன message அனுப்பணும்னு சொல்லுங்க."
+                } else {
+                    "I couldn't find '$recipient' in your contacts. Please share their name or number and the message."
+                },
+                success = false,
+                errorCode = "contact_not_found",
+            )
         }
         val url = if (cleanPhone.isNotBlank()) {
             "https://api.whatsapp.com/send?phone=$cleanPhone" +
@@ -1066,12 +1268,33 @@ object ZaraTamilCommandEngine {
             runCatching { context.startActivityAsAura(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
         return if (ok) {
             if (cleanPhone.isNotBlank()) {
-                if (tamil) "$recipient-க்கு WhatsApp-ல message pre-fill பண்ணி open பண்ணிட்டேன். Send tap பண்ணுங்க." else "Opened pre-filled WhatsApp chat for $recipient. Tap Send to confirm."
+                WhatsAppOpenResult(
+                    replyText = if (tamil) {
+                        "$resolvedLabel-க்கு WhatsApp-ல message pre-fill பண்ணி open பண்ணிட்டேன். Send tap பண்ணுங்க."
+                    } else {
+                        "Opened pre-filled WhatsApp chat for $resolvedLabel. Tap Send to confirm."
+                    },
+                    success = true,
+                    openedApp = "WhatsApp",
+                )
             } else {
-                if (tamil) "'$recipient' number contacts-ல கிடைக்கல. Message pre-fill பண்ணி WhatsApp chooser open பண்ணிருக்கேன்." else "I couldn't find a saved number for '$recipient', so I opened WhatsApp with your message pre-filled for you to pick the contact."
+                WhatsAppOpenResult(
+                    replyText = if (tamil) {
+                        "'$recipient' number contacts-ல கிடைக்கல. Message pre-fill பண்ணி WhatsApp chooser open பண்ணிருக்கேன்."
+                    } else {
+                        "I couldn't find a saved number for '$recipient', so I opened WhatsApp with your message pre-filled for you to pick the contact."
+                    },
+                    success = false,
+                    openedApp = "WhatsApp",
+                    errorCode = "whatsapp_recipient_not_found",
+                )
             }
         } else {
-            if (tamil) "WhatsApp open பண்ண முடியல." else "Could not open WhatsApp."
+            WhatsAppOpenResult(
+                replyText = if (tamil) "WhatsApp open பண்ண முடியல." else "Could not open WhatsApp.",
+                success = false,
+                errorCode = "whatsapp_launch_failed",
+            )
         }
     }
 
@@ -1099,7 +1322,7 @@ object ZaraTamilCommandEngine {
         if (requireKeyword && !lower.containsAny("alarm", "அலாரம்")) return null
         if (lower.containsAny("cancel", "delete", "off", "நிறுத்து", "ரத்து")) return null
 
-        val p = Pattern.compile("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|manikku|mani|மணிக்கு|மணி)?")
+        val p = Pattern.compile("(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|manikku|mani|மணிக்கு|மணி)?")
         val m = p.matcher(lower)
         if (!m.find()) return null
         var hour = m.group(1)?.toIntOrNull() ?: return null
@@ -1169,6 +1392,11 @@ object ZaraTamilCommandEngine {
         if (stripped.containsAny("torch", "flashlight", "wifi", "wi-fi", "bluetooth", "alarm", "call", "youtube", "whatsapp")) {
             return false
         }
+        val isExplanatoryQuestion = stripped.containsAny(
+            "why", "what", "how", "when", "explain", "exist", "meaning", "mean",
+            "என்ன", "ஏன்", "எப்படி",
+        ) && !stripped.containsAny("enter standby", "go to standby", "standby mode ku po", "standby mode-க்கு போ")
+        if (isExplanatoryQuestion) return false
         if (stripped.containsAny("standby", "stand by", "ஸ்டாண்ட்பை")) return true
         return stripped in setOf(
             "sleep", "go to sleep", "sleep mode", "sleep ku po",
@@ -1222,7 +1450,7 @@ object ZaraTamilCommandEngine {
         val asksTime = lower.containsAny(
             "what time", "current time", "time now", "ippo time", "time enna", "mani enna",
             "என்ன மணி", "மணி என்ன", "நேரம் என்ன", "இப்போ நேரம்",
-        ) && !lower.containsAny("alarm", "timer", "reminder", "அலாரம்")
+        ) && !lower.containsAny("alarm", "timer", "reminder", "meeting", "schedule", "calendar", "event", "அலாரம்", "மீட்டிங்")
         if (asksTime) {
             val now = LocalTime.now()
             val formatted = now.format(DateTimeFormatter.ofPattern("h:mm a", Locale.US))
@@ -1249,8 +1477,9 @@ object ZaraTamilCommandEngine {
         return null
     }
 
+    // Strip leading wake words (`"ZARA ..."`, `"Okay Zara, ..."`, `"Hey AURA, ..."`), while protecting names like `"Sara-ku ..."`.
     private val LEADING_WAKE_PREFIX_REGEX = Regex(
-        pattern = "^(?:hey|ey|ஹே|ஏய்|ஏ)\\s*[,.-]*\\s*(?:zara|zahra|jara|sara|sarah|ஜாரா|ஜரா|சாரா)(?:\\s*[,:.!?-]+|\\s+|\$)",
+        pattern = "^(?:(?:hey|hi|ey|ok|okay|ஹே|ஏய்|ஏ|ஓகே)\\s*[,.-]*\\s*(?:zara|zahra|zaara|zora|jara|sara|sarah|aura|ஜாரா|ஜரா|சாரா|ஆரா)|(?:zara|zahra|zaara|aura|ஜாரா|ஜரா|ஆரா))(?!\\s*-?(?:ku|kku|ukku|kitta|க்கு|கிட்ட)\\b)(?:\\s*[,:.!?-]+\\s*|\\s+(?=.+)|\$)",
         options = setOf(RegexOption.IGNORE_CASE),
     )
 
@@ -1260,7 +1489,7 @@ object ZaraTamilCommandEngine {
         tamil: Boolean,
         isActiveConversation: Boolean = false,
     ): String? {
-        val trimmed = lower.replace(Regex("[.!?,\\s]+"), " ").trim()
+        val trimmed = lower.replace(Regex("[.!?:,\\-\\s]+"), " ").trim()
         return when (trimmed) {
             "hi", "hello", "vanakkam", "வணக்கம்", "ஹாய்", "ஹலோ" ->
                 if (isActiveConversation) {
@@ -1268,7 +1497,7 @@ object ZaraTamilCommandEngine {
                 } else {
                     if (tamil) "வணக்கம்! நான் Zara. சொல்லுங்க, என்ன help பண்ணட்டும்?" else "Hello! I'm Zara AI. How can I help you?"
                 }
-            "hey zara", "hey", "zara", "ஜாரா", "ஹே ஜாரா" ->
+            "hey zara", "hi zara", "ok zara", "okay zara", "hey aura", "aura", "hey", "zara", "ஜாரா", "ஹே ஜாரா" ->
                 if (tamil) "சொல்லுங்க?" else "Yes?"
             "how are you", "epdi irukka", "eppadi irukka", "epdi irukinga", "eppadi irukkinga", "எப்படி இருக்க", "எப்படி இருக்கீங்க" ->
                 if (tamil) "Hey! நான் super-ஆ இருக்கேன்! நீங்க எப்படி இருக்கீங்க? என்ன help வேணும்?" else "Hey! I'm doing great! What can I help you with?"
@@ -1458,16 +1687,17 @@ object ZaraTamilCommandEngine {
         "nine" to '9', "onbathu" to '9', "ஒன்பது" to '9',
     )
 
-    internal fun extractPhoneNumberFromUtterance(clean: String): String? {
-        val digitMatches = Regex("\\+?\\d[\\d\\s\\-()]{5,20}\\d").findAll(clean)
+    internal fun extractPhoneNumberFromUtterance(clean: String, minDigits: Int = 7): String? {
+        val minBound = minDigits.coerceAtLeast(3)
+        val digitMatches = Regex("\\+?\\d[\\d\\s\\-()]{${(minBound - 2).coerceAtLeast(1)},20}\\d").findAll(clean)
             .map { normalizeDialableNumber(it.value) }
-            .filter { it.count(Char::isDigit) in 7..15 }
+            .filter { it.count(Char::isDigit) in minBound..15 }
             .toList()
         if (digitMatches.isNotEmpty()) {
             return digitMatches.maxByOrNull { it.count(Char::isDigit) }
         }
         val compact = clean.filter { it.isDigit() || it == '+' }
-        if (compact.count(Char::isDigit) in 7..15) return compact
+        if (compact.count(Char::isDigit) in minBound..15) return compact
 
         // Spoken digit word parser (e.g., "nine eight seven six double five four three two one")
         val tokens = clean.lowercase(Locale.ROOT)
@@ -1503,7 +1733,7 @@ object ZaraTamilCommandEngine {
             i++
         }
         if (curr.length > best.length) best = curr.toString()
-        return best.takeIf { it.length in 7..15 }
+        return best.takeIf { it.length in minBound..15 }
     }
 
     private val TAMIL_CONTACT_ALIASES = mapOf(
@@ -1523,7 +1753,15 @@ object ZaraTamilCommandEngine {
     )
 
     private val CALL_FILLER_TOKENS_EN = Regex(
-        "(?i)\\b(?:hey\\s+zara|zara|call|cal|kal|kaal|dial|phone|fone|ring|number|num|no|nambar|nambarku|particular|perticular|name|saved|contact|contacts|mobile|cell|sim|pannu|panna|pannunga|panra|panren|panunga|panu|panni|pannidu|podu|podunga|podra|solli|solra|solren|sollu|sollunga|sonna|sonnen|kudu|kudunga|sey|seyyunga|pesu|pesanum|pesa|pesalam|please|pls|kindly|intha|indha|antha|andha|ithu|athu|oru|naan|nan|en|ennoda|yennoda|namma|enakku|avan|aval|avanga|avar|ivanga|ippo|ipo|udane|udaney|konjam|seekiram|right|now|today|only|just|da|di|nu|ne|ya|thaan|than|um|to|a|an|the|my|his|her|their|this|that|for|me|from|with|on|of|ku|kku|ukku|vukku|kitta|oda|yoda|kooda|la|laam)\\b",
+        "(?i)\\b(?:hey\\s+zara|okay\\s+zara|ok\\s+zara|hi\\s+zara|hey\\s+aura|zara|aura|hey|hi|ok|okay|" +
+            "can|could|would|will|you|make|give|place|up|again|call|cal|kal|kaal|dial|phone|fone|ring|" +
+            "number|num|no|nambar|nambarku|particular|perticular|name|saved|contact|contacts|mobile|cell|sim|" +
+            "pannu|panna|pannunga|panra|panren|panunga|panu|panni|pannidu|podu|podunga|podra|" +
+            "solli|solra|solren|sollu|sollunga|sonna|sonnen|kudu|kudunga|sey|seyyunga|pesu|pesanum|pesa|pesalam|" +
+            "please|pls|kindly|intha|indha|antha|andha|ithu|athu|oru|naan|nan|en|ennoda|yennoda|namma|enakku|" +
+            "avan|aval|avanga|avar|ivanga|ippo|ipo|udane|udaney|konjam|seekiram|right|now|today|only|just|" +
+            "da|di|nu|ne|ya|thaan|than|um|to|a|an|the|my|his|her|their|this|that|for|me|from|with|on|of|" +
+            "ku|kku|ukku|vukku|kitta|oda|yoda|kooda|la|laam)\\b",
     )
     private val CALL_FILLER_TOKENS_TA_VERB = Regex(
         "அழைக்கவும்|அழை|கூப்பிடு|கூப்டு|பண்ணுங்க|பண்ணு|பண்ணா|பண்ண|பண்றேன்|பண்ற|பண்ணிடு|பண்ணி|போடுங்க|போடு|செய்யுங்க|செய்|கால்|போன்|பேசணும்|பேசு|பேச|நம்பருக்கு|நம்பர்",
@@ -1532,27 +1770,33 @@ object ZaraTamilCommandEngine {
         "(?:^|\\s)(?:இந்த|அந்த|இது|அது|ஒரு|நான்|என்|என்னோட|நம்ம|எனக்கு|அவன்|அவள்|அவங்க|அவர்|சொல்லி|சொல்றேன்|சொல்ற|சொன்னேன்|சொன்ன|இப்போ|உடனே|கொஞ்சம்|பெயர்|பெயரில்|காண்டாக்ட்|மொபைல்|தயவுசெய்து|மட்டும்|வேணும்|வேண்டும்|என்ற|என்று|னு|கூட|தான்|ஓட|யோட|கிட்ட|இருந்து)(?=\\s|$|[,.!?-])",
     )
     private val RELATION_HONORIFIC_TOKENS = Regex(
-        "(?i)(?:\\b(?:sister|sis|akka|thangachi|brother|bro|anna|annan|thambi|sir|madam|mam|ji|avargal)\\b|அக்கா|அண்ணா|அண்ணன்|தம்பி|தங்கை|சார்|மேடம்)",
+        "(?i)(?:\\b(?:sister|sis|akka|thangachi|brother|bro|anna|annan|thambi|sir|madam|mam|ji|garu|avargal)\\b|அக்கா|அண்ணா|அண்ணன்|தம்பி|தங்கை|சார்|மேடம்)",
     )
 
     internal fun extractCallTargetVariants(clean: String): List<String> {
         var candidate = clean
+            .replace(Regex("(?i)\\bcall\\s+back\\b"), " ")
             .replace(CALL_FILLER_TOKENS_EN, " ")
             .replace(CALL_FILLER_TOKENS_TA_VERB, " ")
             .replace(CALL_FILLER_TOKENS_TA_WORD, " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+        val variants = linkedSetOf<String>()
         val dativeU = "\u0BC1\u0B95\u0BCD\u0B95\u0BC1"
         if (candidate.endsWith(dativeU) && candidate.length > dativeU.length + 1 &&
             !candidate.endsWith("வுக்கு")
         ) {
-            // Morphology: e.g. "மோகனுக்கு" -> strip "ுக்கு" (5 chars) and restore virama "்" -> "மோகன்"
-            candidate = candidate.dropLast(dativeU.length) + "\u0BCD"
+            // Morphology: emit BOTH consonant-final virama form ("மோகன்") AND u-final form ("ராமு"/"பாலு")
+            val viramaForm = candidate.dropLast(dativeU.length) + "\u0BCD"
+            val uForm = candidate.dropLast(4) // drop "க்கு", retaining vowel sign "ு"
+            variants.add(viramaForm)
+            variants.add(uForm)
+            candidate = viramaForm
         } else {
             val suffixes = listOf(
                 "-vukku", "vukku", "-ukku", "ukku", "-kku", "kku", "-ku", "ku",
                 "-kitta", "kitta", "-oda", "oda",
-                "விற்கு", "வுக்கு", "ிற்கு", "உக்கு", "இக்கு", "க்கு", "கு", "கிட்ட", "உடன்",
+                "விற்கு", "வுடன்", "வுக்கு", "யுடன்", "ிற்கு", "உக்கு", "இக்கு", "க்கு", "கு", "கிட்ட", "உடன்",
             )
             for (suffix in suffixes) {
                 if (candidate.endsWith(suffix, ignoreCase = true) && candidate.length > suffix.length + 1) {
@@ -1561,14 +1805,23 @@ object ZaraTamilCommandEngine {
                 }
             }
         }
-        val primary = candidate.trim('-', '_', ' ', ',', '.', '!', '?').takeIf { it.length >= 2 } ?: return emptyList()
-        val strippedHonorific = primary
-            .replace(RELATION_HONORIFIC_TOKENS, " ")
-            .replace(Regex("\\s+"), " ")
-            .trim('-', '_', ' ', ',', '.', '!', '?')
-            .takeIf { it.length >= 2 && !it.equals(primary, ignoreCase = true) }
+        val cleanedList = (variants + listOf(candidate))
+            .map { it.trim('-', '_', ' ', ',', '.', '!', '?') }
+            .filter { it.length >= 2 }
+            .distinct()
+        if (cleanedList.isEmpty()) return emptyList()
 
-        return if (strippedHonorific != null) listOf(primary, strippedHonorific) else listOf(primary)
+        val out = linkedSetOf<String>()
+        for (item in cleanedList) {
+            out += item
+            val strippedHonorific = item
+                .replace(RELATION_HONORIFIC_TOKENS, " ")
+                .replace(Regex("\\s+"), " ")
+                .trim('-', '_', ' ', ',', '.', '!', '?')
+                .takeIf { it.length >= 2 && !it.equals(item, ignoreCase = true) }
+            if (strippedHonorific != null) out += strippedHonorific
+        }
+        return out.toList()
     }
 
     internal fun extractCallTargetCandidate(clean: String): String? {
@@ -1798,7 +2051,7 @@ object ZaraTamilCommandEngine {
         if (word.endsWith(dativeU) && word.length > dativeU.length + 1 && !word.endsWith("வுக்கு")) {
             return word.dropLast(dativeU.length) + "\u0BCD"
         }
-        for (suffix in listOf("விற்கு", "வுக்கு", "ிற்கு", "உக்கு", "இக்கு", "க்கு", "கு", "கிட்ட", "உடன்", "-ku", "-kku", "-ukku")) {
+        for (suffix in listOf("விற்கு", "வுடன்", "வுக்கு", "யுடன்", "ிற்கு", "உக்கு", "இக்கு", "க்கு", "கு", "கிட்ட", "உடன்", "-ku", "-kku", "-ukku")) {
             if (word.endsWith(suffix, ignoreCase = true) && word.length > suffix.length + 1) {
                 return word.substring(0, word.length - suffix.length)
             }
@@ -1945,5 +2198,11 @@ object ZaraTamilCommandEngine {
     }
 
     private fun String.containsAny(vararg needles: String): Boolean =
-        needles.any { this.contains(it, ignoreCase = true) }
+        needles.any { n ->
+            if (n.any { it in '\u0B80'..'\u0BFF' } || ' ' in n || '-' in n) {
+                this.contains(n, ignoreCase = true)
+            } else {
+                Regex("\\b${Regex.escape(n)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(this)
+            }
+        }
 }

@@ -82,7 +82,8 @@ object PiperSpeaker {
         /** True in a voice conversation: plays as call audio so the echo canceller can hear it. */
         voiceChat: Boolean = false,
         onStart: () -> Unit = {},
-        onDone: () -> Unit,
+        onFinished: ((completed: Boolean) -> Unit)? = null,
+        onDone: () -> Unit = {},
     ): Boolean {
         if (!isAvailable(context, voice)) return false
         val gen = generation.incrementAndGet()
@@ -110,9 +111,11 @@ object PiperSpeaker {
         player.execute {
             val usage = if (voiceChat) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
             val finished = runCatching { play(queue, gen, full, offsets, usage, onStart) }
-                .onFailure { Log.e(TAG, "Piper playback failed: ${it.message}", it) }
+                .onFailure { Log.e(TAG, "Piper playback failed: ${it.message}", t = it) }
                 .getOrDefault(false)
-            if (finished && gen == generation.get()) onDone()
+            val completed = finished && gen == generation.get()
+            if (completed) onDone()
+            onFinished?.invoke(completed)
         }
         return true
     }

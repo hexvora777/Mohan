@@ -85,8 +85,8 @@ class MicStream(
         private set
 
     @SuppressLint("MissingPermission")
-    fun start() {
-        if (running) return
+    fun start(): Boolean {
+        if (running) return true
         val chunkBytes = RATE * 2 * CHUNK_MS / 1000
         val record = runCatching {
             AudioRecord(
@@ -98,7 +98,7 @@ class MicStream(
         if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
             Log.w(TAG, "microphone refused")
             record?.release()
-            return
+            return false
         }
         releaseAudioEffects()
         if (AcousticEchoCanceler.isAvailable()) runCatching {
@@ -112,8 +112,9 @@ class MicStream(
         }
         runCatching { record.startRecording() }.onFailure {
             Log.w(TAG, "startRecording failed: ${it.message}")
+            releaseAudioEffects()
             record.release()
-            return
+            return false
         }
         running = true
         segmenter.reset()
@@ -138,6 +139,7 @@ class MicStream(
                 record.release()
             }
         }
+        return true
     }
 
     fun stop() {
@@ -155,6 +157,7 @@ class MicStream(
             active.cancel()
             kotlinx.coroutines.withTimeoutOrNull(500L) { active.join() }
         }
+        segmenter.close()
     }
 
     companion object {

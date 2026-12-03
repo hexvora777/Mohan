@@ -58,6 +58,10 @@ class SpeechSegmenter(
         scorer.reset()
     }
 
+    fun close() {
+        runCatching { (scorer as? AutoCloseable)?.close() }
+    }
+
     /** Feed [n] valid bytes of [buf]; returns boundary events crossed, in order. */
     fun acceptPcm(buf: ByteArray, n: Int): List<SpeechEvent> {
         val events = mutableListOf<SpeechEvent>()

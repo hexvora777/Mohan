@@ -124,6 +124,7 @@ class AgentEngine(
     /** True when no turn is running in any thread. */
     fun isIdle(): Boolean = running.isEmpty()
     private val journal = telemetry?.journal
+    private val backgroundScope = CoroutineScope(SupervisorJob())
 
     /**
      * Hand a running turn something the user said meanwhile. It is shown to the model after its
@@ -163,19 +164,38 @@ class AgentEngine(
         }
         val main = models.resolve(ModelRole.MAIN)
         if (main == null) {
+            send(AgentEvent.TurnStarted(threadId, "unconfigured"))
             send(AgentEvent.TurnEnded(TurnEnd.FAILED, NO_MODEL))
             return@channelFlow
         }
         send(AgentEvent.TurnStarted(threadId, main.label))
-        // What the thread was before this turn, so "regenerate" and "edit" can take the turn back.
-        val before = threads.thread(threadId)
-        val asked = if (!continuesHandOff && !quiet) threads.append(threadId, ItemKind.USER, text, attachments = attachments) else null
-        val loaded = threads.loadContext(threadId)
-        // After [FRESH_AFTER_MS] idle the model starts over with a summary; the visible chat stays.
-        val idle = threads.thread(threadId)?.let { now() - it.updatedAtMs > FRESH_AFTER_MS } == true
-        val carried = if (idle && !continuesHandOff && loaded.messages.isNotEmpty()) earlier(threadId) else null
-        val stored = if (carried != null) StoredContext(emptyList(), loaded.taint) else loaded
-        val earlierScreens = ScreenHistory.decode(threads.loadScreens(threadId))
+        val setup = try {
+            // What the thread was before this turn, so "regenerate" and "edit" can take the turn back.
+            val before = threads.thread(threadId)
+            val asked = if (!continuesHandOff && !quiet) threads.append(threadId, ItemKind.USER, text, attachments = attachments) else null
+            val loaded = threads.loadContext(threadId)
+            // After [FRESH_AFTER_MS] idle the model starts over with a summary; the visible chat stays.
+            val idle = threads.thread(threadId)?.let { now() - it.updatedAtMs > FRESH_AFTER_MS } == true
+            val carried = if (idle && !continuesHandOff && loaded.messages.isNotEmpty()) earlier(threadId) else null
+            val stored = if (carried != null) StoredContext(emptyList(), loaded.taint) else loaded
+            val earlierScreens = ScreenHistory.decode(threads.loadScreens(threadId))
+            SetupState(before, asked, stored, carried, earlierScreens)
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { send(AgentEvent.TurnEnded(TurnEnd.CANCELLED, null)) }
+            }
+            throw e
+        } catch (e: Exception) {
+            val message = failureMessage(e)
+            runCatching { threads.append(threadId, ItemKind.NOTICE, message) }
+            send(AgentEvent.TurnEnded(TurnEnd.FAILED, message))
+            return@channelFlow
+        }
+        val before = setup.before
+        val asked = setup.asked
+        val stored = setup.stored
+        val carried = setup.carried
+        val earlierScreens = setup.earlierScreens
         val turn = TurnState(threadId, mode, stored.taint, handsOffScreen = handOffScreen, earlierScreens = earlierScreens) { event ->
             record(threadId, event)
             send(event)
@@ -210,24 +230,27 @@ class AgentEngine(
                 AgentEvent.TurnEnded(run.end, answer)
             }
         } catch (e: CancellationException) {
-            running.remove(threadId, turn)
-            journal?.end(turn.runId, TurnEnd.CANCELLED, null)
-            withContext(NonCancellable) { save(turn, run) }
+            withContext(NonCancellable) {
+                running.remove(threadId, turn)
+                journal?.end(turn.runId, TurnEnd.CANCELLED, null)
+                runCatching { save(turn, run) }
+                runCatching { send(AgentEvent.TurnEnded(TurnEnd.CANCELLED, null)) }
+            }
             throw e
         } catch (e: Exception) {
             val message = failureMessage(e)
             journal?.note(turn.runId, "Error: ${e::class.simpleName}", e.stackTraceToString(), ok = false)
-            threads.append(threadId, ItemKind.NOTICE, message)
+            runCatching { threads.append(threadId, ItemKind.NOTICE, message) }
             AgentEvent.TurnEnded(TurnEnd.FAILED, message)
         } finally {
+            running.remove(threadId, turn)
             turn.stopWatching()
-            onTurn(false, mode)
-            if (mode == RunMode.FOREGROUND) markRunning(threadId, null)
-            if (mode == RunMode.FOREGROUND && run.end != TurnEnd.HANDED_OFF) afterTurn()
+            runCatching { onTurn(false, mode) }
+            if (mode == RunMode.FOREGROUND) runCatching { markRunning(threadId, null) }
+            if (mode == RunMode.FOREGROUND && run.end != TurnEnd.HANDED_OFF) runCatching { afterTurn() }
         }
-        running.remove(threadId, turn)
         // A handed-off turn saves what it did, and the overlay's turn continues from it.
-        save(turn, run)
+        runCatching { save(turn, run) }
         val redoable = asked != null && before != null && mode == RunMode.FOREGROUND && !turn.changed &&
             (ended.end == TurnEnd.ANSWERED || ended.end == TurnEnd.FAILED)
         runCatching { threads.setUndo(threadId, if (redoable) Undo(before?.contextJson, before?.taint.orEmpty(), asked ?: 0) else null) }
@@ -244,9 +267,19 @@ class AgentEngine(
             }
         }
         send(ended)
-        val untitled = threads.thread(threadId)?.title == ThreadStore.DEFAULT_TITLE
-        if (untitled && ended.end == TurnEnd.ANSWERED) title(threadId, text)
+        val untitled = runCatching { threads.thread(threadId)?.title == ThreadStore.DEFAULT_TITLE }.getOrDefault(false)
+        if (untitled && ended.end == TurnEnd.ANSWERED) {
+            backgroundScope.launch { runCatching { title(threadId, text) } }
+        }
     }
+
+    private class SetupState(
+        val before: ThreadRow?,
+        val asked: Long?,
+        val stored: StoredContext,
+        val carried: String?,
+        val earlierScreens: List<ScreenHistory.Entry>,
+    )
 
     /** What a turn has produced so far, kept outside the agent so a cancelled turn can still be saved. */
     private class TurnRun(var messages: List<Message>, var end: TurnEnd = TurnEnd.ANSWERED)

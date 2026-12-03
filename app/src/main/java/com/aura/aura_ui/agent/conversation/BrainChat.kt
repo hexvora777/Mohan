@@ -7,8 +7,12 @@ import com.aura.aura_ui.agent.llm.LlmEndpointCatalog
 import com.aura.aura_ui.agent.memory.EncryptedJsonStore
 import com.aura.aura_ui.mcp.bridge.CustomEndpointStore
 import com.aura.aura_ui.mcp.bridge.ProviderKeyStore
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -102,22 +106,26 @@ object BrainChat {
         }.toString()
         val startedAt = System.currentTimeMillis()
         Log.i(TAG, "brain call → ${brain.endpoint.id}/${brain.modelId}, ${messages.size} messages (${body.length} chars)")
-        runCatching {
-            val builder = Request.Builder()
-                .url(brain.endpoint.baseUrl.trimEnd('/') + brain.endpoint.chatCompletionsPath)
-                .post(body.toRequestBody(JSON_MEDIA))
-            // Bearer for every endpoint, exactly as [LlmEndpoint.authScheme] says: that field
-            // describes the /models fetch, and "the chat leg is always Bearer". Gemini is the
-            // one provider where the two differ — its native /v1beta/models requires
-            // `x-goog-api-key`, while the OpenAI-compatibility path this call uses accepts only
-            // `Authorization: Bearer` and answers anything else with
-            // `400 Missing or invalid Authorization header`. Switching on authScheme here made
-            // every Gemini brain call fail while the model list kept working, which is how the
-            // voice assistant ended up telling users it could not reach its own brain.
-            //
-            // No key means a keyless local endpoint (Ollama): an empty Bearer is a 401 we invent.
-            if (brain.apiKey.isNotBlank()) builder.header("Authorization", "Bearer ${brain.apiKey}")
-            httpClient.newCall(builder.build()).execute().use { resp ->
+        val builder = Request.Builder()
+            .url(brain.endpoint.baseUrl.trimEnd('/') + brain.endpoint.chatCompletionsPath)
+            .post(body.toRequestBody(JSON_MEDIA))
+        // Bearer for every endpoint, exactly as [LlmEndpoint.authScheme] says: that field
+        // describes the /models fetch, and "the chat leg is always Bearer". Gemini is the
+        // one provider where the two differ — its native /v1beta/models requires
+        // `x-goog-api-key`, while the OpenAI-compatibility path this call uses accepts only
+        // `Authorization: Bearer` and answers anything else with
+        // `400 Missing or invalid Authorization header`. Switching on authScheme here made
+        // every Gemini brain call fail while the model list kept working, which is how the
+        // voice assistant ended up telling users it could not reach its own brain.
+        //
+        // No key means a keyless local endpoint (Ollama): an empty Bearer is a 401 we invent.
+        if (brain.apiKey.isNotBlank()) builder.header("Authorization", "Bearer ${brain.apiKey}")
+        val call: Call = httpClient.newCall(builder.build())
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     // The provider's own explanation, not just the number. A bare "HTTP 400"
                     // is unactionable — it cannot distinguish a dead model id from a rejected
@@ -125,16 +133,21 @@ object BrainChat {
                     // reach its brain. Truncated because provider errors can echo the prompt.
                     val why = runCatching { resp.body?.string().orEmpty() }.getOrDefault("").take(400)
                     Log.w(TAG, "brain HTTP ${resp.code} (${brain.endpoint.id}/${brain.modelId}): $why")
-                    return@use null
+                    return@withContext null
                 }
                 Log.i(TAG, "brain HTTP ${resp.code} in ${System.currentTimeMillis() - startedAt} ms")
                 JSONObject(resp.body?.string().orEmpty())
                     .optJSONArray("choices")?.optJSONObject(0)
                     ?.optJSONObject("message")?.optString("content")?.takeIf { it.isNotBlank() }
             }
-        }.getOrElse {
-            Log.w(TAG, "brain call failed after ${System.currentTimeMillis() - startedAt} ms: $it")
+        } catch (e: CancellationException) {
+            call.cancel()
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "brain call failed after ${System.currentTimeMillis() - startedAt} ms: $e")
             null
+        } finally {
+            cancelHook?.dispose()
         }
     }
 

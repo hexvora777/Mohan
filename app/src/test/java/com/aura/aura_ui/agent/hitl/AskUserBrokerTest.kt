@@ -81,4 +81,11 @@ class AskUserBrokerTest {
         broker.answer(broker.pending.value!!.id, "ok")
         assertEquals(AskUserAnswer.Answered("ok"), first.await())
     }
+
+    @Test fun `cancelAll resolves pending ask with Dismissed`() = runTest {
+        val job = async { broker.ask("Proceed?", listOf("Yes", "No"), timeoutMs = 5_000) }
+        kotlinx.coroutines.yield()
+        broker.cancelAll()
+        assertEquals(AskUserAnswer.Dismissed, job.await())
+    }
 }

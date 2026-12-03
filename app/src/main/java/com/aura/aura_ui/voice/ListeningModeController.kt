@@ -58,7 +58,7 @@ class ListeningModeController private constructor(
      * Set callback for mode transitions.
      * Called AFTER mode has changed.
      */
-    fun setOnModeChanged(callback: (old: ListeningMode, new: ListeningMode) -> Unit) {
+    fun setOnModeChanged(callback: ((old: ListeningMode, new: ListeningMode) -> Unit)?) {
         onModeChanged = callback
     }
     
@@ -66,7 +66,7 @@ class ListeningModeController private constructor(
      * Set callback for wake word detection.
      * Called when wake word triggers transition to ACTIVE.
      */
-    fun setOnWakeWordDetected(callback: (keyword: String) -> Unit) {
+    fun setOnWakeWordDetected(callback: ((keyword: String) -> Unit)?) {
         onWakeWordDetected = callback
     }
     
@@ -74,8 +74,15 @@ class ListeningModeController private constructor(
      * Set callback for HITL requests.
      * Called when backend requests clarification.
      */
-    fun setOnHitlRequested(callback: (prompt: String) -> Unit) {
+    fun setOnHitlRequested(callback: ((prompt: String) -> Unit)?) {
         onHitlRequested = callback
+    }
+
+    /** Clear service callbacks on service teardown to avoid retaining destroyed Services. */
+    fun clearCallbacks() {
+        onModeChanged = null
+        onWakeWordDetected = null
+        onHitlRequested = null
     }
     
     /**

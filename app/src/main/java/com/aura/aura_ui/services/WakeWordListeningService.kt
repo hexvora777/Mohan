@@ -216,6 +216,7 @@ class WakeWordListeningService : Service() {
         
         clearUnlockWait()
         disableWakeWord(persist = false)
+        listeningModeController?.clearCallbacks()
         releaseWakeLock()
         serviceScope.cancel()
         instance = null
@@ -401,6 +402,7 @@ class WakeWordListeningService : Service() {
         watchdogJob = serviceScope.launch {
             while (isActive && isWakeWordEnabled) {
                 delay(15_000L)
+                if (!WakeWordDetector.isAvailable(this@WakeWordListeningService)) continue
                 if (AuraOverlayService.isVisible() || AuraOverlayService.isVoiceSessionActive()) continue
                 val mode = listeningModeController?.currentMode?.value
                 val stuck = activeModeSince > 0L &&

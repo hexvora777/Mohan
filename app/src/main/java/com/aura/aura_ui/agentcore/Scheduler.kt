@@ -150,10 +150,23 @@ class JobRunner(
         }
         val thread = threads.create(job.prompt.take(TITLE_CHARS))
         val preamble = if (target != null) Heartbeat.PREAMBLE else PREAMBLE
-        val answer = runCatching {
+        val ended = try {
             turn(thread.id, preamble + job.prompt).toList()
-                .filterIsInstance<AgentEvent.TurnEnded>().lastOrNull()?.message
-        }.getOrNull()
+                .filterIsInstance<AgentEvent.TurnEnded>().lastOrNull()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            threads.delete(thread.id)
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (ended == null || ended.end == TurnEnd.FAILED || ended.end == TurnEnd.CANCELLED) {
+            threads.delete(thread.id)
+            if (target == null) {
+                jobs.finished(job, ended?.message)
+            }
+            return
+        }
+        val answer = ended.message
         val said = answer?.takeIf { it.isNotBlank() && Schedule.SILENT !in it }
         when {
             said == null -> {

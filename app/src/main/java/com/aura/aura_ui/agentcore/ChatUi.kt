@@ -140,6 +140,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -172,6 +174,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val keys = ProviderKeyStore(app)
     private val threadId = MutableStateFlow<String?>(null)
     private var turn: Job? = null
+    private val turnMutex = Mutex()
 
     val threads: StateFlow<List<ThreadRow>> = core.threads.threads().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val current: StateFlow<String?> = threadId
@@ -338,10 +341,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Take back the last turn and send [text] (or the same message again) in its place. */
     private fun redo(text: String?) = viewModelScope.launch {
-        val id = threadId.value ?: return@launch
-        if (running.value) return@launch
-        val (asked, files) = core.threads.undo(id) ?: return@launch
-        start(text ?: asked, files)
+        turnMutex.withLock {
+            val id = threadId.value ?: return@launch
+            if (running.value) return@launch
+            val (asked, files) = core.threads.undo(id) ?: return@launch
+            startLocked(text ?: asked, files)
+        }
     }
 
     fun send(text: String, uris: List<Uri>) {
@@ -356,62 +361,155 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun start(text: String, files: List<Attachment>) {
         viewModelScope.launch {
-            val id = threadId.value ?: core.threads.create().id.also { threadId.value = it }
-            // Before steering: a side question must not reach the running task.
-            Btw.questionIn(text)?.let { core.btw(id, it); return@launch }
-            if (running.value && core.engine.steer(id, text)) return@launch
-            // Running but nothing to steer: a goal between turns (its judge is thinking) or a turn
-            // still starting. The new message replaces it; two turns must never share a thread.
-            if (running.value) turn?.cancelAndJoin()
-            core.releaseIdlePause()
-            outOfTime.value = false
-            if (interrupted.value != null) {
-                interrupted.value = null
-                core.forgetInterrupted()
+            turnMutex.withLock {
+                startLocked(text, files)
             }
-            turn = launch {
-                running.value = true
-                try {
-                    val goal = Goals.goalIn(text)
-                    // A goal stays in the chat for all its turns, so the loop keeps control: no hand-off.
-                    val turn = if (goal != null) {
-                        Goals.goalLoop(
-                            goal,
-                            turn = { said, quiet -> core.engine.runTurn(id, said, files.takeIf { !quiet }.orEmpty(), quiet = quiet, stream = true) },
-                            judge = core::judgeGoal,
-                            notice = { core.threads.append(id, ItemKind.NOTICE, it) },
-                        )
-                    } else {
-                        core.engine.runTurn(id, text, files, handOffScreen = core.handsOffScreen(), stream = true)
+        }
+    }
+
+    private suspend fun startLocked(text: String, files: List<Attachment>) {
+        val app = getApplication<Application>()
+        val id = threadId.value ?: core.threads.create().id.also { threadId.value = it }
+        // Before steering: a side question must not reach the running task.
+        Btw.questionIn(text)?.let { core.btw(id, it); return }
+        if (running.value && core.engine.steer(id, text)) return
+        // Running but nothing to steer: a goal between turns (its judge is thinking) or a turn
+        // still starting. The new message replaces it; two turns must never share a thread.
+        if (running.value) turn?.cancelAndJoin()
+        core.releaseIdlePause()
+        outOfTime.value = false
+        if (interrupted.value != null) {
+            interrupted.value = null
+            core.forgetInterrupted()
+        }
+
+        var contextNote: String? = null
+        val canTryZara = files.isEmpty() &&
+            !text.trimStart().startsWith("/") &&
+            Goals.goalIn(text) == null &&
+            com.aura.aura_ui.zara.ZaraConfigStore.isDirectCommandsEnabled(app)
+        if (canTryZara) {
+            val snapshot = com.aura.aura_ui.zara.VoiceSessionContext.shared.snapshot()
+            val hasPending = com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null ||
+                com.aura.aura_ui.zara.ZaraTamilCommandEngine.hasPendingCall()
+            val understanding = com.aura.aura_ui.zara.VoiceIntelligenceEngine.analyze(
+                rawText = text,
+                contextSnapshot = snapshot,
+                tamilConfigured = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(app),
+            )
+            val isExplicitZaraAction = understanding.subTasks.any {
+                it.intent in ZARA_DIRECT_CHAT_INTENTS
+            }
+            if (hasPending || isExplicitZaraAction) {
+                val outcome = withContext(Dispatchers.IO) {
+                    com.aura.aura_ui.zara.VoiceTaskExecutor.execute(
+                        context = app,
+                        understanding = understanding,
+                        isActiveConversation = true,
+                        source = "chat_ui",
+                    )
+                }
+                if (outcome.handled) {
+                    withContext(Dispatchers.IO) {
+                        core.threads.append(id, ItemKind.USER, text)
+                        core.threads.append(id, ItemKind.ASSISTANT, outcome.replyText)
                     }
-                    turn.collect { event ->
-                        when (event) {
-                            is AgentEvent.TurnStarted -> status.value = "Thinking"
-                            is AgentEvent.ToolStarted -> {
-                                live.value = null
-                                status.value = StepPhrase.of(event.tool, event.argsPreview, null)
-                            }
-                            is AgentEvent.Streaming -> live.value = event.text.takeIf { it.isNotBlank() }
-                            is AgentEvent.ToolFinished -> status.value = "Thinking"
-                            is AgentEvent.PlanUpdated -> plan.value = event
-                            // Work on the screen happens on the overlay, where it can be watched and paused.
-                            is AgentEvent.TurnEnded -> when (event.end) {
+                    status.value = null
+                    live.value = null
+                    return
+                }
+                if (outcome.shouldDelegateToAgentCore) {
+                    contextNote = listOfNotNull(
+                        outcome.agentContextNote,
+                        outcome.agentPromptOverride?.let { "Remaining request after handled steps: $it" },
+                    ).joinToString(" | ").ifBlank { null }
+                }
+            }
+        }
+
+        running.value = true
+        status.value = "Thinking"
+        turn = viewModelScope.launch {
+            try {
+                val goal = Goals.goalIn(text)
+                // A goal stays in the chat for all its turns, so the loop keeps control: no hand-off.
+                val turnFlow = if (goal != null) {
+                    Goals.goalLoop(
+                        goal,
+                        turn = { said, quiet ->
+                            core.engine.runTurn(
+                                id, said, files.takeIf { !quiet }.orEmpty(),
+                                quiet = quiet, stream = true, contextNote = contextNote,
+                            )
+                        },
+                        judge = core::judgeGoal,
+                        notice = { core.threads.append(id, ItemKind.NOTICE, it) },
+                    )
+                } else {
+                    core.engine.runTurn(
+                        id, text, files,
+                        handOffScreen = core.handsOffScreen(), stream = true, contextNote = contextNote,
+                    )
+                }
+                turnFlow.collect { event ->
+                    when (event) {
+                        is AgentEvent.TurnStarted -> status.value = "Thinking"
+                        is AgentEvent.ToolStarted -> {
+                            live.value = null
+                            status.value = StepPhrase.of(event.tool, event.argsPreview, null)
+                        }
+                        is AgentEvent.Streaming -> live.value = event.text.takeIf { it.isNotBlank() }
+                        is AgentEvent.ToolFinished -> status.value = "Thinking"
+                        is AgentEvent.PlanUpdated -> plan.value = event
+                        // Work on the screen happens on the overlay, where it can be watched and paused.
+                        is AgentEvent.TurnEnded -> {
+                            status.value = null
+                            live.value = null
+                            when (event.end) {
                                 TurnEnd.HANDED_OFF -> core.handOff(id, text)
                                 TurnEnd.LIMIT -> outOfTime.value = true
                                 else -> Unit
                             }
-                            // The written reply is in the transcript now; the live copy goes.
-                            is AgentEvent.AssistantText -> live.value = null
-                            is AgentEvent.Card, is AgentEvent.UserPromptRequested -> Unit
                         }
+                        // The written reply is in the transcript now; the live copy goes.
+                        is AgentEvent.AssistantText -> live.value = null
+                        is AgentEvent.Card, is AgentEvent.UserPromptRequested -> Unit
                     }
-                } finally {
-                    running.value = false
-                    status.value = null
-                    live.value = null
                 }
+            } finally {
+                running.value = false
+                status.value = null
+                live.value = null
             }
         }
+    }
+
+    private companion object {
+        val ZARA_DIRECT_CHAT_INTENTS = setOf(
+            com.aura.aura_ui.zara.ZaraIntent.WHATSAPP_MESSAGE,
+            com.aura.aura_ui.zara.ZaraIntent.SMS_MESSAGE,
+            com.aura.aura_ui.zara.ZaraIntent.PHONE_CALL,
+            com.aura.aura_ui.zara.ZaraIntent.CONTACT_LOOKUP,
+            com.aura.aura_ui.zara.ZaraIntent.SET_ALARM,
+            com.aura.aura_ui.zara.ZaraIntent.SET_TIMER,
+            com.aura.aura_ui.zara.ZaraIntent.SHOW_ALARMS,
+            com.aura.aura_ui.zara.ZaraIntent.FLASHLIGHT_CONTROL,
+            com.aura.aura_ui.zara.ZaraIntent.WIFI_CONTROL,
+            com.aura.aura_ui.zara.ZaraIntent.BLUETOOTH_CONTROL,
+            com.aura.aura_ui.zara.ZaraIntent.VOLUME_CONTROL,
+            com.aura.aura_ui.zara.ZaraIntent.DEVICE_STATUS,
+            com.aura.aura_ui.zara.ZaraIntent.NAVIGATION,
+            com.aura.aura_ui.zara.ZaraIntent.MEDIA_CONTROL,
+            com.aura.aura_ui.zara.ZaraIntent.NOTIFICATION_READ,
+            com.aura.aura_ui.zara.ZaraIntent.YOUTUBE_SEARCH,
+            com.aura.aura_ui.zara.ZaraIntent.YOUTUBE_PLAY,
+            com.aura.aura_ui.zara.ZaraIntent.VIDEO_PLAY,
+            com.aura.aura_ui.zara.ZaraIntent.VIDEO_CONTINUE,
+            com.aura.aura_ui.zara.ZaraIntent.MUSIC_PLAYBACK,
+            com.aura.aura_ui.zara.ZaraIntent.OPEN_APPLICATION,
+            com.aura.aura_ui.zara.ZaraIntent.DEVICE_SETTINGS,
+            com.aura.aura_ui.zara.ZaraIntent.TIME_DATE,
+        )
     }
 
     /** What [uri] is (name, type, size), taking a lasting read grant; null when it cannot be read. */

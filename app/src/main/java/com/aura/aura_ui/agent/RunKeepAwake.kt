@@ -23,17 +23,21 @@ import android.util.Log
  */
 class RunKeepAwake(context: Context) {
 
-    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val appContext = context.applicationContext
+    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
 
     /**
-     * Keep the screen on until [release] (or the [MAX_HOLD_MS] backstop). ACQUIRE_CAUSES_WAKEUP
-     * also turns the display back on if the run starts with it already off (e.g. a wake-word
-     * command issued to a dark phone). Never throws — a keep-awake failure must not kill a run.
+     * Keep the screen on until [release] (or the [MAX_HOLD_MS] backstop). Also triggers
+     * [ScreenWakeActivity.wake] when the display is non-interactive because Android 14+ ignores
+     * `ACQUIRE_CAUSES_WAKEUP` on background wake locks. Never throws.
      */
     fun acquire() {
         if (wakeLock?.isHeld == true) return
         runCatching {
+            if (!powerManager.isInteractive) {
+                com.aura.aura_ui.services.keepawake.ScreenWakeActivity.wake(appContext)
+            }
             @Suppress("DEPRECATION")
             wakeLock = powerManager.newWakeLock(
                 PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,

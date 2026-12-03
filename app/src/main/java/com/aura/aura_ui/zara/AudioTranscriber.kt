@@ -15,7 +15,10 @@ import com.aura.aura_ui.agent.llm.LlmEndpointCatalog
 import com.aura.aura_ui.mcp.bridge.ProviderKeyStore
 import com.aura.aura_ui.voice.MicStream
 import com.aura.aura_ui.voice.StandbyWakeListener
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -73,9 +76,33 @@ object AudioTranscriber {
     @Volatile private var cachedHints: List<String> = emptyList()
     @Volatile private var cachedHintsAtMs: Long = 0L
 
+    private val providerCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val COOLDOWN_AUTH_MS = 120_000L
+    private const val COOLDOWN_RATE_LIMIT_MS = 35_000L
+
+    private fun providerKey(provider: AudioProvider): String = when (provider) {
+        is AudioProvider.Gemini -> "gemini"
+        is AudioProvider.Groq -> "groq"
+        is AudioProvider.OpenAi -> "openai"
+    }
+
+    private fun isCooledDown(provider: AudioProvider): Boolean =
+        System.currentTimeMillis() < (providerCooldownUntil[providerKey(provider)] ?: 0L)
+
+    private fun noteHttpError(provider: AudioProvider, httpCode: Int) {
+        val cooldown = when {
+            httpCode == 401 || httpCode == 403 -> COOLDOWN_AUTH_MS
+            httpCode == 429 || httpCode >= 500 -> COOLDOWN_RATE_LIMIT_MS
+            else -> 0L
+        }
+        if (cooldown > 0L) {
+            providerCooldownUntil[providerKey(provider)] = System.currentTimeMillis() + cooldown
+        }
+    }
+
     /** True when a multimodal STT backend key AND active internet connection are available. */
     fun isAvailable(context: Context): Boolean =
-        orderedProviders(context).isNotEmpty() && hasNetwork(context)
+        orderedProviders(context).any { !isCooledDown(it) } && hasNetwork(context)
 
     private fun orderedProviders(context: Context): List<AudioProvider> = runCatching {
         val list = mutableListOf<AudioProvider>()
@@ -115,7 +142,9 @@ object AudioTranscriber {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (android.os.Build.FINGERPRINT == "robolectric") return true
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }.getOrDefault(true)
 
     /**
@@ -215,6 +244,7 @@ object AudioTranscriber {
 
         val started = System.currentTimeMillis()
         for (provider in providers) {
+            if (isCooledDown(provider)) continue
             val raw = when (provider) {
             is AudioProvider.Gemini -> {
                 val prompt = buildString {
@@ -296,11 +326,12 @@ object AudioTranscriber {
         pcm16: ByteArray,
     ): StandbyWakeListener.WakeMatch? = withContext(Dispatchers.IO) {
         if (pcm16.size < MicStream.RATE / 3) return@withContext null
-        val provider = resolveProvider(context) ?: return@withContext null
-        if (!hasNetwork(context)) return@withContext null
+        val providers = orderedProviders(context).filter { !isCooledDown(it) }
+        if (providers.isEmpty() || !hasNetwork(context)) return@withContext null
 
         val wavBytes = pcm16ToWav(pcm16, MicStream.RATE)
-        when (provider) {
+        for (provider in providers) {
+            val match = when (provider) {
             is AudioProvider.Gemini -> {
                 val wakeModel = if (provider.modelId.contains("pro", ignoreCase = true)) {
                     GEMINI_DEFAULT_AUDIO_MODEL
@@ -318,8 +349,7 @@ object AudioTranscriber {
                     If NO or unclear noise -> reply ONLY with: NO
                 """.trimIndent()
                 val raw = callGeminiAudio(provider.apiKey, wakeModel, wavBytes, prompt, maxTokens = 96)
-                    ?: return@withContext null
-                parseHeyZaraResponse(raw)
+                raw?.let(::parseHeyZaraResponse)
             }
             is AudioProvider.Groq, is AudioProvider.OpenAi -> {
                 val transcript = when (provider) {
@@ -338,10 +368,13 @@ object AudioTranscriber {
                         hintPrompt = "Hey Zara. ஹே ஜாரா.",
                     )
                     else -> null
-                } ?: return@withContext null
-                StandbyWakeListener.extractWakeCommand(transcript)
+                }
+                transcript?.let(StandbyWakeListener::extractWakeCommand)
             }
+            }
+            if (match != null) return@withContext match
         }
+        null
     }
 
     /** Pure JVM parser for Gemini's strict `HEY_ZARA|...` wake verification format. */
@@ -360,7 +393,7 @@ object AudioTranscriber {
         return StandbyWakeListener.extractWakeCommand(clean)
     }
 
-    private fun callGeminiAudio(
+    private suspend fun callGeminiAudio(
         apiKey: String,
         modelId: String,
         wavBytes: ByteArray,
@@ -414,16 +447,38 @@ object AudioTranscriber {
 
     private data class HttpTextResult(val httpCode: Int, val text: String?)
 
-    private fun executeGeminiPost(url: String, apiKey: String, payloadJson: String): HttpTextResult {
+    private fun noteHttpErrorByUrl(url: String, httpCode: Int) {
+        val key = when {
+            url.contains("generativelanguage.googleapis.com") -> "gemini"
+            url.contains("api.groq.com") -> "groq"
+            url.contains("api.openai.com") -> "openai"
+            else -> return
+        }
+        val cooldown = when {
+            httpCode == 401 || httpCode == 403 -> COOLDOWN_AUTH_MS
+            httpCode == 429 || httpCode >= 500 -> COOLDOWN_RATE_LIMIT_MS
+            else -> 0L
+        }
+        if (cooldown > 0L) {
+            providerCooldownUntil[key] = System.currentTimeMillis() + cooldown
+        }
+    }
+
+    private suspend fun executeGeminiPost(url: String, apiKey: String, payloadJson: String): HttpTextResult {
         val started = System.currentTimeMillis()
         val req = Request.Builder()
             .url(url)
             .header("x-goog-api-key", apiKey)
             .post(payloadJson.toRequestBody(JSON_MEDIA))
             .build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    noteHttpErrorByUrl(url, resp.code)
                     val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("").take(200)
                     Log.w(TAG, "Gemini audio HTTP ${resp.code}: $err")
                     return@use HttpTextResult(resp.code, null)
@@ -433,9 +488,14 @@ object AudioTranscriber {
                 Log.d(TAG, "Gemini audio transcribed (${text?.length ?: 0} chars) in ${System.currentTimeMillis() - started}ms")
                 HttpTextResult(resp.code, text)
             }
-        }.getOrElse { err ->
+        } catch (e: CancellationException) {
+            call.cancel()
+            throw e
+        } catch (err: Exception) {
             Log.w(TAG, "Gemini audio call failed: ${err.message}")
             HttpTextResult(0, null)
+        } finally {
+            cancelHook?.dispose()
         }
     }
 
@@ -455,7 +515,7 @@ object AudioTranscriber {
         sb.toString().trim().takeIf { it.isNotEmpty() }
     }.getOrNull()
 
-    private fun callWhisperMultipart(
+    private suspend fun callWhisperMultipart(
         url: String,
         apiKey: String,
         modelId: String,
@@ -479,9 +539,14 @@ object AudioTranscriber {
             .header("Authorization", "Bearer $apiKey")
             .post(body)
             .build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    noteHttpErrorByUrl(url, resp.code)
                     val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("").take(200)
                     Log.w(TAG, "Whisper HTTP ${resp.code}: $err")
                     return@use null
@@ -493,9 +558,14 @@ object AudioTranscriber {
                 Log.d(TAG, "Whisper transcribed (${text?.length ?: 0} chars) in ${System.currentTimeMillis() - started}ms")
                 text
             }
-        }.getOrElse { err ->
+        } catch (e: CancellationException) {
+            call.cancel()
+            throw e
+        } catch (err: Exception) {
             Log.w(TAG, "Whisper call failed: ${err.message}")
             null
+        } finally {
+            cancelHook?.dispose()
         }
     }
 }

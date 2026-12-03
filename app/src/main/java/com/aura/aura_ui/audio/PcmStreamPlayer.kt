@@ -73,22 +73,21 @@ class PcmStreamPlayer {
      * Thread-safe: synchronized on this instance.
      */
     @Synchronized
-    fun start() {
-        if (audioTrack != null) return
-
+    fun start(): Boolean {
+        if (audioTrack != null) return true
 
         val minBuffer = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
         if (minBuffer == AudioTrack.ERROR || minBuffer == AudioTrack.ERROR_BAD_VALUE) {
             Log.e(TAG, "AudioTrack.getMinBufferSize failed: $minBuffer")
-            return
+            return false
         }
         // 2× minBuffer: enough jitter headroom, but every byte in this buffer is speech already
         // COMMITTED to the speaker at barge-in time — a big buffer is a long "keeps talking over
         // me" tail. (Was 4×/16 KB ≈ 340 ms+ of committed tail.)
         val bufferSize = maxOf(minBuffer * 2, 8192)
 
-        try {
-            audioTrack = AudioTrack.Builder()
+        return try {
+            val built = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         // Normally USAGE_VOICE_COMMUNICATION, so the hardware AEC receives this
@@ -116,15 +115,24 @@ class PcmStreamPlayer {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
 
-            audioTrack?.play()
+            if (built.state != AudioTrack.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioTrack failed to initialize (state=${built.state})")
+                runCatching { built.release() }
+                audioTrack = null
+                return false
+            }
+            audioTrack = built
+            built.play()
             writtenFrames = 0L
             if (RecordableVoiceStore.isRecordable) {
                 Log.w(TAG, "recordable-voice mode: playing as USAGE_MEDIA — screen recorders can capture, barge-in degrades")
             }
             Log.d(TAG, "PcmStreamPlayer started: ${SAMPLE_RATE} Hz mono 16-bit, buffer=$bufferSize bytes")
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create AudioTrack: ${e.message}", e)
             audioTrack = null
+            false
         }
     }
 
@@ -136,8 +144,10 @@ class PcmStreamPlayer {
      *
      * @param pcmBytes raw 24 kHz mono 16-bit little-endian PCM data.
      */
-    fun writeChunk(pcmBytes: ByteArray) {
-        val track = audioTrack ?: return // safe: @Volatile read
+    @Synchronized
+    fun writeChunk(pcmBytes: ByteArray): Boolean {
+        val track = audioTrack ?: return false
+        if (pcmBytes.isEmpty()) return true
 
         var offset = 0
         while (offset < pcmBytes.size) {
@@ -148,7 +158,7 @@ class PcmStreamPlayer {
                 track.write(pcmBytes, offset, pcmBytes.size - offset)
             } catch (e: IllegalStateException) {
                 Log.d(TAG, "write on released track (barge-in): ${e.message}")
-                return
+                return false
             }
             when {
                 written > 0 -> {
@@ -157,13 +167,17 @@ class PcmStreamPlayer {
                 }
                 written == AudioTrack.ERROR_INVALID_OPERATION -> {
                     Log.w(TAG, "AudioTrack.write: INVALID_OPERATION — track stopped?")
-                    break
+                    return false
                 }
-                else -> break
+                else -> {
+                    Log.w(TAG, "AudioTrack.write returned error=$written")
+                    return false
+                }
             }
             // Interrupted mid-chunk: stop feeding the dead turn immediately.
-            if (audioTrack !== track) return
+            if (audioTrack !== track) return false
         }
+        return true
     }
 
     /**

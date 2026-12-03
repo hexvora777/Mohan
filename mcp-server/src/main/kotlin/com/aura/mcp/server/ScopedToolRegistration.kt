@@ -296,71 +296,56 @@ internal fun Server.scopedTool(
         )
 
         val dispatched = System.currentTimeMillis()
-        val result = runCatching { kotlinx.coroutines.withContext(trail) { handler(request) } }
-            .also { r ->
+        val result = try {
+            kotlinx.coroutines.withContext(trail) { handler(request) }.also { res ->
                 trail.step(
                     "dispatch", name,
-                    when {
-                        r.isFailure -> "threw"
-                        r.getOrNull()?.isError == true -> "error"
-                        else -> "ran"
-                    },
-                    r.exceptionOrNull()?.message,
+                    if (res.isError == true) "error" else "ran",
+                    null,
                     System.currentTimeMillis() - dispatched,
                 )
-            }
-            // P1: any dispatched WRITE-scoped tool may have mutated the screen —
-            // bump the generation so cached som_ids stop resolving until the next
-            // perceive. Runs on handler failure too (a timed-out gesture may still
-            // have landed); never runs for scope-denied/policy-blocked calls,
-            // which return before dispatch.
-            .also {
                 if (required == McpScope.WRITE) {
                     ScreenGeneration.bump()
                     trail.step("server-post", "ScreenGeneration", "info", "bumped: earlier som_ids now stale")
                 }
-            }
-            // A look, recorded at the same chokepoint and in the same order as the bump above,
-            // so "did the agent see the screen as it is now" is answerable without either side
-            // keeping its own history. Only on success: a perception that threw saw nothing.
-            // See [CompletionEvidence] for what this gates and why it is narrow.
-            .also { r ->
-                if (name in CompletionEvidence.LOOK_TOOLS && r.isSuccess && r.getOrNull()?.isError != true) {
+                if (name in CompletionEvidence.LOOK_TOOLS && res.isError != true) {
                     CompletionEvidence.noteLook()
                     trail.step("server-post", "CompletionEvidence", "info", "look recorded")
                 }
-            }
-            // Remember any verification code the device just showed us, so the outgoing-text
-            // policy can refuse to send it back out. Here rather than inside each tool: this is
-            // the one place every result provably passes, and a reader added later (a new way
-            // to read messages) inherits the protection instead of quietly escaping it.
-            // See [OtpSighting] for why sighted codes and not code-shaped numbers.
-            .also { r ->
                 if (name in OTP_SOURCE_TOOLS) {
-                    r.getOrNull()?.content
-                        ?.filterIsInstance<TextContent>()
-                        ?.forEach { OtpSighting.noteSeen(it.text) }
+                    res.content
+                        .filterIsInstance<TextContent>()
+                        .forEach { OtpSighting.noteSeen(it.text) }
                 }
             }
-            .getOrElse { t ->
-                val err = (t.message ?: t::class.simpleName ?: "unknown").take(200)
-                sinks.phase.onPhase(name, required, ToolPhaseSink.Phase.ERRORED)
-                sinks.audit.log(
-                    toolName = name,
-                    tokenId = tokenId,
-                    success = false,
-                    scopeDenied = false,
-                    durationMs = System.currentTimeMillis() - started,
-                    errorSummary = err,
-                )
-                // Shared memory — a handler throw is a dead-end signal too.
-                LearningsDispatch.stream(
-                    sinks.learnings, name, request.arguments,
-                    CallToolResult(content = emptyList(), isError = true),
-                    failed = true, clientLabel = principal?.label,
-                )
-                throw t // let MCP SDK turn it into an error response
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            trail.step("dispatch", name, "cancelled", e.message, System.currentTimeMillis() - dispatched)
+            sinks.phase.onPhase(name, required, ToolPhaseSink.Phase.ERRORED)
+            throw e
+        } catch (t: Throwable) {
+            trail.step("dispatch", name, "threw", t.message, System.currentTimeMillis() - dispatched)
+            if (required == McpScope.WRITE) {
+                ScreenGeneration.bump()
+                trail.step("server-post", "ScreenGeneration", "info", "bumped: earlier som_ids now stale")
             }
+            val err = (t.message ?: t::class.simpleName ?: "unknown").take(200)
+            sinks.phase.onPhase(name, required, ToolPhaseSink.Phase.ERRORED)
+            sinks.audit.log(
+                toolName = name,
+                tokenId = tokenId,
+                success = false,
+                scopeDenied = false,
+                durationMs = System.currentTimeMillis() - started,
+                errorSummary = err,
+            )
+            // Shared memory — a handler throw is a dead-end signal too.
+            LearningsDispatch.stream(
+                sinks.learnings, name, request.arguments,
+                CallToolResult(content = emptyList(), isError = true),
+                failed = true, clientLabel = principal?.label,
+            )
+            throw t // let MCP SDK turn it into an error response
+        }
 
         // E1+E2 — for screen-mutating WRITE tools that dispatched successfully:
         // wait for event quiescence (settle), then bundle the compact post-state

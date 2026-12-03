@@ -171,13 +171,34 @@ class FallbackClient(
         return fallback.client.execute(prompt.withParams(fallback.params), fallback.model, tools)
     }
 
-    /** Streams from whichever provider the turn is on; a failed stream falls back to [execute] in the engine. */
+    /** Streams from whichever provider the turn is on, falling back on provider outage before emitting text. */
     override fun executeStreaming(
         prompt: ai.koog.prompt.Prompt,
         model: LLModel,
         tools: List<ai.koog.agents.core.tools.ToolDescriptor>,
-    ): kotlinx.coroutines.flow.Flow<ai.koog.prompt.streaming.StreamFrame> =
-        if (switched) fallback.client.executeStreaming(prompt.withParams(fallback.params), fallback.model, tools) else main.executeStreaming(prompt, model, tools)
+    ): kotlinx.coroutines.flow.Flow<ai.koog.prompt.streaming.StreamFrame> = kotlinx.coroutines.flow.flow {
+        if (!switched) {
+            var emittedText = false
+            try {
+                main.executeStreaming(prompt, model, tools).collect { frame ->
+                    if (frame is ai.koog.prompt.streaming.StreamFrame.TextDelta && frame.text.isNotEmpty()) {
+                        emittedText = true
+                    }
+                    emit(frame)
+                }
+                return@flow
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (emittedText) throw e
+                val reason = ProviderOutage.reason(e) ?: throw e
+                switched = true
+                onSwitch(reason)
+            }
+        }
+        fallback.client.executeStreaming(prompt.withParams(fallback.params), fallback.model, tools)
+            .collect { emit(it) }
+    }
 
     override suspend fun moderate(prompt: ai.koog.prompt.Prompt, model: LLModel): ai.koog.prompt.dsl.ModerationResult =
         main.moderate(prompt, model)

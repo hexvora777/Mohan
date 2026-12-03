@@ -3,9 +3,12 @@ package com.aura.aura_ui.zara
 import android.content.Context
 import android.util.Log
 import com.aura.aura_ui.agent.conversation.BrainChat
+import com.aura.aura_ui.agent.hitl.AskUserAnswer
+import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.agent.memory.PiiFirewall
 import com.aura.aura_ui.agentcore.SecretPatterns
 import com.aura.aura_ui.mcp.AppRestrictedApps
+import com.aura.aura_ui.mcp.bridge.AppContactsBridge
 import com.aura.aura_ui.mcp.bridge.AppMediaBridge
 import com.aura.aura_ui.mcp.bridge.AppNotificationBridge
 import com.aura.aura_ui.mcp.bridge.AppSystemIntentBridge
@@ -71,16 +74,43 @@ object VoiceTaskExecutor {
             )
         }
 
+        val cleanNormalized = understanding.normalizedText.ifBlank { rawText }.trim()
+        val cleanLower = cleanNormalized.lowercase(Locale.ROOT)
+
         // 0. Pending multi-contact call disambiguation ("2", "Hari Amma", "cancel")
         if (ZaraConfigStore.isDirectCommandsEnabled(context)) {
             ZaraTamilCommandEngine.tryResolvePendingCall(
                 context = context,
-                clean = rawText,
-                lower = lower,
+                clean = cleanNormalized,
+                lower = cleanLower,
                 tamil = tamil,
                 onBeforeCall = onBeforeCall,
             )?.let { pendingCall ->
-                VoiceSessionContext.shared.recordUserTurn(rawText, ZaraIntent.PHONE_CALL.name)
+                val remainingAfterCall = if (
+                    VoiceSessionContext.shared.peekPendingClarification()?.task?.intent == ZaraIntent.PHONE_CALL
+                ) {
+                    VoiceSessionContext.shared.consumePendingClarification()?.second.orEmpty()
+                } else {
+                    emptyList()
+                }
+                VoiceSessionContext.shared.recordUserTurn(cleanNormalized, ZaraIntent.PHONE_CALL.name)
+                if (pendingCall.errorCode == null && !pendingCall.awaitingDisambiguation && remainingAfterCall.isNotEmpty()) {
+                    return runOrderedTasks(
+                        context = context,
+                        orderedTasks = remainingAfterCall,
+                        understanding = understanding,
+                        snapshot = snapshot,
+                        tamil = tamil,
+                        isActiveConversation = isActiveConversation,
+                        initialReplies = listOf(pendingCall.replyText),
+                        initialToolArgs = listOf("resolve_pending_call"),
+                        initialToolResults = listOf(pendingCall.replyText),
+                        initialDidPlaceCall = pendingCall.didPlaceCall,
+                        initialProviderModel = "native_call_resolver",
+                        onBeforeCall = onBeforeCall,
+                        onStreamSentence = onStreamSentence,
+                    )
+                }
                 VoiceSessionContext.shared.recordAssistantTurn(
                     text = pendingCall.replyText,
                     actionSummary = "Pending call resolved",
@@ -89,20 +119,28 @@ object VoiceTaskExecutor {
                     handled = true,
                     replyText = pendingCall.replyText,
                     summaryTitle = "Call",
-                    didPlaceCall = pendingCall.didPlaceCall,
+                    didPlaceCall = pendingCall.didPlaceCall && remainingAfterCall.isEmpty(),
                     providerModel = "native_call_resolver",
                     toolArguments = listOf("resolve_pending_call"),
                     toolResultSummary = pendingCall.replyText,
+                    responseStatus = if (pendingCall.errorCode == null) "ok" else "partial_or_error",
+                    errors = listOfNotNull(pendingCall.errorCode),
                 )
             }
         }
 
         // 1. Pending clarification slot resolution (e.g., WhatsApp/SMS body or alarm time)
         VoiceSessionContext.shared.consumePendingClarification()?.let { (pending, remaining) ->
-            val cancelWords = setOf("cancel", "stop", "vendam", "venda", "leave it", "nevermind", "வேண்டாம்", "நிறுத்து")
-            if (lower in cancelWords || lower == "no") {
+            val cleanReplyBare = cleanLower.trimEnd('.', '!', '?', ',')
+            val cancelWords = setOf(
+                "cancel", "stop", "vendam", "venam", "venda", "leave it",
+                "nevermind", "never mind", "drop it", "forget it",
+                "no", "illa", "illai",
+                "வேண்டாம்", "வேணாம்", "நிறுத்து", "இல்ல", "இல்லை", "போதும்",
+            )
+            if (cleanReplyBare in cancelWords) {
                 val cancelReply = if (tamil) "சரி, cancel பண்ணிட்டேன்." else "Okay, cancelled that request."
-                VoiceSessionContext.shared.recordUserTurn(rawText, "CANCEL")
+                VoiceSessionContext.shared.recordUserTurn(cleanNormalized, "CANCEL")
                 VoiceSessionContext.shared.recordAssistantTurn(cancelReply)
                 return ExecutionOutcome(
                     handled = true,
@@ -115,27 +153,52 @@ object VoiceTaskExecutor {
             }
 
             // When waiting for the body of a message, treat non-cancel replies as the message body
-            // rather than switching intents on dictated phrases like "Call me when free".
+            // unless the user explicitly issued an unmistakable device command (alarm/timer/toggles/standby).
             val waitingForMessageBody = (pending.task.intent == ZaraIntent.WHATSAPP_MESSAGE ||
                 pending.task.intent == ZaraIntent.SMS_MESSAGE) &&
-                (!pending.task.entities.contactName.isNullOrBlank() || !pending.task.entities.phoneNumber.isNullOrBlank())
+                (!pending.task.entities.contactName.isNullOrBlank() || !pending.task.entities.phoneNumber.isNullOrBlank()) &&
+                pending.task.entities.messageContent.isNullOrBlank()
 
-            // If user clearly switched to a completely different explicit command, drop stale clarification
-            // and fall through to normal execution of the new command.
-            val switchedIntent = !waitingForMessageBody &&
+            val hardDeviceSwitchIntents = setOf(
+                ZaraIntent.SET_ALARM,
+                ZaraIntent.SET_TIMER,
+                ZaraIntent.BLUETOOTH_CONTROL,
+                ZaraIntent.WIFI_CONTROL,
+                ZaraIntent.FLASHLIGHT_CONTROL,
+                ZaraIntent.STANDBY,
+            )
+            val mediaGroup = setOf(
+                ZaraIntent.YOUTUBE_SEARCH,
+                ZaraIntent.YOUTUBE_PLAY,
+                ZaraIntent.MUSIC_PLAYBACK,
+                ZaraIntent.VIDEO_PLAY,
+                ZaraIntent.VIDEO_CONTINUE,
+            )
+            val messagingGroup = setOf(
+                ZaraIntent.WHATSAPP_MESSAGE,
+                ZaraIntent.SMS_MESSAGE,
+                ZaraIntent.CONTACT_LOOKUP,
+            )
+            val compatibleIntent = understanding.intent == pending.task.intent ||
+                (pending.task.intent in mediaGroup && understanding.intent in mediaGroup) ||
+                (pending.task.intent in messagingGroup && understanding.intent in messagingGroup)
+
+            val switchedIntent = if (waitingForMessageBody) {
+                understanding.intent in hardDeviceSwitchIntents
+            } else {
                 understanding.intent !in setOf(
                     ZaraIntent.CONVERSATION,
                     ZaraIntent.QUESTION_ANSWER,
                     ZaraIntent.UNKNOWN,
-                ) &&
-                understanding.intent != pending.task.intent
+                ) && !compatibleIntent
+            }
 
             if (!switchedIntent) {
                 return resolvePendingClarificationTurn(
                     context = context,
                     pending = pending,
                     remainingTasks = remaining,
-                    userReply = rawText,
+                    userReply = cleanNormalized,
                     understanding = understanding,
                     isActiveConversation = isActiveConversation,
                     tamil = tamil,
@@ -250,14 +313,32 @@ object VoiceTaskExecutor {
             )
 
             if (stepOutcome.shouldDelegateToAgentCore) {
+                val completedReplies = stepReplies.map { it.trim() }.filter { it.isNotBlank() }
+                val remainingClauses = orderedTasks.drop(index).joinToString("; then ") { it.rawClause.trim() }
+                val promptOverride = if (index > 0 || initialReplies.isNotEmpty()) {
+                    buildString {
+                        if (completedReplies.isNotEmpty()) {
+                            append("[Already completed earlier steps: ")
+                            append(completedReplies.joinToString(" "))
+                            append(" — Do NOT repeat completed steps.]\n")
+                        }
+                        append(remainingClauses.ifBlank { understanding.finalTranscript.trim() })
+                    }
+                } else {
+                    null
+                }
+                val mergedContextNote = listOfNotNull(
+                    contextNote,
+                    completedReplies.takeIf { it.isNotEmpty() }?.let { "Completed prior steps: ${it.joinToString(" | ")}" },
+                ).joinToString(" | ").ifBlank { null }
                 return ExecutionOutcome(
                     handled = false,
                     shouldDelegateToAgentCore = true,
-                    agentPromptOverride = null,
-                    agentContextNote = contextNote,
+                    agentPromptOverride = promptOverride,
+                    agentContextNote = mergedContextNote,
                     providerModel = resolveActiveBrainLabel(context),
                     toolArguments = toolArgs,
-                    aiInputSummary = buildAgentPromptWithContext(understanding, snapshot).take(160),
+                    aiInputSummary = (promptOverride ?: buildAgentPromptWithContext(understanding, snapshot)).take(160),
                 )
             }
 
@@ -619,11 +700,21 @@ object VoiceTaskExecutor {
                         tamil = tamil,
                         onBeforeCall = if (remainingTasks.isEmpty()) onBeforeCall else null,
                     )
+                    if (res.awaitingDisambiguation) {
+                        VoiceSessionContext.shared.setPendingClarification(
+                            task = task.copy(entities = entities.copy(contactName = resolvedContact)),
+                            originalUtterance = understanding.originalTranscript,
+                            question = res.replyText,
+                            remainingTasks = remainingTasks,
+                        )
+                    }
                     SingleStepResult(
                         reply = res.replyText,
                         toolArg = "phone_call(contact=${resolvedContact.orEmpty()},number=${if (entities.phoneNumber != null) "<number>" else ""})",
-                        toolResult = res.replyText,
+                        toolResult = if (res.didOpenDialer && !res.didPlaceCall) "dialer_opened: ${res.replyText}" else res.replyText,
+                        error = res.errorCode,
                         didPlaceCall = res.didPlaceCall && remainingTasks.isEmpty(),
+                        pausedForClarification = res.awaitingDisambiguation,
                         recordedContactName = resolvedContact,
                     )
                 }
@@ -636,95 +727,54 @@ object VoiceTaskExecutor {
                     requestClarification(task, understanding, remainingTasks, q, "contact_lookup(missing_name)")
                 } else {
                     val res = ZaraTamilCommandEngine.resolveContactLookup(context, name)
+                    var lookupError: String? = null
+                    var resolvedRecord: String? = null
                     val reply = when (res) {
-                        is ZaraTamilCommandEngine.ContactLookupResult.ExactUnique ->
+                        is ZaraTamilCommandEngine.ContactLookupResult.ExactUnique -> {
+                            resolvedRecord = res.displayName
                             if (tamil) "${res.displayName} contact கிடைச்சது: ${res.number}." else "Found ${res.displayName}: ${res.number}."
+                        }
                         is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous -> {
+                            resolvedRecord = name
                             val names = res.candidates.take(4).joinToString(", ") { it.first }
                             if (tamil) "பல contacts கிடைச்சிருக்கு: $names." else "Multiple matching contacts found: $names."
                         }
-                        ZaraTamilCommandEngine.ContactLookupResult.MissingPermission ->
+                        ZaraTamilCommandEngine.ContactLookupResult.MissingPermission -> {
+                            lookupError = "missing_contacts_permission"
                             if (tamil) "Contacts access permission இல்ல. Contacts permission allow பண்ணுங்க." else "Contacts permission is needed to look up saved contacts."
-                        ZaraTamilCommandEngine.ContactLookupResult.NotFound ->
+                        }
+                        ZaraTamilCommandEngine.ContactLookupResult.NotFound -> {
+                            lookupError = "contact_not_found"
                             if (tamil) "'$name' பெயர்ல saved contact எதுவும் கிடைக்கல." else "No saved contact matched '$name'."
+                        }
                     }
                     SingleStepResult(
                         reply = reply,
                         toolArg = "contact_lookup(name=$name)",
                         toolResult = reply,
-                        recordedContactName = name,
+                        error = lookupError,
+                        recordedContactName = resolvedRecord,
                     )
                 }
             }
 
-            ZaraIntent.WHATSAPP_MESSAGE -> {
-                val recipient = entities.contactName ?: entities.phoneNumber
-                val body = entities.messageContent
-                when {
-                    recipient.isNullOrBlank() -> {
-                        val q = if (tamil) "WhatsApp-ல யாருக்கு message அனுப்பணும்?" else "Who should I message on WhatsApp?"
-                        VoiceSessionContext.shared.setPendingClarification(task, understanding.originalTranscript, q, remainingTasks)
-                        SingleStepResult(reply = q, toolArg = "whatsapp(clarify_recipient)", toolResult = "clarification_requested", pausedForClarification = true)
-                    }
-                    task.clarificationRequired || body.isNullOrBlank() -> {
-                        val q = understanding.clarificationQuestion?.takeIf { understanding.subTasks.size == 1 }
-                            ?: if (tamil) "WhatsApp-ல $recipient-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $recipient on WhatsApp?"
-                        VoiceSessionContext.shared.setPendingClarification(
-                            task = task.copy(entities = entities.copy(contactName = recipient)),
-                            originalUtterance = understanding.originalTranscript,
-                            question = q,
-                            remainingTasks = remainingTasks,
-                        )
-                        SingleStepResult(
-                            reply = q,
-                            toolArg = "whatsapp(clarify_message,recipient=$recipient)",
-                            toolResult = "clarification_requested",
-                            pausedForClarification = true,
-                            recordedContactName = recipient,
-                        )
-                    }
-                    else -> {
-                        val res = ZaraTamilCommandEngine.openWhatsAppChat(context, recipient, body, tamil)
-                        SingleStepResult(
-                            reply = res,
-                            toolArg = "whatsapp(recipient=$recipient,message=<${body.length}c>)",
-                            toolResult = res,
-                            recordedContactName = recipient,
-                            recordedOpenedApp = "WhatsApp",
-                        )
-                    }
-                }
-            }
+            ZaraIntent.WHATSAPP_MESSAGE -> resolveOrClarifyMessagingStep(
+                context = context,
+                task = task,
+                understanding = understanding,
+                remainingTasks = remainingTasks,
+                tamil = tamil,
+                isWhatsApp = true,
+            )
 
-            ZaraIntent.SMS_MESSAGE -> {
-                val recipient = entities.contactName ?: entities.phoneNumber
-                val body = entities.messageContent
-                when {
-                    recipient.isNullOrBlank() -> {
-                        val q = if (tamil) "யாருக்கு SMS அனுப்பணும்?" else "Who should I send the SMS to?"
-                        VoiceSessionContext.shared.setPendingClarification(task, understanding.originalTranscript, q, remainingTasks)
-                        SingleStepResult(reply = q, toolArg = "sms(clarify_recipient)", toolResult = "clarification_requested", pausedForClarification = true)
-                    }
-                    task.clarificationRequired || body.isNullOrBlank() -> {
-                        val q = understanding.clarificationQuestion?.takeIf { understanding.subTasks.size == 1 }
-                            ?: if (tamil) "$recipient-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $recipient?"
-                        VoiceSessionContext.shared.setPendingClarification(
-                            task = task.copy(entities = entities.copy(contactName = recipient)),
-                            originalUtterance = understanding.originalTranscript,
-                            question = q,
-                            remainingTasks = remainingTasks,
-                        )
-                        SingleStepResult(
-                            reply = q,
-                            toolArg = "sms(clarify_message,recipient=$recipient)",
-                            toolResult = "clarification_requested",
-                            pausedForClarification = true,
-                            recordedContactName = recipient,
-                        )
-                    }
-                    else -> dispatchSmsPreFill(context, recipient, body, tamil)
-                }
-            }
+            ZaraIntent.SMS_MESSAGE -> resolveOrClarifyMessagingStep(
+                context = context,
+                task = task,
+                understanding = understanding,
+                remainingTasks = remainingTasks,
+                tamil = tamil,
+                isWhatsApp = false,
+            )
 
             ZaraIntent.BLUETOOTH_CONTROL -> {
                 val res = ZaraTamilCommandEngine.openBluetoothSettings(context, tamil, entities.settingAction)
@@ -801,7 +851,12 @@ object VoiceTaskExecutor {
                     } else {
                         res.error ?: if (tamil) "Timer set பண்ண முடியல." else "Could not set timer."
                     }
-                    SingleStepResult(reply = reply, toolArg = "set_timer(seconds=$secs)", toolResult = reply)
+                    SingleStepResult(
+                        reply = reply,
+                        toolArg = "set_timer(seconds=$secs)",
+                        toolResult = reply,
+                        error = if (res.success) null else "set_timer_failed",
+                    )
                 }
             }
 
@@ -812,7 +867,12 @@ object VoiceTaskExecutor {
                 } else {
                     res.error ?: if (tamil) "Alarms open பண்ண முடியல." else "Could not open alarms."
                 }
-                SingleStepResult(reply = reply, toolArg = "show_alarms", toolResult = reply)
+                SingleStepResult(
+                    reply = reply,
+                    toolArg = "show_alarms",
+                    toolResult = reply,
+                    error = if (res.success) null else "show_alarms_failed",
+                )
             }
 
             ZaraIntent.NAVIGATION -> {
@@ -827,7 +887,13 @@ object VoiceTaskExecutor {
                     } else {
                         res.error ?: if (tamil) "Maps open பண்ண முடியல." else "Could not open Maps for navigation."
                     }
-                    SingleStepResult(reply = reply, toolArg = "navigate(dest=$dest)", toolResult = reply, recordedOpenedApp = "Maps")
+                    SingleStepResult(
+                        reply = reply,
+                        toolArg = "navigate(dest=$dest)",
+                        toolResult = reply,
+                        error = if (res.success) null else "navigation_failed",
+                        recordedOpenedApp = if (res.success) "Maps" else null,
+                    )
                 }
             }
 
@@ -854,7 +920,12 @@ object VoiceTaskExecutor {
                     } else {
                         res.error ?: if (tamil) "இப்போ active media player எதுவும் இல்ல." else "No active media session found."
                     }
-                    SingleStepResult(reply = reply, toolArg = "media_control(${cmd.name})", toolResult = reply)
+                    SingleStepResult(
+                        reply = reply,
+                        toolArg = "media_control(${cmd.name})",
+                        toolResult = reply,
+                        error = if (res.success) null else "media_control_failed",
+                    )
                 }
             }
 
@@ -866,7 +937,12 @@ object VoiceTaskExecutor {
                     } else {
                         "Notification access isn't enabled yet, so I can't read your notifications."
                     }
-                    SingleStepResult(reply = msg, toolArg = "notifications_read(disabled)", toolResult = "permission_required")
+                    SingleStepResult(
+                        reply = msg,
+                        toolArg = "notifications_read(disabled)",
+                        toolResult = "permission_required",
+                        error = "notification_access_disabled",
+                    )
                 } else {
                     val items = bridge.activeNotifications()
                     val restrictedApps = AppRestrictedApps.get(context)
@@ -1003,6 +1079,169 @@ object VoiceTaskExecutor {
         return SingleStepResult(shouldDelegateToAgentCore = true)
     }
 
+    private suspend fun resolveOrClarifyMessagingStep(
+        context: Context,
+        task: VoiceSubTask,
+        understanding: VoiceUnderstanding,
+        remainingTasks: List<VoiceSubTask>,
+        tamil: Boolean,
+        isWhatsApp: Boolean,
+    ): SingleStepResult {
+        val entities = task.entities
+        val channelTag = if (isWhatsApp) "whatsapp" else "sms"
+        val recipient = entities.contactName ?: entities.phoneNumber
+        val body = entities.messageContent?.takeIf { it.isNotBlank() }
+
+        if (recipient.isNullOrBlank()) {
+            val q = if (isWhatsApp) {
+                if (tamil) "WhatsApp-ல யாருக்கு message அனுப்பணும்?" else "Who should I message on WhatsApp?"
+            } else {
+                if (tamil) "யாருக்கு SMS அனுப்பணும்?" else "Who should I send the SMS to?"
+            }
+            return requestClarification(task, understanding, remainingTasks, q, "$channelTag(clarify_recipient)")
+        }
+
+        val resolvedPair: Pair<String, String?> = when (
+            val lookup = ZaraTamilCommandEngine.resolveMessagingRecipient(context, recipient, understanding.originalTranscript)
+        ) {
+            is ZaraTamilCommandEngine.ContactLookupResult.ExactUnique -> lookup.displayName to lookup.number
+            ZaraTamilCommandEngine.ContactLookupResult.MissingPermission -> {
+                val msg = if (tamil) {
+                    "Contacts access permission இல்ல, அதனால '$recipient' contact தேட முடியல. Settings-ல Contacts permission allow பண்ணுங்க."
+                } else {
+                    "Contacts permission is needed to find '$recipient' in your contacts."
+                }
+                return SingleStepResult(
+                    reply = msg,
+                    toolArg = "$channelTag(no_contacts_permission)",
+                    toolResult = "permission_required",
+                    error = "missing_contacts_permission",
+                )
+            }
+            ZaraTamilCommandEngine.ContactLookupResult.NotFound -> {
+                val q = if (isWhatsApp) {
+                    if (tamil) "'$recipient' contact கிடைக்கல. WhatsApp-ல யாருக்கு message அனுப்பணும்னு சரியான பேரு அல்லது number சொல்லுங்க."
+                    else "I couldn't find a saved contact matching '$recipient'. Who would you like to message on WhatsApp?"
+                } else {
+                    if (tamil) "'$recipient' contact கிடைக்கல. யாருக்கு SMS அனுப்பணும்னு சரியான பேரு அல்லது number சொல்லுங்க."
+                    else "I couldn't find a saved contact matching '$recipient'. Who should I send the SMS to?"
+                }
+                return requestClarification(
+                    task = task.copy(clarificationRequired = true),
+                    understanding = understanding,
+                    remainingTasks = remainingTasks,
+                    question = q,
+                    toolArg = "$channelTag(clarify_unknown_recipient)",
+                    updatedEntities = entities.copy(contactName = null, phoneNumber = null, messageContent = body),
+                )
+            }
+            is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous -> {
+                val candidates = lookup.candidates.take(5)
+                val optionLabels = ZaraTamilCommandEngine.buildDisambiguatedOptionLabels(candidates)
+                val q = if (tamil) {
+                    "ஒன்றுக்கும் மேற்பட்ட contacts இருக்கு. யாருக்கு message அனுப்பணும்?"
+                } else {
+                    "Multiple contacts matched '$recipient'. Which one should I message?"
+                }
+                when (val ans = AskUserBroker.shared.ask(q, optionLabels + "Cancel", timeoutMs = 45_000L)) {
+                    is AskUserAnswer.Answered -> {
+                        val trimmed = ZaraTamilCommandEngine.stripLeadingWakePhrase(ans.text.trim()).ifBlank { ans.text.trim() }
+                        val lowerAns = trimmed.lowercase(Locale.ROOT)
+                        if (lowerAns in setOf("cancel", "no", "stop", "vendam", "venam", "நிறுத்து", "வேண்டாம்")) {
+                            val cancelReply = if (tamil) "சரி, message cancel பண்ணிட்டேன்." else "Okay, message cancelled."
+                            return SingleStepResult(
+                                reply = cancelReply,
+                                toolArg = "$channelTag(cancelled)",
+                                toolResult = "cancelled",
+                                error = "message_cancelled",
+                            )
+                        }
+                        val chosen = ZaraTamilCommandEngine.matchDisambiguatedCandidate(lowerAns, candidates, optionLabels)
+                        if (chosen == null) {
+                            val retryQ = if (tamil) {
+                                "'$trimmed' புரியல. யாருக்கு message அனுப்பணும்னு சரியா சொல்லுங்க."
+                            } else {
+                                "I didn't match '$trimmed' to those contacts. Who would you like to message?"
+                            }
+                            return requestClarification(
+                                task = task.copy(clarificationRequired = true),
+                                understanding = understanding,
+                                remainingTasks = remainingTasks,
+                                question = retryQ,
+                                toolArg = "$channelTag(clarify_ambiguous_retry)",
+                                updatedEntities = entities.copy(contactName = null, phoneNumber = null, messageContent = body),
+                            )
+                        }
+                        AppContactsBridge.recordDisambiguationChoice(context, recipient, chosen.first, chosen.second)
+                        chosen.first to chosen.second
+                    }
+                    AskUserAnswer.Dismissed -> {
+                        val cancelReply = if (tamil) "சரி, message cancel பண்ணிட்டேன்." else "Okay, message cancelled."
+                        return SingleStepResult(reply = cancelReply, toolArg = "$channelTag(cancelled)", toolResult = "cancelled", error = "message_cancelled")
+                    }
+                    AskUserAnswer.Timeout -> {
+                        val timeoutReply = if (tamil) "நேரம் முடிஞ்சது, message cancel பண்ணிட்டேன்." else "Timed out waiting for contact selection."
+                        return SingleStepResult(reply = timeoutReply, toolArg = "$channelTag(timeout)", toolResult = "timeout", error = "message_timeout")
+                    }
+                    AskUserAnswer.Busy -> {
+                        val listText = optionLabels.mapIndexed { idx, label -> "${idx + 1}. $label" }.joinToString(", ")
+                        val busyQ = if (tamil) {
+                            "பல contacts இருக்கு: $listText. யாருக்கு message அனுப்பணும்?"
+                        } else {
+                            "Multiple contacts matched '$recipient': $listText. Who should I message?"
+                        }
+                        return requestClarification(
+                            task = task.copy(clarificationRequired = true),
+                            understanding = understanding,
+                            remainingTasks = remainingTasks,
+                            question = busyQ,
+                            toolArg = "$channelTag(clarify_ambiguous_recipient)",
+                            updatedEntities = entities.copy(contactName = null, phoneNumber = null, messageContent = body),
+                        )
+                    }
+                }
+            }
+        }
+
+        val (resolvedName, resolvedNumber) = resolvedPair
+        if (task.clarificationRequired || body.isNullOrBlank()) {
+            val q = if (isWhatsApp) {
+                if (tamil) "WhatsApp-ல $resolvedName-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $resolvedName on WhatsApp?"
+            } else {
+                if (tamil) "$resolvedName-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $resolvedName?"
+            }
+            return requestClarification(
+                task = task.copy(clarificationRequired = false),
+                understanding = understanding,
+                remainingTasks = remainingTasks,
+                question = q,
+                toolArg = "$channelTag(clarify_message,recipient=$resolvedName)",
+                recordedContactName = resolvedName,
+                updatedEntities = entities.copy(contactName = resolvedName, phoneNumber = resolvedNumber, messageContent = null),
+            )
+        }
+
+        return if (isWhatsApp) {
+            val res = ZaraTamilCommandEngine.openWhatsAppChatDetailed(
+                context = context,
+                recipient = resolvedName,
+                message = body,
+                tamil = tamil,
+                resolvedPhoneOverride = resolvedNumber,
+            )
+            SingleStepResult(
+                reply = res.replyText,
+                toolArg = "whatsapp(recipient=$resolvedName,message=<${body.length}c>)",
+                toolResult = res.replyText,
+                error = res.errorCode,
+                recordedContactName = resolvedName,
+                recordedOpenedApp = res.openedApp,
+            )
+        } else {
+            dispatchSmsPreFill(context, resolvedName, body, tamil, resolvedPhoneOverride = resolvedNumber)
+        }
+    }
+
     private fun requestClarification(
         task: VoiceSubTask,
         understanding: VoiceUnderstanding,
@@ -1011,10 +1250,11 @@ object VoiceTaskExecutor {
         toolArg: String,
         recordedContactName: String? = null,
         updatedEntities: ExtractedEntities = task.entities,
+        originalUtteranceOverride: String? = null,
     ): SingleStepResult {
         VoiceSessionContext.shared.setPendingClarification(
             task = task.copy(entities = updatedEntities),
-            originalUtterance = understanding.originalTranscript,
+            originalUtterance = originalUtteranceOverride ?: understanding.originalTranscript,
             question = question,
             remainingTasks = remainingTasks,
         )
@@ -1038,7 +1278,7 @@ object VoiceTaskExecutor {
         onBeforeCall: (() -> Unit)?,
         onStreamSentence: (suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit)?,
     ): ExecutionOutcome {
-        val cleanReply = userReply.trim()
+        val cleanReply = ZaraTamilCommandEngine.stripLeadingWakePhrase(userReply).ifBlank { userReply }.trim()
         VoiceSessionContext.shared.recordUserTurn(cleanReply, pending.task.intent.name)
         val snapshot = VoiceSessionContext.shared.snapshot()
 
@@ -1047,40 +1287,29 @@ object VoiceTaskExecutor {
             ZaraIntent.WHATSAPP_MESSAGE, ZaraIntent.SMS_MESSAGE -> {
                 val recipient = pTask.entities.contactName ?: pTask.entities.phoneNumber
                 if (recipient.isNullOrBlank()) {
-                    val cleanRec = VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply)
-                        ?: ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(cleanReply)
+                    val subEnt = understanding.subTasks.firstOrNull {
+                        it.intent == ZaraIntent.WHATSAPP_MESSAGE || it.intent == ZaraIntent.SMS_MESSAGE
+                    }?.entities
+                    val digits = subEnt?.phoneNumber ?: ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(cleanReply)
+                    val cleanRec = subEnt?.contactName
+                        ?: VoiceIntelligenceEngine.extractCleanContactEntity(cleanReply)
                         ?: cleanReply
-                    val q = if (pTask.intent == ZaraIntent.WHATSAPP_MESSAGE) {
-                        if (tamil) "WhatsApp-ல $cleanRec-க்கு என்ன message அனுப்பணும்?" else "What message should I send to $cleanRec on WhatsApp?"
-                    } else {
-                        if (tamil) "$cleanRec-க்கு என்ன SMS message அனுப்பணும்?" else "What SMS message should I send to $cleanRec?"
-                    }
-                    val digits = ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(cleanReply)
-                    VoiceSessionContext.shared.setPendingClarification(
-                        pTask.copy(
-                            entities = pTask.entities.copy(
-                                contactName = if (digits == null) cleanRec else null,
-                                phoneNumber = digits,
-                            ),
+                    val mergedBody = pTask.entities.messageContent?.takeIf { it.isNotBlank() }
+                        ?: subEnt?.messageContent?.takeIf { it.isNotBlank() }
+                    pTask.copy(
+                        clarificationRequired = false,
+                        entities = pTask.entities.copy(
+                            contactName = if (digits == null) cleanRec else null,
+                            phoneNumber = digits,
+                            messageContent = mergedBody,
                         ),
-                        pending.originalUtterance,
-                        q,
-                        remainingTasks,
                     )
-                    VoiceSessionContext.shared.recordAssistantTurn(text = q, contactName = cleanRec, actionSummary = "clarify_body")
-                    return ExecutionOutcome(
-                        handled = true,
-                        replyText = q,
-                        summaryTitle = pTask.intent.name.lowercase(Locale.ROOT).replace('_', ' ').replaceFirstChar { it.uppercase() },
-                        providerModel = "native_clarification",
-                        toolArguments = listOf("clarify_message_body"),
-                        toolResultSummary = q,
+                } else {
+                    pTask.copy(
+                        clarificationRequired = false,
+                        entities = pTask.entities.copy(messageContent = cleanReply),
                     )
                 }
-                pTask.copy(
-                    clarificationRequired = false,
-                    entities = pTask.entities.copy(messageContent = cleanReply),
-                )
             }
 
             ZaraIntent.SET_ALARM -> {
@@ -1162,11 +1391,18 @@ object VoiceTaskExecutor {
                 ),
             )
 
-            ZaraIntent.OPEN_APPLICATION -> pTask.copy(
-                rawClause = cleanReply,
-                clarificationRequired = false,
-                entities = pTask.entities.copy(targetApplication = cleanReply),
-            )
+            ZaraIntent.OPEN_APPLICATION -> {
+                val parsedApp = VoiceIntelligenceEngine.analyze("open $cleanReply")
+                    .subTasks
+                    .firstOrNull { it.intent == ZaraIntent.OPEN_APPLICATION }
+                    ?.entities
+                    ?.targetApplication
+                pTask.copy(
+                    rawClause = cleanReply,
+                    clarificationRequired = false,
+                    entities = pTask.entities.copy(targetApplication = parsedApp?.takeIf { it.isNotBlank() } ?: cleanReply),
+                )
+            }
 
             ZaraIntent.SET_TIMER -> {
                 val timerParse = VoiceIntelligenceEngine.analyze("set timer $cleanReply")
@@ -1187,11 +1423,18 @@ object VoiceTaskExecutor {
                 pTask.copy(clarificationRequired = false, entities = pTask.entities.copy(durationSeconds = secs))
             }
 
-            ZaraIntent.NAVIGATION -> pTask.copy(
-                rawClause = cleanReply,
-                clarificationRequired = false,
-                entities = pTask.entities.copy(location = cleanReply),
-            )
+            ZaraIntent.NAVIGATION -> {
+                val parsedLoc = VoiceIntelligenceEngine.analyze("navigate to $cleanReply")
+                    .subTasks
+                    .firstOrNull { it.intent == ZaraIntent.NAVIGATION }
+                    ?.entities
+                    ?.location
+                pTask.copy(
+                    rawClause = cleanReply,
+                    clarificationRequired = false,
+                    entities = pTask.entities.copy(location = parsedLoc?.takeIf { it.isNotBlank() } ?: cleanReply),
+                )
+            }
 
             ZaraIntent.YOUTUBE_SEARCH, ZaraIntent.YOUTUBE_PLAY, ZaraIntent.MUSIC_PLAYBACK,
             ZaraIntent.VIDEO_PLAY, ZaraIntent.VIDEO_CONTINUE, -> {
@@ -1216,7 +1459,7 @@ object VoiceTaskExecutor {
             return runOrderedTasks(
                 context = context,
                 orderedTasks = fallbackTasks,
-                understanding = understanding,
+                understanding = understanding.copy(originalTranscript = pending.originalUtterance),
                 snapshot = snapshot,
                 tamil = tamil,
                 isActiveConversation = isActiveConversation,
@@ -1228,7 +1471,7 @@ object VoiceTaskExecutor {
         return runOrderedTasks(
             context = context,
             orderedTasks = listOf(mergedTask) + remainingTasks,
-            understanding = understanding,
+            understanding = understanding.copy(originalTranscript = pending.originalUtterance),
             snapshot = snapshot,
             tamil = tamil,
             isActiveConversation = isActiveConversation,
@@ -1243,16 +1486,25 @@ object VoiceTaskExecutor {
         recipient: String,
         body: String,
         tamil: Boolean,
+        resolvedPhoneOverride: String? = null,
     ): SingleStepResult {
-        val number = ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(recipient)
-            ?: ZaraTamilCommandEngine.resolveContactNumber(context, recipient)?.second
-        if (number.isNullOrBlank()) {
-            val lookup = ZaraTamilCommandEngine.resolveContactLookup(context, recipient)
-            val errReply = if (lookup is ZaraTamilCommandEngine.ContactLookupResult.MissingPermission) {
-                if (tamil) "Contacts permission இல்ல, அதனால $recipient number எடுக்க முடியல." else "Contacts permission is needed to find $recipient's phone number."
-            } else {
-                if (tamil) "'$recipient' contact number கிடைக்கல, சரியான பேரு அல்லது number சொல்லுங்க." else "I couldn't find a saved number for '$recipient'."
+        val number = resolvedPhoneOverride?.takeIf { it.isNotBlank() }
+            ?: ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(recipient)
+            ?: when (val lookup = ZaraTamilCommandEngine.resolveContactLookup(context, recipient)) {
+                is ZaraTamilCommandEngine.ContactLookupResult.ExactUnique -> lookup.number
+                is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous -> {
+                    val names = lookup.candidates.take(4).joinToString(", ") { it.first }
+                    val msg = if (tamil) "பல contacts இருக்கு ($names). யாருக்கு SMS அனுப்பணும்?" else "Multiple contacts matched '$recipient': $names."
+                    return SingleStepResult(reply = msg, toolArg = "sms(recipient=$recipient)", toolResult = "ambiguous", error = "sms_recipient_ambiguous", recordedContactName = recipient)
+                }
+                ZaraTamilCommandEngine.ContactLookupResult.MissingPermission -> {
+                    val msg = if (tamil) "Contacts permission இல்ல, அதனால $recipient number எடுக்க முடியல." else "Contacts permission is needed to find $recipient's phone number."
+                    return SingleStepResult(reply = msg, toolArg = "sms(recipient=$recipient)", toolResult = "permission_required", error = "missing_contacts_permission", recordedContactName = recipient)
+                }
+                ZaraTamilCommandEngine.ContactLookupResult.NotFound -> null
             }
+        if (number.isNullOrBlank()) {
+            val errReply = if (tamil) "'$recipient' contact number கிடைக்கல, சரியான பேரு அல்லது number சொல்லுங்க." else "I couldn't find a saved number for '$recipient'."
             return SingleStepResult(
                 reply = errReply,
                 toolArg = "sms(recipient=$recipient)",
@@ -1271,8 +1523,9 @@ object VoiceTaskExecutor {
             reply = reply,
             toolArg = "sms(recipient=$recipient,message=<${body.length}c>)",
             toolResult = reply,
+            error = if (res.success) null else "sms_launch_failed",
             recordedContactName = recipient,
-            recordedOpenedApp = "Messages",
+            recordedOpenedApp = if (res.success) "Messages" else null,
         )
     }
 
@@ -1350,7 +1603,7 @@ object VoiceTaskExecutor {
     ): SingleStepResult {
         val isFailed = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.FAILED
         val isPlaying = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING
-        val title = result.videoTitle ?: result.query
+        val verifiedTitle = result.videoTitle?.takeIf { it.isNotBlank() }
         val openedApp = if (!isFailed) (result.targetPackage ?: fallbackOpenedApp) else null
         return SingleStepResult(
             reply = result.replyText,
@@ -1359,11 +1612,11 @@ object VoiceTaskExecutor {
             error = if (isFailed) failErrorCode else null,
             recordedSearchQuery = result.query,
             recordedVideoQuery = result.query,
-            recordedVideoTitle = title,
+            recordedVideoTitle = if (isPlaying) (verifiedTitle ?: result.query) else verifiedTitle,
             recordedVideoUrl = result.targetUrl,
             recordedOpenedApp = openedApp,
-            producedSongTitle = if (markProducedSong) title else null,
-            recordedMediaTitle = if (isPlaying) title else null,
+            producedSongTitle = if (markProducedSong && !isFailed) (verifiedTitle ?: result.query) else null,
+            recordedMediaTitle = if (isPlaying) (verifiedTitle ?: result.query) else null,
             recordedMediaApp = if (isPlaying) openedApp else null,
         )
     }

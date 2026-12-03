@@ -83,7 +83,7 @@ class AppDeviceBridge(
             VolumeDirection.DOWN -> "volume_down"
             VolumeDirection.MUTE -> "mute"
         }
-        return runCatching { svc.executeSystemAction(action) }.isSuccess
+        return runCatching { svc.executeSystemAction(action) }.getOrDefault(false)
     }
 
     override fun getDeviceStatus(): DeviceStatus {
@@ -198,22 +198,24 @@ class AppDeviceBridge(
             AgentLogger.Auto.i(
                 "type_text: no editable field at ($x,$y); tapping to open/focus, then retrying",
             )
-            runBlocking { svc.tapAwait(x, y) }
-            var typed = false
-            for (attempt in 0 until FOCUS_RETRY_ATTEMPTS) {
-                Thread.sleep(FOCUS_SETTLE_MS)
-                if (svc.performTextInput(text)) {
-                    typed = true
-                    break
+            runBlocking {
+                svc.tapAwait(x, y)
+                var typed = false
+                for (attempt in 0 until FOCUS_RETRY_ATTEMPTS) {
+                    delay(FOCUS_SETTLE_MS)
+                    if (svc.performTextInput(text)) {
+                        typed = true
+                        break
+                    }
                 }
+                // Still no editable node (React Native / Flutter / canvas field) → IME channel.
+                // The tap above focused the field, so the AURA keyboard can commit into it.
+                if (!typed) {
+                    AgentLogger.Auto.i("type_text: no editable node after tap; trying Zara AI keyboard (IME)")
+                    typed = svc.typeViaIme(text) == AuraAccessibilityService.ImeTypeOutcome.SUCCESS
+                }
+                typed
             }
-            // Still no editable node (React Native / Flutter / canvas field) → IME channel.
-            // The tap above focused the field, so the AURA keyboard can commit into it.
-            if (!typed) {
-                AgentLogger.Auto.i("type_text: no editable node after tap; trying Zara AI keyboard (IME)")
-                typed = runBlocking { svc.typeViaIme(text) } == AuraAccessibilityService.ImeTypeOutcome.SUCCESS
-            }
-            typed
         }.getOrDefault(false)
     }
 

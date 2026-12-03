@@ -4,7 +4,11 @@ import android.content.Context
 import android.util.Log
 import com.aura.aura_ui.agent.conversation.BrainChat
 import com.aura.aura_ui.agent.llm.GeminiThinkingWire
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -233,14 +237,19 @@ object VoiceFastBrain {
             }
         }
 
-        val ok = runCatching {
-            streamClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val call = streamClient.newCall(reqBuilder.build())
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        val ok = try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "fast SSE HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
                     return@use false
                 }
                 val source = resp.body?.source() ?: return@use false
                 while (!source.exhausted()) {
+                    coroutineContext.ensureActive()
                     val line = source.readUtf8Line() ?: break
                     if (!line.startsWith("data:")) continue
                     val payload = line.removePrefix("data:").trim()
@@ -255,9 +264,15 @@ object VoiceFastBrain {
                 flushSentence(force = true)
                 fullReply.isNotEmpty()
             }
-        }.onFailure {
-            Log.w(TAG, "fast SSE failed: ${it.message}")
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            call.cancel()
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "fast SSE failed: ${e.message}")
+            false
+        } finally {
+            cancelHook?.dispose()
+        }
 
         if (!ok || fullReply.isEmpty()) null else fullReply.toString()
     }

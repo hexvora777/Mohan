@@ -8,11 +8,14 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Background hybrid wake-word detector supporting BOTH **"Hey Zara"** and offline ONNX **"Hey AURA"**
@@ -63,8 +66,11 @@ class OpenWakeWordDetector(
         stop()
         onWakeWordCallback = null
         scope.launch {
-            standby.stopAndAwaitRelease()
-            standby.release()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                standby.stopAndAwaitRelease()
+                standby.release()
+            }
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancelChildren()
         }
     }
 

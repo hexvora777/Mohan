@@ -58,12 +58,16 @@ class AppSystemIntentBridge(context: Context) : SystemIntentBridge {
                 ) to "dialer"
             }
 
-            is SystemIntentSpec.ComposeSms -> Intent(
-                Intent.ACTION_SENDTO,
-                Uri.parse("smsto:${Uri.encode(spec.phoneNumber ?: "")}"),
-            ).apply {
-                putExtra("sms_body", spec.body)
-            } to "sms_composer"
+            is SystemIntentSpec.ComposeSms -> {
+                val cleanNumber = ZaraTamilCommandEngine.normalizeDialableNumber(spec.phoneNumber ?: "")
+                    .ifEmpty { (spec.phoneNumber ?: "").trim() }
+                Intent(
+                    Intent.ACTION_SENDTO,
+                    Uri.fromParts("smsto", cleanNumber, null),
+                ).apply {
+                    putExtra("sms_body", spec.body)
+                } to "sms_composer"
+            }
 
             is SystemIntentSpec.AddCalendarEvent -> Intent(
                 Intent.ACTION_INSERT,

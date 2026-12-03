@@ -26,7 +26,8 @@ class RemoteMcpManager private constructor(
         val connected = connections.filter { it.state.value is McpConnectionState.Connected }
         if (connected.isEmpty()) return null
         val remotes = connected.mapNotNull { c ->
-            (connector as? KtorMcpConnector)?.lastClient?.let { RemoteMcpToolSource(it, c.config.id) }
+            val ktor = connector as? KtorMcpConnector ?: return@mapNotNull null
+            (ktor.clientFor(c.config.id) ?: ktor.lastClient)?.let { RemoteMcpToolSource(it, c.config.id) }
         }
         if (remotes.isEmpty()) return null
         return CompositeMcpToolSource(listOf(inProcess) + remotes)

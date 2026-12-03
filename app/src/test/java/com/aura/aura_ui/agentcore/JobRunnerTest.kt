@@ -83,4 +83,24 @@ class JobRunnerTest {
         runner.poke("Swiggy: picked up")
         assertEquals(2, runs.size)
     }
+
+    @Test
+    fun `a failed or cancelled turn keeps the watch active and never notifies as success`() = runBlocking {
+        val chat = threads.create().id
+        val job = jobs.watch("Check parcel status", 15, 6, chat)!!
+        clock = job.nextRunMs
+        val failingRunner = JobRunner(
+            { _, text ->
+                runs += text
+                flowOf(AgentEvent.TurnEnded(TurnEnd.FAILED, "Network timeout"))
+            },
+            threads, jobs, now = { clock },
+        ) { _, text, _ -> notified += text }
+
+        failingRunner.runDue()
+        assertEquals(1, runs.size)
+        assertTrue(notified.isEmpty())
+        assertEquals(1, jobs.list().size)
+        assertEquals(clock + 15 * 60_000L, jobs.list().single().nextRunMs)
+    }
 }

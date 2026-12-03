@@ -233,7 +233,7 @@ object VoiceIntelligenceEngine {
     )
 
     private val LEADING_ORDER_MARKERS = Regex(
-        "(?i)^(?:firstly|first|secondly|second|then|next|finally|modhala|mothala|mudhalil|முதல்ல|முதலில்|அடுத்து)\\s*[,:-]*\\s+",
+        "(?i)^(?:firstly|first|secondly|second|then|finally|modhala|mothala|mudhalil|முதல்ல|முதலில்|அடுத்து|(?:next(?!\\s+(?:song|songs|music|paattu|pattu|video|videos|track|episode|one|பாட்டு|வீடியோ)\\b)))\\s*[,:-]*\\s+",
     )
 
     private val TRAILING_CASE_SUFFIX_REGEX = Regex(
@@ -386,37 +386,82 @@ object VoiceIntelligenceEngine {
         val clean = text.replace(Regex("\\s+"), " ").trim()
         if (clean.isEmpty()) return emptyList()
 
-        // First split on strong punctuation and explicit sequence markers (. ; athukku apram / apram / then)
-        val stage1 = HARD_SEQ_SPLIT_REGEX.split(clean)
-            .map { it.trim(' ', ',', '.', ';', '!', '?') }
+        // Protect quoted spans ("Hi. How are you?") and abbreviations (p.m., a.m., A.R., Dr., Mr.)
+        // before splitting on periods or sequence connectors.
+        val protectedSpans = mutableListOf<String>()
+        fun mask(src: String, regex: Regex): String = regex.replace(src) { mr ->
+            val token = "__ZPROT${protectedSpans.size}__"
+            protectedSpans += mr.value
+            token
+        }
+        fun restore(src: String): String {
+            var res = src
+            for (idx in protectedSpans.indices.reversed()) {
+                res = res.replace("__ZPROT${idx}__", protectedSpans[idx])
+            }
+            return res
+        }
+
+        val withMaskedQuotes = mask(clean, Regex("[\"“'‘][^\"”'’]{1,240}[\"”'’]"))
+        val safeClean = mask(
+            withMaskedQuotes,
+            Regex("(?i)(?:\\b(?:a\\.m|p\\.m|mr|mrs|ms|dr|prof|st|jr|sr|vs|etc)\\.|(?:\\b[a-z]\\.){2,})"),
+        )
+
+        // Protect unquoted "Now and Then" / "... and then ... nu message" bodies from premature HARD split
+        val stage1 = HARD_SEQ_SPLIT_REGEX.split(safeClean)
+            .map { restore(it).trim(' ', ',', '.', ';', '!', '?') }
             .filter { it.isNotBlank() }
 
-        // Next split comma-separated distinct actions ("Mohan-ku call pannu, apram ..." already split;
-        // catch bare comma like "First settings open pannu, Bluetooth off pannu")
-        val stage2 = mutableListOf<String>()
+        // Merge back accidental splits when a trailing fragment is just a bare noun ("song", "video", "m")
+        val mergedStage1 = mutableListOf<String>()
         for (chunk in stage1) {
+            val low = chunk.lowercase(Locale.ROOT)
+            if (mergedStage1.isNotEmpty() && low in setOf("song", "songs", "video", "videos", "nu", "endru")) {
+                mergedStage1[mergedStage1.lastIndex] = "${mergedStage1.last()} and then $chunk"
+            } else {
+                mergedStage1 += chunk
+            }
+        }
+
+        // Next split 2+ comma-separated distinct actions ("Settings open pannu, Bluetooth off pannu, alarm 7 AM vai")
+        val stage2 = mutableListOf<String>()
+        for (chunk in mergedStage1) {
             val commaParts = chunk.split(Regex("\\s*,\\s*")).filter { it.isNotBlank() }
-            if (commaParts.size == 2 && isIndependentClause(commaParts[0]) && isIndependentClause(commaParts[1])) {
-                stage2.addAll(commaParts)
+            if (commaParts.size >= 2) {
+                var acc = commaParts[0]
+                for (i in 1 until commaParts.size) {
+                    val nxt = commaParts[i]
+                    if (isIndependentClause(acc) && isIndependentClause(nxt)) {
+                        stage2.add(acc)
+                        acc = nxt
+                    } else {
+                        acc = "$acc, $nxt"
+                    }
+                }
+                stage2.add(acc)
             } else {
                 stage2.add(chunk)
             }
         }
 
-        // Finally examine `panni` / `pannittu` / `and` connectors carefully
+        // Examine ALL `panni` / `pannittu` / `and` connectors in each chunk (do not stop after 1st match)
         val out = mutableListOf<String>()
         for (chunk in stage2) {
-            val m = PARTICIPLE_SPLIT_REGEX.find(chunk)
-            if (m != null) {
+            var didSplit = false
+            for (m in PARTICIPLE_SPLIT_REGEX.findAll(chunk)) {
                 val left = chunk.substring(0, m.range.first).trim()
                 val right = chunk.substring(m.range.last + 1).trim()
                 if (left.isNotBlank() && right.isNotBlank() && shouldSplitParticiple(left, right)) {
                     out.addAll(segmentClauses(left))
                     out.addAll(segmentClauses(right))
-                    continue
+                    didSplit = true
+                    break
                 }
             }
-            out.add(chunk)
+            if (!didSplit) {
+                out.add(chunk)
+            }
         }
         return out.filter { it.isNotBlank() }
     }
@@ -449,10 +494,12 @@ object VoiceIntelligenceEngine {
             if (leftHasDemonstrativeVideoOrSong && rightOperatesInsideContainer) return false
         }
 
-        // Fuse same-container messaging: "WhatsApp open panni Amma-ku message anuppu"
+        // Fuse same-container messaging: "WhatsApp open panni Monisha sis-ku message pannu"
         val leftOpensMsgApp = containsAny(leftLower, "open", "launch", "திற", "ஓபன்") &&
-            containsAny(leftLower, "whatsapp", "வாட்ஸ்அப்", "messages", "sms")
-        val rightSendsMsg = containsAny(rightLower, "message", "msg", "sms", "anuppu", "send", "அனுப்பு")
+            containsAny(leftLower, "whatsapp", "வாட்ஸ்அப்", "messages", "sms", "telegram") &&
+            !containsAny(leftLower, "bluetooth", "wifi", "alarm", "torch")
+        val rightSendsMsg = containsAny(rightLower, "message", "msg", "sms", "text", "anuppu", "send", "sollu", "அனுப்பு") &&
+            !containsAny(rightLower, "bluetooth", "wifi", "alarm", "timer", "torch", "flashlight", "youtube")
         if (leftOpensMsgApp && rightSendsMsg) return false
 
         return true
@@ -462,10 +509,11 @@ object VoiceIntelligenceEngine {
         val l = text.lowercase(Locale.ROOT)
         return containsAny(
             l,
-            "open", "launch", "close", "call", "dial", "phone", "message", "msg", "sms", "send", "anuppu",
+            "open", "launch", "close", "call", "dial", "phone", "message", "msg", "sms", "text", "send", "anuppu", "anuppunga",
             "search", "find", "play", "watch", "suggest", "recommend", "set", "alarm", "timer", "off", "on", "disable", "enable",
             "settings", "bluetooth", "wifi", "wi-fi", "torch", "flashlight", "volume", "battery", "storage", "weather",
-            "pannu", "podu", "vai", "thira", "kaattu", "sollu", "padi",
+            "pause", "stop", "resume", "mute", "skip", "next", "navigate", "remind", "reminder", "read", "notification", "notifications", "number",
+            "pannu", "pannunga", "podu", "podunga", "vai", "vainga", "thira", "kaattu", "sollu", "sollunga", "padi", "paaru", "paarunga",
             "திற", "ஓபன்", "கால்", "போன்", "அனுப்பு", "மெசேஜ்", "தேடு", "போடு", "சொல்லு", "வை", "ஆன்", "ஆஃப்", "பண்ணு", "ப்ளே", "பிளே", "பாரு",
         )
     }
@@ -509,7 +557,8 @@ object VoiceIntelligenceEngine {
         }
 
         // 3. Music Recommendation WITHOUT immediate search/playback in same clause
-        val mentionsSuggest = containsAny(lower, *MEDIA_SUGGEST_WORDS.toTypedArray()) &&
+        val mentionsSuggest = (containsAny(lower, "suggest", "recommend", "recommendation", "பரிந்துரை", "சஜஸ்ட்") ||
+            (containsAny(lower, *MEDIA_SUGGEST_WORDS.toTypedArray()) && !containsAny(lower, "play", "watch", "listen", "podu", "போடு", "ப்ளே", "பிளே"))) &&
             containsAny(lower, *MEDIA_NOUN_WORDS.toTypedArray()) &&
             !containsAny(lower, "youtube", "youtubela", "யூடியூப்", "spotify")
         if (mentionsSuggest) {
@@ -577,15 +626,17 @@ object VoiceIntelligenceEngine {
             )
         }
         val explicitVolumeIntent = (containsAny(lower, "volume", "வால்யூம்") &&
-            (containsAny(lower, "up", "down", "mute", "silent", "full", "max", "high", "low", "kootu", "kammi", "kurai", "ethi", "அதிகம்", "குறை", "ம்யூட்", "ஏத்து") ||
-                Regex("volume\\s*\\d{1,3}", RegexOption.IGNORE_CASE).containsMatchIn(lower))) ||
+            (containsAny(lower, "up", "down", "increase", "decrease", "raise", "reduce", "lower", "mute", "silent", "full", "max", "high", "low", "kootu", "kammi", "kurai", "ethi", "அதிகம்", "குறை", "ம்யூட்", "ஏத்து") ||
+                Regex("(?:volume|\\bto\\b|\\bby\\b)\\s*\\d{1,3}", RegexOption.IGNORE_CASE).containsMatchIn(lower))) ||
             (!mentionsMediaDomain && containsAny(lower, "sound", "சத்தம்") &&
-                containsAny(lower, "up", "down", "mute", "silent", "full", "max", "high", "low", "kootu", "kammi", "kurai", "ethi", "அதிகம்", "குறை", "ம்யூட்", "ஏத்து"))
+                containsAny(lower, "up", "down", "increase", "decrease", "mute", "silent", "full", "max", "high", "low", "kootu", "kammi", "kurai", "ethi", "அதிகம்", "குறை", "ம்யூட்", "ஏத்து"))
         if (explicitVolumeIntent) {
             return sub(order, rawClause, lower, ZaraIntent.VOLUME_CONTROL, "adjust_volume", ExtractedEntities(settingName = "volume"))
         }
-        if ((containsAny(lower, "battery", "பேட்டரி", "சார்ஜ்") && containsAny(lower, "evlo", "evalavu", "level", "percent", "status", "sollu", "check", "எவ்வளவு", "சொல்லு")) ||
-            (containsAny(lower, "storage", "சேமிப்பகம்", "memory", "space") && containsAny(lower, "evlo", "evalavu", "free", "space", "sollu", "check", "status", "எவ்வளவு", "சொல்லு"))
+        if ((containsAny(lower, "battery", "பேட்டரி", "சார்ஜ்", "charge") &&
+                containsAny(lower, "evlo", "evalavu", "level", "percent", "percentage", "status", "sollu", "check", "what", "irukku", "எவ்வளவு", "சொல்லு")) ||
+            (containsAny(lower, "storage", "சேமிப்பகம்", "memory", "space") &&
+                containsAny(lower, "evlo", "evalavu", "free", "space", "sollu", "check", "status", "what", "எவ்வளவு", "சொல்லு"))
         ) {
             return sub(order, rawClause, lower, ZaraIntent.DEVICE_STATUS, "read_device_status", ExtractedEntities())
         }
@@ -595,20 +646,21 @@ object VoiceIntelligenceEngine {
             if (containsAny(lower, "show", "list", "kaattu", "எத்தனை", "காட்டு")) {
                 return sub(order, rawClause, lower, ZaraIntent.SHOW_ALARMS, "show_alarms", ExtractedEntities())
             }
-            if (!containsAny(lower, "cancel", "delete", "remove", "நிறுத்து", "ரத்து")) {
-                val parsed = parseAlarmEntities(lower)
-                val needsTime = parsed.alarmHour == null
-                return sub(
-                    order,
-                    rawClause,
-                    lower,
-                    ZaraIntent.SET_ALARM,
-                    "set_alarm",
-                    parsed,
-                    clarificationRequired = needsTime,
-                    clarificationReason = if (needsTime) "missing_alarm_time" else null,
-                )
+            if (containsAny(lower, "cancel", "delete", "remove", "off", "turn off", "disable", "நிறுத்து", "ரத்து")) {
+                return sub(order, rawClause, lower, ZaraIntent.SHOW_ALARMS, "manage_alarms", ExtractedEntities())
             }
+            val parsed = parseAlarmEntities(lower)
+            val needsTime = parsed.alarmHour == null
+            return sub(
+                order,
+                rawClause,
+                lower,
+                ZaraIntent.SET_ALARM,
+                "set_alarm",
+                parsed,
+                clarificationRequired = needsTime,
+                clarificationReason = if (needsTime) "missing_alarm_time" else null,
+            )
         }
         if (containsAny(lower, "timer", "டைமர்")) {
             val secs = parseTimerSeconds(lower)
@@ -624,13 +676,23 @@ object VoiceIntelligenceEngine {
             )
         }
 
-        // 6. WhatsApp / SMS Messaging
+        // 6. WhatsApp / SMS Messaging (guarded against reads, calls, bare "SMS open pannu", or media titles)
         val mentionsWhatsapp = containsAny(lower, "whatsapp", "watsapp", "வாட்ஸ்அப்")
         val mentionsExplicitMsgNoun = containsAny(lower, "message", "msg", "sms", "மெசேஜ்")
         val mentionsMessageVerb = containsAny(lower, "message", "msg", "sms", "text", "anuppu", "send", "மெசேஜ்", "அனுப்பு")
+        val isBareSmsAppOpen = !mentionsWhatsapp &&
+            containsAny(lower, "sms", "messages") &&
+            containsAny(lower, "open", "launch", "திற", "ஓபன்") &&
+            !containsAny(lower, "anuppu", "send", "to", "அனுப்பு") &&
+            !hasRecipientCaseMarker(lower)
+        val isMessagingCallOrRead = containsAny(lower, "missed call", "notification", "read", "படிக்க", "படி") ||
+            (mentionsWhatsapp && containsAny(lower, "call", "video call", "voice call", "கால்"))
         val blockMediaSendHijack = !mentionsWhatsapp && !mentionsExplicitMsgNoun &&
             (mentionsMediaDomain || containsAny(lower, "play", "watch", "listen", "podu", "file", "photo", "pdf"))
-        if (mentionsWhatsapp && (mentionsMessageVerb || hasRecipientCaseMarker(lower))) {
+        if (mentionsWhatsapp &&
+            !isMessagingCallOrRead &&
+            (mentionsMessageVerb || hasRecipientCaseMarker(lower))
+        ) {
             val (recipient, msgBody) = extractMessageEntities(rawClause, "whatsapp")
             val missingRecipient = recipient.isNullOrBlank()
             val missingBody = msgBody.isNullOrBlank()
@@ -656,8 +718,9 @@ object VoiceIntelligenceEngine {
         }
         if (mentionsMessageVerb &&
             !mentionsWhatsapp &&
+            !isBareSmsAppOpen &&
             !blockMediaSendHijack &&
-            !containsAny(lower, "missed call", "notification", "read")
+            !isMessagingCallOrRead
         ) {
             val (recipient, msgBody) = extractMessageEntities(rawClause, "sms")
             val missingRecipient = recipient.isNullOrBlank()
@@ -683,28 +746,48 @@ object VoiceIntelligenceEngine {
             )
         }
 
-        // 7. Phone Call (guarded against phone reviews, games like Call of Duty, media titles, or "தமிழ்ல பேசு")
+        // 7a. Contact Number Lookup ("Monisha phone number sollu", "Find Priya's number")
+        val asksContactNumber = containsAny(lower, "number", "phone number", "contact number", "நம்பர்", "காண்டாக்ட்") &&
+            containsAny(lower, "what", "find", "sollu", "sollunga", "tell", "check", "kaattu", "kattu", "look up", "enna", "சொல்லு", "காட்டு", "என்ன") &&
+            !containsAny(lower, "call", "dial", "ring", "call of duty", "கால்", "அழை", "கூப்பிடு", "கூப்டு", "message", "whatsapp")
+        if (asksContactNumber) {
+            val contact = extractCleanContactEntity(rawClause)
+            return sub(
+                order,
+                rawClause,
+                lower,
+                ZaraIntent.CONTACT_LOOKUP,
+                "lookup_contact",
+                ExtractedEntities(contactName = contact),
+                clarificationRequired = contact.isNullOrBlank(),
+                clarificationReason = if (contact.isNullOrBlank()) "missing_contact_name" else null,
+                confidence = 0.94f,
+            )
+        }
+
+        // 7b. Phone Call (guarded against phone reviews, games like Call of Duty, media titles, or "தமிழ்ல பேசு")
+        val isExplicitVideoCall = containsAny(lower, "video call", "வீடியோ கால்")
         val explicitlyTalkingToAssistant = containsAny(
             lower,
             "தமிழ்ல", "இங்கிலீஷ்", "tamil", "english", "zara", "en kooda", "என்கூட", "என் கூட",
         )
-        val nonCallPhonePhrase = mentionsMediaDomain ||
+        val nonCallPhonePhrase = (mentionsMediaDomain && !isExplicitVideoCall) ||
             containsAny(
                 lower,
                 "review", "unboxing", "price", "specs", "specification", "camera", "battery", "storage",
                 "call of duty", "open", "launch", "settings", "missed call", "history", "log",
                 "notification", "reminder", "வந்த கால்",
             )
-        val bareSpeakVerb = containsAny(lower, "பேசு", "பேசணும்")
+        val bareSpeakVerb = containsAny(lower, "பேசு", "பேசணும்", "pesu", "pesanum")
         val hasDirectCallVerb = containsAny(lower, "call", "dial", "ring", "கால்", "போன்", "அழை", "கூப்பிடு", "கூப்டு") ||
             Regex("(?i)\\b(kal|kaal|cal|fone)\\b").containsMatchIn(lower) ||
             (Regex("(?i)\\bphone\\b").containsMatchIn(lower) &&
                 (hasRecipientCaseMarker(lower) ||
                     containsAny(lower, "pannu", "pannunga", "panni", "number") ||
-                    ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(rawClause) != null)) ||
+                    ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(rawClause, minDigits = 3) != null)) ||
             (bareSpeakVerb && !explicitlyTalkingToAssistant && hasRecipientCaseMarker(lower))
         if (hasDirectCallVerb && !nonCallPhonePhrase) {
-            val phone = ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(rawClause)
+            val phone = ZaraTamilCommandEngine.extractPhoneNumberFromUtterance(rawClause, minDigits = 3)
             val contact = if (phone == null) extractCleanContactEntity(rawClause) else null
             val missing = phone == null && contact.isNullOrBlank()
             return sub(
@@ -732,6 +815,9 @@ object VoiceIntelligenceEngine {
         )
         val isExplicitSearchVerb = containsAny(lower, "search", "find", "தேடு", "தேடி")
         val hasPlayOrSearchVerb = isPlayVerb || isExplicitSearchVerb
+        val isFactualMediaQuestion = (Regex("^(?:what|why|how|who|when|where|tell\\s+me\\s+about|explain|do\\s+you\\s+know|i\\s+like|i\\s+love|enna|epdi|eppadi|என்ன|எப்படி|யார்|ஏன்)\\b").containsMatchIn(lower) ||
+            containsAny(lower, "about", "meaning", "lyrics", "yesterday")) &&
+            !hasPlayOrSearchVerb && !containsAny(lower, "open", "launch", "திற", "ஓபன்")
         val isExplicitContinueVerb = containsAny(lower, "continue", "again", "thodaru", "marupadiyum", "மறுபடியும்", "தொடரு", "மீண்டும்") ||
             (containsAny(lower, "resume") && containsAny(lower, "previous", "last", "munnadi", "that", "போன", "முன்னாடி"))
 
@@ -759,13 +845,17 @@ object VoiceIntelligenceEngine {
             )
         }
 
-        // 8b. Media Transport Controls (checked BEFORE YouTube/Video play so "YouTube video pause pannu" never restarts playback)
-        val hasTransportVerb = containsAny(lower, "pause", "stop", "resume", "next", "previous", "skip", "mute") ||
-            (mentionsMediaDomain && containsAny(lower, "நிறுத்து", "பாஸ்", "அடுத்த", "முந்தைய"))
+        // 8b. Media Transport Controls (guarded against titles like "Play Don't Stop Me Now song" or "Play Next to You song")
+        val looksLikeQuotedOrTitledMedia = Regex("^(?:play|listen\\s+to)\\s+(?:don'?t\\s+stop|next\\s+to)\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
+            Regex("[\"“'‘][^\"”'’]{2,}[\"”'’]").containsMatchIn(rawClause)
+        val hasTransportVerb = !looksLikeQuotedOrTitledMedia &&
+            (containsAny(lower, "pause", "stop", "resume", "next", "previous", "skip", "mute") ||
+                (mentionsMediaDomain && containsAny(lower, "நிறுத்து", "பாஸ்", "அடுத்த", "முந்தைய")))
         val hasMediaTransportNoun = mentionsMusicWord || mentionsVideoWord || mentionsYoutube ||
             containsAny(lower, "media", "playback", "audio")
         if ((hasMediaTransportNoun && hasTransportVerb) ||
-            containsAny(lower, "pause music", "pause song", "stop music", "stop song", "next song", "previous song", "skip song", "resume music")
+            (!looksLikeQuotedOrTitledMedia &&
+                containsAny(lower, "pause music", "pause song", "stop music", "stop song", "next song", "previous song", "skip song", "resume music"))
         ) {
             val mAction = when {
                 containsAny(lower, "pause", "பாஸ்") -> "pause"
@@ -788,16 +878,19 @@ object VoiceIntelligenceEngine {
             )
         }
 
-        val isFactualMediaQuestion = Regex("^(?:what|why|how|who|when|where|enna|epdi|eppadi|என்ன|எப்படி|யார்|ஏன்)\\b").containsMatchIn(lower) &&
-            !hasPlayOrSearchVerb && !containsAny(lower, "open", "launch", "திற", "ஓபன்")
         val hasPronounMediaRef = containsMediaPronoun(lower)
         val mentionsExplicitVideoNoun = containsAny(lower, *VIDEO_NOUN_WORDS.toTypedArray())
+        val mentionsThirdPartyMediaPlatform = containsAny(
+            lower,
+            "spotify", "jiosaavn", "saavn", "gaana", "wynk", "netflix", "prime video", "hotstar",
+            "instagram", "youtube music", "apple music", "ஸ்பாட்டிஃபை",
+        )
         val isLocalVideoCue = (mentionsExplicitVideoNoun || containsAny(lower, "vlc", "mx player")) &&
-            containsAny(lower, "local", "downloaded", "download", "gallery", "vlc", "mx player", "files", "storage", "phone-la", "device", "கேலரி") &&
-            (mentionsExplicitVideoNoun || isPlayVerb)
+            containsAny(lower, "local", "downloaded", "download", "gallery", "vlc", "mx player", "files", "storage", "device", "கேலரி") &&
+            (mentionsExplicitVideoNoun || isPlayVerb) && !isFactualMediaQuestion
 
         // 8c. YouTube Search / Play / Open / Pronoun / Contextual Video
-        if (mentionsYoutube && !isFactualMediaQuestion) {
+        if (mentionsYoutube && !mentionsThirdPartyMediaPlatform && !isFactualMediaQuestion) {
             val cleanQuery = extractSearchOrMediaQuery(rawClause, preserveSongsPlural = true)
             // Pure "YouTube open pannu" without search/play/pronoun -> OPEN_APPLICATION("YouTube")
             if (cleanQuery.isNullOrBlank() && !hasPlayOrSearchVerb && !hasPronounMediaRef) {
@@ -886,9 +979,11 @@ object VoiceIntelligenceEngine {
             )
         }
 
-        // 8d. Direct Video Playback without "YouTube" ("Anirudh new video play pannu", "Indha video open panni play pannu", "Play local video")
-        if ((mentionsExplicitVideoNoun || isLocalVideoCue) && !isFactualMediaQuestion &&
-            (hasPlayOrSearchVerb || hasPronounMediaRef || isLocalVideoCue || containsAny(lower, "open", "launch", "திற", "ஓபன்"))
+        // 8d. Direct Video Playback without "YouTube" (requires explicit play/search/pronoun/local intent; leave third-party platforms to AgentCore)
+        if ((mentionsExplicitVideoNoun || isLocalVideoCue) &&
+            !mentionsThirdPartyMediaPlatform &&
+            !isFactualMediaQuestion &&
+            (hasPlayOrSearchVerb || (hasPronounMediaRef && containsAny(lower, "play", "open", "launch", "podu", "paru", "திற", "ஓபன்", "போடு", "ப்ளே")) || isLocalVideoCue)
         ) {
             val cleanQuery = extractSearchOrMediaQuery(rawClause, preserveSongsPlural = true)
             if (isLocalVideoCue) {
@@ -959,13 +1054,12 @@ object VoiceIntelligenceEngine {
         }
 
         // 8e. Direct Song / Pronoun Playback without "YouTube" ("Athaye podu", "In the End song play pannu", "Play Beat It", "Send Me On My Way play pannu")
-        val mentionsSpotify = containsAny(lower, "spotify", "ஸ்பாட்டிஃபை")
         val implicitPlaySongPrefix = (Regex("(?i)^(?:play|listen\\s+to)\\s+.{2,}").containsMatchIn(lower) ||
             (isPlayVerb && (containsAny(lower, "podu", "போடு", "ப்ளே", "பிளே", "pannu", "pannunga", "panra") ||
                 Regex("(?i)\\b(?:play|listen|hear)\\s*$").containsMatchIn(lower)))) &&
             !containsAny(lower, "play store", "google play", "game", "cricket", "football", "chess", "ludo", "free fire", "bgmi", "pubg")
-        if (!mentionsSpotify && !isFactualMediaQuestion &&
-            (mentionsMusicWord || (hasPronounMediaRef && isPlayVerb) || implicitPlaySongPrefix)
+        if (!mentionsThirdPartyMediaPlatform && !isFactualMediaQuestion &&
+            ((mentionsMusicWord && hasPlayOrSearchVerb) || (hasPronounMediaRef && isPlayVerb) || implicitPlaySongPrefix)
         ) {
             val cleanQuery = extractSearchOrMediaQuery(rawClause, preserveSongsPlural = true)
             if (hasPronounMediaRef && cleanQuery.isNullOrBlank()) {
@@ -1024,9 +1118,14 @@ object VoiceIntelligenceEngine {
             }
         }
 
-        // 10. Simple App Launch ("Settings open pannu", "YouTube open pannu", "Open Chrome", or bare "Open pannu")
-        if (containsAny(lower, "open", "launch", "start", "திற", "ஓபன்", "திறக்க") &&
-            !containsAny(lower, "search", "find", "play", "type", "book", "order", "message", "தேடு")
+        // 10. Simple App Launch ("Settings open pannu", "Play Store open pannu", "Open Chrome", or bare "Open pannu")
+        val isFileOpenRequest = containsAny(lower, "pdf", "file", "files", "document", "doc", "resume", "photo", "screenshot", "image", "invoice") &&
+            !containsAny(lower, "google files", "files app")
+        val hasAppPlayExclusion = containsAny(lower, "play") && !containsAny(lower, "play store", "google play")
+        if (!isFileOpenRequest &&
+            !hasAppPlayExclusion &&
+            containsAny(lower, "open", "launch", "start", "திற", "ஓபன்", "திறக்க") &&
+            !containsAny(lower, "search", "find", "type", "book", "order", "message", "தேடு")
         ) {
             val matchedApp = detectKnownApp(lower) ?: extractAppNameCandidate(rawClause)
             if (!matchedApp.isNullOrBlank()) {
@@ -1147,70 +1246,76 @@ object VoiceIntelligenceEngine {
      */
     internal fun extractSearchOrMediaQuery(clean: String, preserveSongsPlural: Boolean = true): String? {
         val rawNoWake = stripPoliteRequestFillers(ZaraTamilCommandEngine.stripLeadingWakePhrase(clean)).trim()
-        // Explicit quotes protect any title verbatim ("In the End", "Play Date", etc.)
+        // Explicit quotes protect any title verbatim ("In the End", "Play Date", "Zara Zara", etc.)
         val quoted = Regex("[\"“'‘]([^\"”'’]{2,160})[\"”'’]").find(rawNoWake)?.groupValues?.getOrNull(1)?.trim()
         if (!quoted.isNullOrBlank()) {
             return quoted
         }
 
         val hadTrailingCommandVerb = Regex(
-            "(?i)(?:\\b(?:open|launch|start|search|find|play|watch|hear|listen|pannu|panni|pannittu|pannitu|panna|pannunga|panra|panren|podu|podunga|paadu|paru|paaru|kelu|kattu|kaattu|kaatu|sollu)\\b|(?:ஓபன்|திறந்து|திற|பண்ணிட்டு|பண்ணி|பண்ணுங்க|பண்ணு|பண்ண|போடுங்க|போடு|தேடி|தேடு|கேளு|பாரு|ப்ளே|பிளே))\\s*[,.!?-]*$",
+            "(?i)(?:\\b(?:open|launch|start|search|find|play|watch|hear|listen|pannu|panni|pannittu|pannitu|panna|pannunga|panra|panren|podu|podunga|paadu|paru|paaru|paarunga|kelu|kattu|kaattu|kaatu|sollu)\\b|(?:ஓபன்|திறந்து|திற|பண்ணிட்டு|பண்ணி|பண்ணுங்க|பண்ணு|பண்ண|போடுங்க|போடு|தேடி|தேடு|கேளு|பாரு|பாருங்க|ப்ளே|பிளே))\\s*[,.!?-]*$",
         ).containsMatchIn(rawNoWake)
 
         var s = rawNoWake
-            .replace(Regex("(?i)\\b(?:youtubela|youtube-la|youtube\\s+la|youtube|in\\s+youtube|on\\s+youtube|from\\s+youtube)\\b"), " ")
+            .replace(Regex("(?i)\\b(?:youtubela|youtube-la|youtube\\s+la|youtube|in\\s+youtube|on\\s+youtube|from\\s+youtube|phone-la|phone\\s+la)\\b"), " ")
             .replace(Regex("(?:^|\\s)(?:யூடியூப்ல|யூடியூபில்|யூடியூப்)(?=\\s|$|[,.!?-])"), " ")
             .replace(Regex("(?i)\\b(song|songs|video|videos|paattu|pattu|music)-(?:va|aa|a|ya)\\b"), "$1")
-            // Strip Tanglish/Tamil discourse verbs & particles (never strip interior English stopwords!)
+            // Strip Tanglish/Tamil discourse verbs & particles (never strip interior English stopwords or "zara" inside titles!)
             .replace(
-                Regex("(?i)\\b(?:hey\\s+zara|zara|panni|pannittu|pannitu|panna|pannu|pannunga|panra|panren|podu|podunga|paadu|paru|paaru|kelu|kattu|kaattu|kaatu|sollu|nu|oru|ethavathu|konjam|ippo|ipo|right\\s+now|please|pls)\\b"),
+                Regex("(?i)\\b(?:panni|pannittu|pannitu|panna|pannu|pannunga|panra|panren|podu|podunga|paadu|paru|paaru|paarunga|kelu|kattu|kaattu|kaatu|sollu|nu|oru|ethavathu|konjam|ippo|ipo|right\\s+now|please|pls)\\b"),
                 " ",
             )
             .replace(
-                Regex("(?:^|\\s)(?:ஓபன்|திறந்து|திற|பண்ணிட்டு|பண்ணி|பண்ணுங்க|பண்ணு|பண்ண|போடுங்க|போடு|தேடி|தேடு|கேளு|பாரு|ப்ளே|பிளே|இந்த|அந்த|இது|அது|அதையே|அதை|ஒரு|ஏதாவது|கொஞ்சம்|இப்போ|எனக்கு|இல்|ல)(?=\\s|$|[,.!?-])"),
+                Regex("(?:^|\\s)(?:ஓபன்|திறந்து|திற|பண்ணிட்டு|பண்ணி|பண்ணுங்க|பண்ணு|பண்ண|போடுங்க|போடு|தேடி|தேடு|கேளு|பாரு|பாருங்க|ப்ளே|பிளே|இந்த|அந்த|இது|அது|அதையே|அதை|ஒரு|ஏதாவது|கொஞ்சம்|இப்போ|எனக்கு|இல்|ல)(?=\\s|$|[,.!?-])"),
                 " ",
             )
             .replace(Regex("\\s*[,.:;!?-]+\\s*"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        // Strip framing verbs/demonstratives ONLY at the leading/trailing edges so internal words stay intact.
+        // Strip ONE leading framing action (so "Play Play Date" -> "Play Date", "Play Watch Dogs" -> "Watch Dogs")
         val leadingActionRegex = if (hadTrailingCommandVerb) {
             Regex("^(?:open|launch|start|search(?:\\s+for)?|find|watch|hear|listen(?:\\s+to)?|look\\s+up)\\b\\s*", RegexOption.IGNORE_CASE)
         } else {
             Regex("^(?:open|launch|start|search(?:\\s+for)?|find|play|watch|hear|listen(?:\\s+to)?|look\\s+up)\\b\\s*", RegexOption.IGNORE_CASE)
         }
-        val leadingDiscourseRegex = Regex("^(?:this|that|intha|indha|antha|andha|ithu|athu|atha|athaye|enakku|ennakku|ennaku|local|downloaded|vlc|mx\\s+player|gallery)\\b\\s*", RegexOption.IGNORE_CASE)
-        val trailingFramingRegex = Regex("\\s*\\b(?:open|launch|search|find|play|watch|hear|listen|la|-la|il|in|on|this|that|intha|indha|antha|andha|bro|machan)$", RegexOption.IGNORE_CASE)
+        s = s.replace(leadingActionRegex, "")
+            .replace(Regex("^(?:the\\s+(?:song|video)|this|that|intha|indha|antha|andha|ithu|athu|atha|athaye|enakku|ennakku|ennaku|local|downloaded|vlc|mx\\s+player|gallery|for)\\b\\s*", RegexOption.IGNORE_CASE), "")
+            .trim()
 
+        val trailingFramingRegex = Regex("\\s*\\b(?:open|launch|search|find|play|watch|hear|listen|la|-la|il|in|on|this|that|intha|indha|antha|andha|for\\s+me|bro|machan)$", RegexOption.IGNORE_CASE)
         var prev: String
         do {
             prev = s
-            s = s.replace(leadingActionRegex, "")
-                .replace(leadingDiscourseRegex, "")
-                .replace(trailingFramingRegex, "")
+            s = s.replace(trailingFramingRegex, "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
         } while (s != prev && s.isNotEmpty())
+
+        // Also trim residual "-va" / "-a" case ending if attached to a movie/song title ("Leo-va" -> "Leo")
+        s = s.replace(Regex("(?i)-(?:va|aa|a|ya)$"), "").trim()
 
         if (!preserveSongsPlural) {
             s = s.replace(Regex("(?i)\\b(?:song|songs|music|paattu|pattu|paatu)\\b"), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
         } else {
-            // If trailing singular media filler follows a specific title like "Leo song" -> "Leo", keep plural "Anirudh songs"!
+            // If trailing singular media filler follows a specific title like "Leo song" -> "Leo",
+            // keep plural "Anirudh songs" and single generic modifiers like "Tamil song" / "Love song"!
             val singularTail = Regex("^(?!songs?$)(.+?)\\s+(?:song|paattu|pattu|paatu|பாட்டு|பாடல்)$", RegexOption.IGNORE_CASE).matchEntire(s)
             if (singularTail != null) {
-                s = singularTail.groupValues[1].trim()
+                val head = singularTail.groupValues[1].trim()
+                if (head.lowercase(Locale.ROOT) !in setOf("tamil", "hindi", "english", "telugu", "malayalam", "love", "sad", "melody", "happy", "new", "latest")) {
+                    s = head
+                }
             }
         }
 
         val lower = s.lowercase(Locale.ROOT)
-        // Reject bare placeholder nouns/pronouns with no subject ("song", "music", "paattu", "video", "it", "that")
         if (lower in setOf(
                 "song", "songs", "music", "paattu", "pattu", "paatu", "video", "videos", "track", "audio",
                 "பாட்டு", "பாடல்", "மியூசிக்", "வீடியோ", "வீடியோஸ்",
-                "it", "that", "this", "athu", "ithu", "atha", "athaye",
+                "it", "that", "this", "athu", "ithu", "atha", "athaye", "next", "previous",
             )
         ) {
             return null
@@ -1233,23 +1338,46 @@ object VoiceIntelligenceEngine {
         return candidate.takeIf { it.length >= 2 }
     }
 
-    private fun extractMessageEntities(clause: String, channel: String): Pair<String?, String?> {
+    internal fun extractMessageEntities(clause: String, channel: String): Pair<String?, String?> {
         // 1. Extract quoted content first if present
         val quoted = Regex("[\"“'‘]([^\"”'’]{1,240})[\"”'’]").find(clause)
         val explicitQuotedBody = quoted?.groupValues?.getOrNull(1)?.trim()
 
-        val withoutQuotes = if (quoted != null) clause.removeRange(quoted.range) else clause
+        val withoutQuotes = (if (quoted != null) clause.removeRange(quoted.range) else clause)
+            .let { ZaraTamilCommandEngine.stripLeadingWakePhrase(it) }
+            // Strip leading container-open phrasing ("WhatsApp open panni Monisha sis-ku message pannu" -> "Monisha sis-ku message pannu")
+            .replace(
+                Regex("(?i)^(?:.*\\b)?(?:whatsapp|watsapp|messages?|sms|telegram|வாட்ஸ்அப்)(?:\\s*-?\\s*(?:la|il|in|on))?\\s+(?:open|launch|start|திற|ஓபன்)\\s*(?:panni|pannittu|pannitu|panna|pannu|pannunga|பண்ணிட்டு|பண்ணி)?\\s*"),
+                "",
+            )
+            .replace(Regex("(?i)^(?:please|pls|enakku|ennakku|ennaku|இந்த|அந்த|எனக்கு)\\s+"), "")
+            .trim()
 
-        // 2. Find explicit phone-number or contact recipient marker "<Name/Number>-ku / <Name> kitta / to <Name>"
+        // 2. Find explicit phone-number, dative Tanglish/Tamil, English "to <Name>", or imperative "<Verb> <Name>"
         var recipient: String? = null
         val digitRecipientMatch = Regex(
             "(?i)\\b((?:\\+?\\d[\\d\\s-]{5,15}\\d))(?:\\s*number)?(?:\\s*-\\s*(?:ukku|kku|ku|kitta)|\\s+(?:ukku|kku|ku|kitta))\\b",
         ).find(withoutQuotes)
+        val ignoredKuWords = setOf(
+            "enakku", "ennakku", "ennaku", "athukku", "adhukku", "ithukku", "idhukku",
+            "ethukku", "edukku", "naalaikku", "nalaikku", "innaikku", "innikku", "manikku",
+        )
         val tanglishRecipientMatch = Regex(
-            "(?i)\\b([A-Za-z][A-Za-z0-9\\s]{0,24}?)(?:-(?:ukku|kku|ku|kitta)|\\s+(?:ukku|kku|ku|kitta))\\b",
+            "(?i)\\b([A-Za-z][A-Za-z0-9\\s]{0,28}?)(?:-(?:ukku|kku|ku|kitta)|\\s+(?:ukku|kku|ku|kitta))\\b",
+        ).findAll(withoutQuotes).firstOrNull { mr ->
+            val raw = mr.groupValues[1].trim().lowercase(Locale.ROOT)
+            raw.split(Regex("\\s+")).lastOrNull() !in ignoredKuWords
+        }
+        val ignoredTamilDatives = setOf("என", "இன்னை", "இன்னி", "நாளை", "அது", "இது", "எது")
+        val tamilRecipientMatch = Regex("([\\u0B80-\\u0BFF]{2,20})(?:வுக்கு|ுக்கு|க்கு|கிட்ட)(?=\\s|$)")
+            .findAll(withoutQuotes)
+            .firstOrNull { mr -> mr.groupValues[1].trim() !in ignoredTamilDatives }
+        val toRecipientMatch = Regex(
+            "(?i)\\bto\\s+([A-Za-z][A-Za-z0-9\\s]{1,24}?)(?=\\s+(?:on|via|about|that|nu|saying|message|msg|sms|whatsapp|hi|hello)|\$)",
         ).find(withoutQuotes)
-        val tamilRecipientMatch = Regex("([\\u0B80-\\u0BFF]{2,20})(?:வுக்கு|ுக்கு|க்கு|கிட்ட)(?=\\s|$)").find(withoutQuotes)
-        val toRecipientMatch = Regex("(?i)\\bto\\s+([A-Za-z][A-Za-z0-9\\s]{1,24}?)(?=\\s+(?:on|via|about|that|nu|saying|message|msg|sms|whatsapp)|\$)").find(withoutQuotes)
+        val directVerbRecipientMatch = Regex(
+            "(?i)^(?:message|text|sms|whatsapp)\\s+([A-Za-z][A-Za-z0-9\\s]{1,24}?)(?=\\s+(?:on|via|that|nu|saying)|\$|\\s+[a-z0-9\"“'‘])",
+        ).find(withoutQuotes)
 
         val matchEndIndex: Int
         when {
@@ -1262,19 +1390,33 @@ object VoiceIntelligenceEngine {
                 matchEndIndex = tanglishRecipientMatch.range.last + 1
             }
             tamilRecipientMatch != null -> {
-                recipient = tamilRecipientMatch.groupValues[1].trim()
+                val stem = tamilRecipientMatch.groupValues[1].trim()
+                val rawHit = tamilRecipientMatch.value
+                recipient = if (rawHit.contains("ுக்கு") && !rawHit.contains("வுக்கு") && stem.length >= 2) {
+                    // Preserve virama candidate cleanly; contact lookup tries both stem & stem+virama
+                    stem + "\u0BCD"
+                } else {
+                    stem
+                }
                 matchEndIndex = tamilRecipientMatch.range.last + 1
             }
             toRecipientMatch != null -> {
                 recipient = cleanTrailingCaseMarkers(toRecipientMatch.groupValues[1])
                 matchEndIndex = toRecipientMatch.range.last + 1
             }
+            directVerbRecipientMatch != null -> {
+                recipient = cleanTrailingCaseMarkers(directVerbRecipientMatch.groupValues[1])
+                matchEndIndex = directVerbRecipientMatch.range.last + 1
+            }
             else -> matchEndIndex = 0
         }
 
-        // Remove channel/filler words from recipient if they accidentally prefixed it ("WhatsApp la Amma" -> "Amma")
+        // Clean accidental app/command/filler tokens from recipient ("open panni Monisha sis" -> "Monisha sis")
         recipient = recipient
-            ?.replace(Regex("(?i)\\b(?:whatsapp|watsapp|whatsapp-la|whatsappa|message|msg|sms|text|number|to|on|in|for|apram|first|வாட்ஸ்அப்|வாட்ஸ்அப்ல)\\b"), " ")
+            ?.replace(
+                Regex("(?i)\\b(?:whatsapp|watsapp|whatsapp-la|whatsappa|messages?|msg|sms|text|number|open|launch|start|panni|pannittu|pannitu|panna|pannu|pannunga|send|anuppu|to|on|in|for|apram|first|please|pls|hey|zara|aura|enakku|ennakku|வாட்ஸ்அப்|வாட்ஸ்அப்ல|ஓபன்|திற|பண்ணி|பண்ணிட்டு|எனக்கு)\\b"),
+                " ",
+            )
             ?.replace(Regex("^(?i)(?:la|-la)\\s+"), " ")
             ?.replace(Regex("\\s+"), " ")
             ?.trim()
@@ -1284,23 +1426,33 @@ object VoiceIntelligenceEngine {
             return recipient to explicitQuotedBody
         }
 
-        // 3. Extract unquoted Tanglish `... nu message anuppu` body after recipient
+        // 3. Extract unquoted Tanglish `... nu message anuppu` or English `saying ...` body after recipient
         val afterRecipient = if (matchEndIndex > 0 && matchEndIndex < withoutQuotes.length) {
             withoutQuotes.substring(matchEndIndex).trim()
         } else {
             ""
         }
-        val nuBody = Regex("(?i)^(.+?)\\s+(?:nu|endru|என்று|னு)\\s*(?:$channel|whatsapp|message|msg|sms|text|anuppu|send|podu|மெசேஜ்|அனுப்பு)?").find(afterRecipient)
-            ?.groupValues?.getOrNull(1)
-            ?.trim()
+        val nuBody = Regex("(?i)^(.+?)\\s+(?:nu|endru|என்று|னு)\\s*(?:$channel|whatsapp|message|msg|sms|text|anuppu|send|podu|pannu|மெசேஜ்|அனுப்பு)?")
+            .find(afterRecipient)?.groupValues?.getOrNull(1)?.trim()
             ?.takeIf { it.isNotBlank() && !isPureMessageCommandWord(it) }
+        val englishSayingBody = Regex("(?i)^(?:(?:on|via)\\s+(?:whatsapp|sms|messages)\\s+)?(?:saying|that)\\s+(.+?)\$")
+            .find(afterRecipient)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotBlank() && !isPureMessageCommandWord(it) }
+        val trailingDirectBody = if (nuBody == null && englishSayingBody == null && afterRecipient.isNotBlank()) {
+            afterRecipient
+                .replace(Regex("(?i)^(?:(?:on|via)\\s+(?:whatsapp|sms|messages)|message|msg|sms|text|send|anuppu)\\b\\s*"), "")
+                .trim()
+                .takeIf { it.isNotBlank() && !isPureMessageCommandWord(it) }
+        } else {
+            null
+        }
 
-        return recipient to nuBody
+        return recipient to (nuBody ?: englishSayingBody ?: trailingDirectBody)
     }
 
     private fun isPureMessageCommandWord(s: String): Boolean {
         val cleaned = s.lowercase(Locale.ROOT)
-            .replace(Regex("(?i)\\b(?:oru|intha|indha|message|msg|sms|text|whatsapp|watsapp|anuppu|anuppunga|send|podu|pannu|panna|panni)\\b"), " ")
+            .replace(Regex("(?i)\\b(?:oru|intha|indha|on|via|message|msg|sms|text|whatsapp|watsapp|anuppu|anuppunga|send|podu|pannu|pannunga|panna|panni)\\b"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         return cleaned.isBlank()
@@ -1313,17 +1465,23 @@ object VoiceIntelligenceEngine {
             else -> null
         }
 
-        val p = Pattern.compile("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|manikku|mani|மணிக்கு|மணி)?")
+        // Guard against relative durations like "In 20 minutes set alarm" being misread as 20:00 clock hour
+        val p = Pattern.compile("(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|manikku|mani|மணிக்கு|மணி)?")
         val m = p.matcher(lower)
         if (!m.find()) {
             return ExtractedEntities(targetApplication = "Clock", date = date)
         }
-        var hour = m.group(1)?.toIntOrNull() ?: return ExtractedEntities(targetApplication = "Clock", date = date)
         val minute = m.group(2)?.toIntOrNull() ?: 0
-        val mer = m.group(3)?.lowercase(Locale.ROOT).orEmpty().replace(".", "")
+        val merRaw = m.group(3)?.lowercase(Locale.ROOT).orEmpty().replace(".", "")
+        if (m.group(2) == null && merRaw.isEmpty() &&
+            Regex("(?i)\\b(?:in\\s+)?\\d+\\s*(?:min|mins|minute|minutes|நிமிடம்|நிமிஷம்|hour|hours|hr|hrs)\\b").containsMatchIn(lower)
+        ) {
+            return ExtractedEntities(targetApplication = "Clock", date = date)
+        }
+        var hour = m.group(1)?.toIntOrNull() ?: return ExtractedEntities(targetApplication = "Clock", date = date)
 
-        val isMorning = mer == "am" || containsAny(lower, "kaalaila", "kalaila", "morning", "காலை", "காலையில")
-        val isEveningNight = mer == "pm" || containsAny(lower, "saayangaalam", "evening", "night", "rathiri", "raathiri", "pm", "மாலை", "இரவு", "ராத்திரி", "madhiyam", "afternoon")
+        val isMorning = merRaw == "am" || containsAny(lower, "kaalaila", "kalaila", "morning", "காலை", "காலையில")
+        val isEveningNight = merRaw == "pm" || containsAny(lower, "saayangaalam", "evening", "night", "rathiri", "raathiri", "pm", "மாலை", "இரவு", "ராத்திரி", "madhiyam", "afternoon")
 
         if (isEveningNight && hour in 1..11) hour += 12
         if (isMorning && hour == 12) hour = 0
@@ -1341,15 +1499,19 @@ object VoiceIntelligenceEngine {
     }
 
     private fun parseTimerSeconds(lower: String): Int? {
-        val numMatch = Regex("(\\d+)\\s*(sec|second|seconds|min|minute|minutes|hour|hours|hr|hrs|நிமிடம்|நிமிஷம்|செகண்ட்|மணி)").find(lower)
-            ?: return null
-        val n = numMatch.groupValues[1].toIntOrNull() ?: return null
-        val unit = numMatch.groupValues[2].lowercase(Locale.ROOT)
-        return when {
-            unit.startsWith("h") || unit.contains("மணி") -> (n * 3600).coerceIn(1, 86_400)
-            unit.startsWith("m") || unit.contains("நிமி") -> (n * 60).coerceIn(1, 86_400)
-            else -> n.coerceIn(1, 86_400)
+        val matches = Regex("(\\d+)\\s*(sec|second|seconds|min|mins|minute|minutes|hour|hours|hr|hrs|நிமிடம்|நிமிஷம்|செகண்ட்|மணி)").findAll(lower).toList()
+        if (matches.isEmpty()) return null
+        var total = 0
+        for (m in matches) {
+            val n = m.groupValues[1].toIntOrNull() ?: continue
+            val unit = m.groupValues[2].lowercase(Locale.ROOT)
+            total += when {
+                unit.startsWith("h") || unit.contains("மணி") -> n * 3600
+                unit.startsWith("m") || unit.contains("நிமி") -> n * 60
+                else -> n
+            }
         }
+        return total.takeIf { it > 0 }?.coerceIn(1, 86_400)
     }
 
     private fun detectKnownApp(lower: String): String? =
@@ -1357,9 +1519,12 @@ object VoiceIntelligenceEngine {
             .sortedByDescending { it.key.length }
             .firstOrNull { (k, _) ->
                 if (k == "google" &&
-                    Regex("(?i)\\bgoogle\\s+(?:pay|wallet|authenticator|meet|photos|drive|docs|sheets|play)\\b")
+                    Regex("(?i)\\bgoogle\\s+(?:pay|wallet|authenticator|meet|photos|drive|docs|sheets|play|clock|files|translate)\\b")
                         .containsMatchIn(lower)
                 ) {
+                    return@firstOrNull false
+                }
+                if (k == "phone" && Regex("(?i)\\bphone\\s*-?\\s*(?:la|il)\\b").containsMatchIn(lower)) {
                     return@firstOrNull false
                 }
                 if (k.any { it in '\u0B80'..'\u0BFF' }) {
@@ -1370,8 +1535,8 @@ object VoiceIntelligenceEngine {
             }?.value
 
     private fun extractAppNameCandidate(rawClause: String): String? {
-        val cleaned = stripPoliteRequestFillers(rawClause)
-            .replace(Regex("(?i)\\b(?:open|launch|start|run|app|pannu|panna|pannunga|panra|pls|please|ippo|first|settings)\\b"), " ")
+        val cleaned = stripPoliteRequestFillers(ZaraTamilCommandEngine.stripLeadingWakePhrase(rawClause))
+            .replace(Regex("(?i)\\b(?:phone-la|phone\\s+la|open|launch|start|run|app|pannu|panna|pannunga|panra|pls|please|ippo|first|settings|la|-la)\\b"), " ")
             .replace(Regex("(?:^|\\s)(?:ஓபன்|திற|திறக்க|பண்ணு|ஆப்)(?=\\s|$)"), " ")
             .replace(Regex("\\s*[,.!?-]+\\s*"), " ")
             .replace(Regex("\\s+"), " ")

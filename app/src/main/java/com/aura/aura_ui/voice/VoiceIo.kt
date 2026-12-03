@@ -36,6 +36,9 @@ interface VoiceIo {
         /** Called when the voice transport enters recovery/reconnection. */
         fun onReconnecting(reason: String) {}
 
+        /** Called when transport setup/reconnection completes cleanly. */
+        fun onReconnected() {}
+
         /** Called whenever barge-in evaluation confirms or rejects an interruption while speaking. */
         fun onBargeInEvaluated(confirmed: Boolean, reason: String) {}
 

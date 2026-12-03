@@ -16,9 +16,14 @@ class KtorMcpConnector(
     private val clientVersion: String = "1.0.0",
 ) : McpConnector {
 
-    /** Exposed so [RemoteMcpToolSource] can reuse the same connected client. */
+    /** Exposed per server id so each [RemoteMcpToolSource] receives its own connected client. */
+    private val clientsByServer = java.util.concurrent.ConcurrentHashMap<String, Client>()
+
+    /** Most recently connected client (kept for backwards compatibility). */
     var lastClient: Client? = null
         private set
+
+    fun clientFor(serverId: String): Client? = clientsByServer[serverId]
 
     override suspend fun connect(config: McpServerConfig): ConnectOutcome {
         val token = secretStore.getToken(config.id)
@@ -26,11 +31,14 @@ class KtorMcpConnector(
         return try {
             client.connect(factory.transportFor(config, token))
             val tools = client.listTools()?.tools.orEmpty()
+            clientsByServer[config.id] = client
             lastClient = client
             ConnectOutcome.Ok(tools.size, McpPayloadGuard.sanitizeInstructions(client.serverInstructions))
         } catch (e: CancellationException) {
+            runCatching { client.close() }
             throw e
         } catch (t: Throwable) {
+            runCatching { client.close() }
             if (t.isUnauthorized()) ConnectOutcome.Unauthorized
             else ConnectOutcome.Error(t.message ?: t.javaClass.simpleName)
         }

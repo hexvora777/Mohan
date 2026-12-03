@@ -41,7 +41,7 @@ jobs:
 
       - name: Build Signed Release APK
         run: |
-          ./gradlew assembleRelease --stacktrace --no-daemon
+          ./gradlew :app:lintVitalRelease assembleRelease --stacktrace --no-daemon
 
       - name: Stage & Verify Signed APK Artifact
         run: |
@@ -67,9 +67,14 @@ jobs:
       - name: Create GitHub Release (Zara AI Assistant)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.17
-          name: "Zara AI Assistant v1.0.17 (AURA Intelligence Integration, Unified Context, Queued LiveVoice Streaming, Verified Video Playback & Security Parity)"
+          tag_name: v1.0.18
+          name: "Zara AI Assistant v1.0.18 (Phase 1 Autonomous Self-Repair: NLU, Clarification, AgentCore/MCP Bridges, Gemini Live & Audio Lifecycle)"
           body: |
+            ### What's New in v1.0.18
+            - **NLU, Clarification & Contact Resolution (`VoiceIntelligenceEngine`, `VoiceTaskExecutor`, `ZaraTamilCommandEngine`, `ContactResolver`, `ZaraVideoPlaybackEngine`)**: Fixed wake-word removal without corrupting names/songs (`"Sara-ku"`, `"Play Zara Zara"`), quote/abbreviation-safe 3+ clause segmentation (`"7 p.m."`, `"A.R. Rahman"`, quotes), honorific/contact-first WhatsApp & SMS clarification (`"ZARA WhatsApp open panni Monisha sis-ku message pannu."` resolves `"Monisha"` before asking body and preserves pre-supplied bodies across turns), honest `didPlaceCall`/`didOpenDialer`/`error` reporting, delta vs set volume adjustment, and guarded `ZaraVideoPlaybackEngine` playback verification.
+            - **AgentCore, Chat UI, MCP & Bridges (`AgentCore`, `AgentEngine`, `ModelGateway`, `JobRunner`, `ChatUi`, `BrainChat`, `ToolHub`, `ToolSources`, `KtorMcpConnector`, `ScopedToolRegistration`, `AuraAccessibilityService`)**: Fixed `TurnEnded(FAILED/CANCELLED)` & cancellation propagation so runs never spin indefinitely or falsely mark heartbeats complete, unified Chat UI task/clarification routing with `turnMutex`, isolated per-server MCP clients with 35s timeouts and honest null-result `isError`, added pre-emission `FallbackClient.executeStreaming` failover, and fixed `ComposeSms`/`typeTextAt`/lock-screen wake.
+            - **Gemini Live, Voice Lifecycle & Audio Arbitration (`ZaraVoiceArbiter`, `LiveVoice`, `LocalVoice`, `VoiceLoop`, `StandbyWakeListener`, `AuraTTSManager`, `AudioTranscriber`, `AuraOverlayService`)**: Fixed out-of-lock channel preemption and pending TTS callback completion, fixed `StandbyWakeListener` self-cancelling verification job, fenced `LiveVoice` setup/reconnect/resumption + `LocalVoice` startup fallback + audio focus ducking, cooled down dead STT keys while trying fallback providers, and guarded pending clarifications/HITL prompts across voice/overlay/lock-screen lifecycles.
+            ---
             ### What's New in v1.0.17
             - **Unified Conversation Context (`BrainChat`, `VoiceFastBrain`, `VoiceSessionContext`, `AgentCore`, `AgentEngine`, `VoiceTaskExecutor`, `AuraOverlayService`)**: Connected all 6 conversational & task lanes to a shared context window (`recentTurns`, `recommendedSong`, dedicated `videoQuery`/`videoTitle`/`videoUrl` slots, and `<voice_session_context>` handoff bridge into `AgentCore`), eliminating single-turn amnesia across overlay, Gemini Live, direct Tamil/Tanglish commands, and agent execution.
             - **Audio, STT, `LiveVoice` & `VoiceLoop` Reliability**: Replaced drop-prone `LiveVoice` streaming with serialized queued draining (`sayChunk`/`finishSayStream`), added generation fencing on `LocalVoice`, hardened Whisper language hints & `sanitizeSttOutput` hallucination guards, preserved `"Yes"`/`"No"`/`"ஆமா"`/`"இல்ல"`/`"Seri"` & pending clarification replies in acoustic echo checks, and expanded contact/Tanglish STT vocabularies + Tanglish transport phrases (`nillu`, `niruthu`, `thodaru`).

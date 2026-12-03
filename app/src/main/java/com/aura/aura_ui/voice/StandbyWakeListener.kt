@@ -113,11 +113,13 @@ class StandbyWakeListener(
         Log.d(TAG, "Standby wake listener stopped")
     }
 
-    suspend fun stopAndAwaitRelease() {
+    suspend fun stopAndAwaitRelease(cancelVerify: Boolean = true) {
         active = false
         armJob?.cancel()
         armJob = null
-        verifyJob?.cancel()
+        if (cancelVerify) {
+            verifyJob?.cancel()
+        }
         verifyJob = null
         closePipeOutput()
         val currentMic = mic
@@ -266,8 +268,7 @@ class StandbyWakeListener(
         // Retry cleanly while any outgoing AudioRecord finishes tearing down on Dispatchers.IO.
         var attempt = 0
         while (active && scope.isActive && attempt < 5) {
-            stream.start()
-            if (stream.running) return
+            if (stream.start() && stream.running) return
             attempt++
             delay(180L)
         }
@@ -304,7 +305,7 @@ class StandbyWakeListener(
 
             if (match != null && active) {
                 Log.i(TAG, "⚡ Wake word matched (Hey Zara): trailing='${match.trailingCommand}'")
-                stopAndAwaitRelease()
+                stopAndAwaitRelease(cancelVerify = false)
                 scope.launch(Dispatchers.Main) { onWake(match.trailingCommand) }
             }
         }
@@ -343,7 +344,7 @@ class StandbyWakeListener(
             val match = heard?.let(::extractWakeCommand)
             if (match != null && active) {
                 Log.i(TAG, "⚡ Wake word matched (Pipe): \"$heard\"")
-                stopAndAwaitRelease()
+                stopAndAwaitRelease(cancelVerify = false)
                 scope.launch(Dispatchers.Main) { onWake(match.trailingCommand) }
             }
         }

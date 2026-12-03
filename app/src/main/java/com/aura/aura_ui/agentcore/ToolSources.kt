@@ -124,11 +124,16 @@ class PhoneToolSource(context: Context) : ToolSource {
         val client = connected()
         val shot = shotFor(args)
         val result = client.callTool(name = name, arguments = args)
-        val content = result?.content.orEmpty()
+            ?: return SourceResult(
+                shot = shot,
+                text = "Tool '$name' returned no response.",
+                isError = true,
+            )
+        val content = result.content
         return SourceResult(
             shot = shot,
             text = content.filterIsInstance<TextContent>().joinToString("\n") { it.text.orEmpty() },
-            isError = result?.isError == true,
+            isError = result.isError == true,
             imagePng = content.filterIsInstance<ImageContent>().firstOrNull()
                 ?.let { runCatching { Base64.decode(it.data, Base64.DEFAULT) }.getOrNull() },
         )
@@ -358,7 +363,23 @@ class ConnectorToolSource(
     override val id: String = config.id
 
     /** The MCP transport streams over SSE; without the plugin every connect fails. */
-    private val http by lazy { HttpClient(OkHttp) { install(io.ktor.client.plugins.sse.SSE) } }
+    private val http by lazy {
+        HttpClient(OkHttp) {
+            install(io.ktor.client.plugins.sse.SSE)
+            install(io.ktor.client.plugins.HttpTimeout) {
+                connectTimeoutMillis = 10_000L
+                requestTimeoutMillis = 30_000L
+                socketTimeoutMillis = 30_000L
+            }
+            engine {
+                config {
+                    callTimeout(35, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+    private val connectMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile
     private var client: Client? = null
 
     @Volatile
@@ -424,16 +445,42 @@ class ConnectorToolSource(
      * - Contract: for calls the user started on a settings page, never for the model's.
      */
     suspend fun callDirect(tool: String, args: JsonObject): SourceResult {
-        val result = connected().callTool(name = tool, arguments = args)
+        val result = try {
+            connected().callTool(name = tool, arguments = args)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            resetConnection()
+            throw e
+        }
+            ?: return SourceResult(
+                text = "Connector tool '$tool' returned no response.",
+                isError = true,
+            )
         return SourceResult(
-            text = result?.content.orEmpty().filterIsInstance<TextContent>().joinToString("\n") { it.text.orEmpty() },
-            isError = result?.isError == true,
+            text = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text.orEmpty() },
+            isError = result.isError == true,
         )
     }
 
-    private suspend fun connected(): Client {
+    private suspend fun connected(): Client = kotlinx.coroutines.sync.Mutex().let { _ ->
         secret = token()
-        return client ?: open()
+        connectMutex.lock()
+        try {
+            client ?: open()
+        } finally {
+            connectMutex.unlock()
+        }
+    }
+
+    private suspend fun resetConnection() {
+        connectMutex.lock()
+        try {
+            runCatching { client?.close() }
+            client = null
+        } finally {
+            connectMutex.unlock()
+        }
     }
 
     private suspend fun open(): Client = run {
@@ -451,7 +498,7 @@ class ConnectorToolSource(
     }
 
     override suspend fun close() {
-        runCatching { client?.close() }
+        resetConnection()
         runCatching { http.close() }
     }
 

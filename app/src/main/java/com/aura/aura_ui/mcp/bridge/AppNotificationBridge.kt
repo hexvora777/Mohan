@@ -62,14 +62,21 @@ class AppNotificationBridge(context: Context) : NotificationBridge {
 
     private fun StatusBarNotification.toSnapshot(): NotificationSnapshot {
         val extras = notification.extras
+        val messagingFallback = runCatching {
+            val arr = extras?.getParcelableArray(Notification.EXTRA_MESSAGES)
+                ?: return@runCatching null
+            arr.mapNotNull { item -> (item as? android.os.Bundle)?.getCharSequence("text")?.toString()?.takeIf { it.isNotBlank() } }
+                .lastOrNull()
+        }.getOrNull()
         return NotificationSnapshot(
             key = key,
             packageName = packageName,
             appName = appLabel(packageName),
-            title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-            text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-                ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString(),
-            subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString(),
+            title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+            text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                ?: extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+                ?: messagingFallback,
+            subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString(),
             postedAtMs = postTime,
             isOngoing = isOngoing,
             isClearable = isClearable,

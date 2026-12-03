@@ -315,4 +315,91 @@ class VoiceIntelligenceEngineTest {
         assertEquals(ZaraIntent.OPEN_APPLICATION, galleryOpen.intent)
         assertEquals("Gallery", galleryOpen.targetApplication)
     }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Phase 1 Autonomous Audit & Self-Repair Regression Suite
+    // ──────────────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `phase1 - ZARA WhatsApp open panni Monisha sis-ku message pannu strips wake word and preserves clean contact`() {
+        val u = VoiceIntelligenceEngine.analyze("ZARA WhatsApp open panni Monisha sis-ku message pannu.")
+        assertEquals(ZaraIntent.WHATSAPP_MESSAGE, u.intent)
+        assertEquals(1, u.subTasks.size)
+        assertEquals("Monisha sis", u.contactName)
+        assertNull(u.messageContent)
+        assertTrue(u.clarificationRequired)
+    }
+
+    @Test
+    fun `phase1 - wake prefix never corrupts Sara-ku call pannu or Play Zara Zara`() {
+        val sara = VoiceIntelligenceEngine.analyze("Sara-ku call pannu")
+        assertEquals(ZaraIntent.PHONE_CALL, sara.intent)
+        assertEquals("Sara", sara.contactName)
+
+        val zaraSong = VoiceIntelligenceEngine.analyze("Play Zara Zara")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, zaraSong.intent)
+        assertEquals("Zara Zara", zaraSong.songTitle)
+    }
+
+    @Test
+    fun `phase1 - clause segmentation respects abbreviations quotes and 3-plus sequences`() {
+        val alarmAndWifi = VoiceIntelligenceEngine.analyze("Set alarm at 7 p.m. and then turn off wifi")
+        assertEquals(2, alarmAndWifi.subTasks.size)
+        assertEquals(ZaraIntent.SET_ALARM, alarmAndWifi.subTasks[0].intent)
+        assertEquals(19, alarmAndWifi.subTasks[0].entities.alarmHour)
+        assertEquals(0, alarmAndWifi.subTasks[0].entities.alarmMinute)
+        assertEquals(ZaraIntent.WIFI_CONTROL, alarmAndWifi.subTasks[1].intent)
+        assertEquals("off", alarmAndWifi.subTasks[1].entities.settingAction)
+
+        val abbrYt = VoiceIntelligenceEngine.analyze("Play A.R. Rahman songs on YouTube and lower volume")
+        assertEquals(2, abbrYt.subTasks.size)
+        assertEquals(ZaraIntent.YOUTUBE_PLAY, abbrYt.subTasks[0].intent)
+        assertTrue(abbrYt.subTasks[0].entities.searchQuery?.contains("Rahman", ignoreCase = true) == true)
+        assertEquals(ZaraIntent.VOLUME_CONTROL, abbrYt.subTasks[1].intent)
+
+        val quotedMsg = VoiceIntelligenceEngine.analyze("Send \"Hi. Hello.\" to Amma on WhatsApp and open YouTube")
+        assertEquals(2, quotedMsg.subTasks.size)
+        assertEquals(ZaraIntent.WHATSAPP_MESSAGE, quotedMsg.subTasks[0].intent)
+        assertEquals("Amma", quotedMsg.subTasks[0].entities.contactName)
+        assertEquals("Hi. Hello.", quotedMsg.subTasks[0].entities.messageContent)
+        assertEquals(ZaraIntent.OPEN_APPLICATION, quotedMsg.subTasks[1].intent)
+        assertEquals("YouTube", quotedMsg.subTasks[1].entities.targetApplication)
+
+        val threeComma = VoiceIntelligenceEngine.analyze("WiFi off pannu, Bluetooth on pannu, torch on pannu")
+        assertEquals(3, threeComma.subTasks.size)
+        assertEquals(listOf(ZaraIntent.WIFI_CONTROL, ZaraIntent.BLUETOOTH_CONTROL, ZaraIntent.FLASHLIGHT_CONTROL), threeComma.subTasks.map { it.intent })
+
+        val threePanni = VoiceIntelligenceEngine.analyze("WiFi off panni Bluetooth on panni torch on pannu")
+        assertEquals(3, threePanni.subTasks.size)
+        assertEquals(listOf(ZaraIntent.WIFI_CONTROL, ZaraIntent.BLUETOOTH_CONTROL, ZaraIntent.FLASHLIGHT_CONTROL), threePanni.subTasks.map { it.intent })
+    }
+
+    @Test
+    fun `phase1 - next song, Dont Stop Me Now, Watch Dogs, cancel alarm, emergency dial and navigation`() {
+        val nextSong = VoiceIntelligenceEngine.analyze("Next song")
+        assertEquals(ZaraIntent.MEDIA_CONTROL, nextSong.intent)
+        assertEquals("next", nextSong.subTasks[0].entities.mediaAction)
+
+        val dontStop = VoiceIntelligenceEngine.analyze("Play Don't Stop Me Now")
+        assertEquals(ZaraIntent.MUSIC_PLAYBACK, dontStop.intent)
+        assertEquals("Don't Stop Me Now", dontStop.songTitle)
+
+        val watchDogs = VoiceIntelligenceEngine.analyze("Play Watch Dogs trailer on YouTube")
+        assertEquals(ZaraIntent.YOUTUBE_PLAY, watchDogs.intent)
+
+        val cancelAlarm = VoiceIntelligenceEngine.analyze("Cancel alarm")
+        assertEquals(ZaraIntent.SHOW_ALARMS, cancelAlarm.intent)
+
+        val lookup = VoiceIntelligenceEngine.analyze("Monisha phone number sollu")
+        assertEquals(ZaraIntent.CONTACT_LOOKUP, lookup.intent)
+        assertEquals("Monisha", lookup.contactName)
+
+        val emergency = VoiceIntelligenceEngine.analyze("Call 100")
+        assertEquals(ZaraIntent.PHONE_CALL, emergency.intent)
+        assertEquals("100", emergency.phoneNumber)
+
+        val nav = VoiceIntelligenceEngine.analyze("Directions to Madurai")
+        assertEquals(ZaraIntent.NAVIGATION, nav.intent)
+        assertEquals("Madurai", nav.subTasks[0].entities.location)
+    }
 }

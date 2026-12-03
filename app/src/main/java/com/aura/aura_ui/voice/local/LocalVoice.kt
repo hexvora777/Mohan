@@ -69,6 +69,7 @@ class LocalVoice(
     private val bargeInGate = com.aura.aura_ui.voice.BargeInGate()
     private val listenGen = java.util.concurrent.atomic.AtomicLong(0L)
     private val speakingGen = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var activePiperToken: Long = 0L
     @Volatile private var cachedHints: List<String> = emptyList()
     @Volatile private var consecutiveCloudMisses = 0
 
@@ -91,7 +92,12 @@ class LocalVoice(
     override suspend fun open(): Boolean {
         if (useMoonshine) scope.launch(Dispatchers.Default) { runCatching { MoonshineStt.preload(context) } }
         scope.launch(Dispatchers.IO) { cachedHints = AudioTranscriber.safeContactNameHints(context) }
-        PiperSpeaker.preload(context, voice)
+        if (PiperSpeaker.isAvailable(context, voice)) {
+            PiperSpeaker.preload(context, voice)
+        } else {
+            // Pre-warm Android TTS engine so first utterance never drops on init race.
+            systemTts
+        }
         if (!useMoonshine && !AudioTranscriber.isAvailable(context) && !SpeechRecognizer.isRecognitionAvailable(context)) {
             listener.onTrouble("Download the on-device speech model or add an AI API key in Settings to talk to Zara AI.")
             return false
@@ -112,7 +118,10 @@ class LocalVoice(
         if (useMoonshine) {
             if (on) {
                 CommAudio.enter(context)
-                mic.start()
+                if (!mic.start()) {
+                    listening = false
+                    listener.onTrouble("Microphone permission or audio capture is unavailable.")
+                }
             } else {
                 mic.stop()
                 clearUtteranceBuffers()
@@ -154,15 +163,19 @@ class LocalVoice(
             }
             var attempt = 0
             while (!closed && listening && activeCloudVad && attempt < 5) {
-                cloudMic.start()
-                if (cloudMic.running) return@launch
+                if (cloudMic.start() && cloudMic.running) return@launch
                 attempt++
                 delay(180L)
             }
-            if (!cloudMic.running && !closed && listening && SpeechRecognizer.isRecognitionAvailable(context)) {
-                Log.w(TAG, "cloudMic could not start after retries — falling back to RecognizerEars")
+            if (!cloudMic.running && !closed && listening) {
                 activeCloudVad = false
-                startRecognizerEars()
+                if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                    Log.w(TAG, "cloudMic could not start after retries — falling back to RecognizerEars")
+                    startRecognizerEars()
+                } else {
+                    listening = false
+                    listener.onTrouble("Microphone permission or audio capture is unavailable.")
+                }
             }
         }
     }
@@ -244,7 +257,7 @@ class LocalVoice(
             utterance.toByteArray().also { utterance.reset() }
         }
         if (!speaking) listener.onUserSpeech(false)
-        if (!listening && !supportsBargeIn) return
+        if (!listening || speaking) return
         if (audio.size < MicStream.RATE * 2 * MIN_UTTERANCE_MS / 1000) return
         listener.onHearing("…")
         val wasCloudVad = activeCloudVad
@@ -283,7 +296,7 @@ class LocalVoice(
                         if (it !is CancellationException) Log.w(TAG, "transcription failed: ${it.message}")
                     }
                     .getOrNull()?.trim().orEmpty()
-                if (capturedGen != listenGen.get() || closed || (!listening && !supportsBargeIn) || (speaking && !supportsBargeIn)) {
+                if (capturedGen != listenGen.get() || closed || !listening || speaking) {
                     return@launch
                 }
                 listener.onHearing("")
@@ -312,12 +325,27 @@ class LocalVoice(
         val containsTamilScript = text.any { it in '\u0B80'..'\u0BFF' }
         val useEnglishPiper = !prefersTamil && !containsTamilScript && !com.aura.aura_ui.zara.ZaraLanguagePolicy.shouldUseTamilTts(text, prefersTamil)
         if (useMoonshine) CommAudio.enter(context)
-        val piper = if (useEnglishPiper) {
-            com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.PIPER) {
-                PiperSpeaker.stop()
-                systemTts.stop()
+        val piper = if (useEnglishPiper && PiperSpeaker.isAvailable(context, voice)) {
+            val piperTok = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.PIPER) {
+                stopSpeakingInternal("preempted_by_arbiter")
             }
-            PiperSpeaker.speak(context, text, voice, voiceChat = useMoonshine) { done(true, "piper_completed") }
+            activePiperToken = piperTok
+            val started = PiperSpeaker.speak(
+                context = context,
+                text = text,
+                voice = voice,
+                voiceChat = useMoonshine,
+                onFinished = { completed ->
+                    if (activePiperToken == piperTok) activePiperToken = 0L
+                    com.aura.aura_ui.zara.ZaraVoiceArbiter.release(piperTok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.PIPER)
+                    done(completed, if (completed) "piper_completed" else "piper_interrupted_or_failed")
+                },
+            )
+            if (!started) {
+                if (activePiperToken == piperTok) activePiperToken = 0L
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(piperTok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.PIPER)
+            }
+            started
         } else {
             false
         }
@@ -379,6 +407,11 @@ class LocalVoice(
     private fun stopSpeakingInternal(reason: String) {
         streamStarted = false
         bargeInGate.reset()
+        val piperTok = activePiperToken
+        activePiperToken = 0L
+        if (piperTok != 0L) {
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.release(piperTok, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.PIPER)
+        }
         if (!speaking) return
         speakingGen.incrementAndGet()
         speaking = false
@@ -400,7 +433,9 @@ class LocalVoice(
         listen(false)
         stopSpeaking()
         cloudMic.stop()
+        mic.stop()
         recognizer?.stop()
+        systemTts.release()
         CommAudio.leave(context)
     }
 
@@ -524,6 +559,8 @@ private class RecognizerEars(
                 if (!text.isNullOrBlank()) {
                     consecutiveNoMatch = 0
                     listener.onHeard(text)
+                    // Backup re-arm in case downstream drops echo/1-char text without toggling listen().
+                    if (shouldContinue()) scheduleRestart(350L)
                 } else {
                     scheduleRestart(180L)
                 }

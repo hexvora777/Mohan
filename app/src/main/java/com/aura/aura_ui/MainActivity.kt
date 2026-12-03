@@ -477,7 +477,11 @@ class MainActivity : FragmentActivity() {
         if (seedCommand == null) {
             com.aura.aura_ui.overlay.AuraOverlayService.showAndListen(this, source = "home_talk")
         } else {
-            com.aura.aura_ui.overlay.AuraOverlayService.show(this)
+            val runIntent = Intent(this, com.aura.aura_ui.overlay.AuraOverlayService::class.java).apply {
+                action = com.aura.aura_ui.overlay.AuraOverlayService.ACTION_RUN_TASK
+                putExtra(com.aura.aura_ui.overlay.AuraOverlayService.EXTRA_TASK_TEXT, seedCommand)
+            }
+            com.aura.aura_ui.compat.ForegroundServiceCompat.startSafely(this, runIntent)
         }
 
         // Only start wake word service if user has previously enabled it
@@ -812,6 +816,10 @@ class MainActivity : FragmentActivity() {
 
 
     override fun onDestroy() {
+        if (isFinishing && showingSettings) {
+            showingSettings = false
+            com.aura.aura_ui.overlay.AuraOverlayService.restore(this)
+        }
         super.onDestroy()
         refreshJob?.cancel()
         Log.d(TAG, "onDestroy: Activity destroyed")

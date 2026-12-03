@@ -84,7 +84,6 @@ object ZaraVideoPlaybackEngine {
     ): PlaybackStatus = when {
         playbackStatePlaying -> PlaybackStatus.PLAYING
         uiPlayerActive && foregroundMatchesPlayer && isMusicActive -> PlaybackStatus.PLAYING
-        uiPlayerActive && foregroundMatchesPlayer -> PlaybackStatus.PLAYING
         searchOrUiOpened -> PlaybackStatus.SEARCH_ONLY
         else -> PlaybackStatus.FAILED
     }
@@ -384,7 +383,12 @@ object ZaraVideoPlaybackEngine {
                         )
                     }
                 }
-                val candidate = selectBestVideoCandidate(elements, snapshot.lastVideoQuery.orEmpty(), sw, sh)
+                val queryHint = snapshot.lastVideoQuery?.takeIf { it.isNotBlank() } ?: snapshot.lastVideoTitle
+                val candidate = if (!queryHint.isNullOrBlank()) {
+                    selectBestVideoCandidate(elements, queryHint, sw, sh)
+                } else {
+                    null
+                }
                 if (candidate != null && runCatching { svc.tapAwait(candidate.bounds.centerX, candidate.bounds.centerY) }.getOrDefault(false)) {
                     delay(900L)
                     val ver = verifyPlaybackState(context, expectedPackage = fg, searchOpened = true)
@@ -602,6 +606,9 @@ object ZaraVideoPlaybackEngine {
         expectedPackage: String?,
         searchOpened: Boolean,
     ): VerificationSnapshot {
+        val svc = AuraAccessibilityService.instance
+        val fgPkg = if (svc != null) AppDeviceBridge(context).foregroundPackage() else null
+
         val bridge = AppMediaBridge(context)
         var sessionPlaying = false
         var activeTitle: String? = null
@@ -611,9 +618,9 @@ object ZaraVideoPlaybackEngine {
             val matched = if (expectedPackage != null) {
                 sessions.firstOrNull { it.packageName == expectedPackage }
             } else {
-                sessions.firstOrNull { it.packageName in VIDEO_PLAYER_PACKAGES && it.playbackState == "playing" }
-                    ?: sessions.firstOrNull { it.playbackState == "playing" }
-                    ?: sessions.firstOrNull()
+                sessions.firstOrNull { it.packageName == fgPkg && it.playbackState == "playing" }
+                    ?: sessions.firstOrNull { it.packageName in VIDEO_PLAYER_PACKAGES && it.playbackState == "playing" }
+                    ?: sessions.firstOrNull { it.packageName in VIDEO_PLAYER_PACKAGES }
             }
             if (matched != null) {
                 activePackage = matched.packageName
@@ -625,8 +632,6 @@ object ZaraVideoPlaybackEngine {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val isMusicActive = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
 
-        val svc = AuraAccessibilityService.instance
-        val fgPkg = if (svc != null) AppDeviceBridge(context).foregroundPackage() else null
         val uiElements = if (svc != null) runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList()) else emptyList()
         val uiPlayerActive = isVideoPlayerActiveInUi(uiElements, fgPkg)
         val fgMatches = fgPkg != null && (expectedPackage == null || fgPkg == expectedPackage || fgPkg in VIDEO_PLAYER_PACKAGES)

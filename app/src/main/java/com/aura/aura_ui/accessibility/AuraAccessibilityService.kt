@@ -1697,11 +1697,12 @@ class AuraAccessibilityService : AccessibilityService() {
 
     fun findNodesByText(text: String) = uiTreeExtractor.findNodesByText(text)
 
-    fun executeSystemAction(action: String, commandId: String? = null) {
-        val ack: (Boolean, String?) -> Unit = { ok, reason ->
+    fun executeSystemAction(action: String, commandId: String? = null): Boolean {
+        val ack: (Boolean, String?) -> Boolean = { ok, reason ->
             commandId?.let { sendGestureAck(it, ok, if (ok) null else reason) }
+            ok
         }
-        when (action.lowercase()) {
+        return when (action.lowercase()) {
             "control_torch", "control_flashlight", "toggle_flashlight", "flashlight_on", "flashlight_off" -> {
                 val ok = toggleFlashlight()
                 ack(ok, "Flashlight unavailable or failed to toggle")
@@ -1789,100 +1790,99 @@ class AuraAccessibilityService : AccessibilityService() {
             }
             "battery_saver_on", "power_saver_on" -> {
                 openBatterySaverSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "battery_saver_off", "power_saver_off" -> {
                 openBatterySaverSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "dark_mode_on" -> {
                 openDisplaySettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "dark_mode_off" -> {
                 openDisplaySettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "toggle_dark_mode" -> {
                 openDisplaySettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "location_on" -> {
                 openLocationSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "location_off" -> {
                 openLocationSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "toggle_location" -> {
                 openLocationSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "mobile_data_on", "data_on" -> {
                 openMobileDataSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "mobile_data_off", "data_off" -> {
                 openMobileDataSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "toggle_mobile_data", "toggle_data" -> {
                 openMobileDataSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "hotspot_on" -> {
                 openHotspotSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "hotspot_off" -> {
                 openHotspotSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "toggle_hotspot" -> {
                 openHotspotSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "nfc_on" -> {
                 openNfcSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "nfc_off" -> {
                 openNfcSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "toggle_nfc" -> {
                 openNfcSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "open_settings" -> {
                 openSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "open_wifi_settings" -> {
                 openWifiSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "open_bluetooth_settings" -> {
                 openBluetoothSettings()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             // Keyboard control actions
             "dismiss_keyboard" -> {
                 dismissKeyboard()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             "press_enter" -> {
-                performEnterAction()
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(performEnterAction(), "Enter action failed")
             }
             "press_search" -> {
                 pressKeyEvent(android.view.KeyEvent.KEYCODE_SEARCH)
-                commandId?.let { sendGestureAck(it, true, null) }
+                ack(true, null)
             }
             else -> {
                 AgentLogger.Auto.w("Unknown system action", mapOf("action" to action))
-                commandId?.let { sendGestureAck(it, false, "Unknown action: $action") }
+                ack(false, "Unknown action: $action")
             }
         }
     }

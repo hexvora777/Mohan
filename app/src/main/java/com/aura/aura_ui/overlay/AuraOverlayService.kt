@@ -510,6 +510,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
     /** Tracks whether this overlay session already played its opening greeting once. */
     @Volatile private var hasGreetedThisSession = false
+    @Volatile private var suppressNextPauseVoiceCut = false
 
     // ViewModel for conversation state (service-scoped)
     private val conversationViewModel = ConversationViewModel()
@@ -691,10 +692,24 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private fun answerPendingQuestion(text: String): Boolean {
         val pendingQ = AskUserBroker.shared.pending.value ?: return false
         if (text.isBlank()) return false
+        if (AskUserBroker.shared.isLocked()) {
+            val unlockMsg = "Please unlock your phone to answer that question."
+            conversationViewModel.addAssistantMessage(unlockMsg)
+            speak(unlockMsg, com.aura.aura_ui.voice.VoiceLoop.After.ANSWER)
+            return true
+        }
         val accepted = AskUserBroker.shared.answer(pendingQ.id, text.trim())
         if (accepted) {
             Log.i(TAG, "ask_user answered: \"${text.trim()}\"")
             conversationViewModel.addUserMessage(text.trim())
+            if (voiceOn) {
+                val localActive = agentRunJob?.isActive == true
+                val remoteActive = com.aura.aura_ui.services.RemoteRun.shared.active.value
+                voiceLoop.setExternalRunActive(localActive || remoteActive)
+                if (!localActive && !remoteActive) {
+                    voiceLoop.listen(reason = "hitl_answered")
+                }
+            }
         }
         return accepted
     }
@@ -712,9 +727,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // spoken "pause" only ever worked on typed input, which is exactly the reported
         // "it says paused but it is actually running".
         val lock = com.aura.aura_ui.services.ControlLockStore.shared
+        val hasVoiceClarificationPending =
+            com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null ||
+                com.aura.aura_ui.zara.ZaraTamilCommandEngine.hasPendingCall()
         val skipControlForStandby = lock.activeTask == null &&
             com.aura.aura_ui.zara.ZaraTamilCommandEngine.isStandbyVoiceCommand(text, text.lowercase(java.util.Locale.ROOT))
-        if (!skipControlForStandby && handleControlUtterance(text)) return
+        if (!hasVoiceClarificationPending && !skipControlForStandby && handleControlUtterance(text)) return
 
         // Spec 2026-08-02 — refuse new work while the human has the wheel, OUT LOUD.
         // Previously a new task ran silently while the pill read "Paused". A UI that
@@ -755,19 +773,20 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         var userLogged = false
 
         val outcome = try {
-            // Prepare conversation UI for fast conversational streaming if all steps are conversational QA
-            if (source == "voice" && com.aura.aura_ui.zara.VoiceFastBrain.isPureConversationalQuery(text) &&
+            val willStreamFastQa = source == "voice" &&
+                com.aura.aura_ui.zara.VoiceFastBrain.isPureConversationalQuery(text) &&
                 understanding.subTasks.size == 1 &&
                 understanding.intent in setOf(
                     com.aura.aura_ui.zara.ZaraIntent.CONVERSATION,
                     com.aura.aura_ui.zara.ZaraIntent.QUESTION_ANSWER,
                 )
-            ) {
+            if (source != "voice" || willStreamFastQa) {
                 conversationViewModel.clearAgentOutputs()
                 conversationViewModel.clearAgentSteps()
                 conversationViewModel.addUserMessage(text)
                 userLogged = true
                 conversationViewModel.updatePhase(ConversationPhase.THINKING)
+                com.aura.aura_ui.island.OriginIslandController.startThinking(this@AuraOverlayService, text.take(40))
                 com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
             }
 
@@ -899,7 +918,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 voiceLoop.finishStreamReply(outcome.replyText, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
             } else {
                 if (streamTts && streamedAny) voiceLoop.stopSpeaking()
-                com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, outcome.summaryTitle)
+                if (voiceOn) {
+                    com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, outcome.summaryTitle)
+                } else {
+                    com.aura.aura_ui.island.OriginIslandController.setStandby(this@AuraOverlayService)
+                }
                 finishRun(
                     reply = outcome.replyText,
                     card = null,
@@ -1083,7 +1106,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
     /** Say [text] in an open voice conversation, then do [then] with the mic; silent otherwise. */
     private fun speak(text: String, then: com.aura.aura_ui.voice.VoiceLoop.After) {
-        if (voiceOn) voiceLoop.reply(text, then) else conversationViewModel.updatePhase(ConversationPhase.IDLE)
+        if (voiceOn) {
+            voiceLoop.reply(text, then)
+        } else {
+            conversationViewModel.updatePhase(ConversationPhase.IDLE)
+            com.aura.aura_ui.island.OriginIslandController.setStandby(this)
+        }
     }
 
     /**
@@ -1106,6 +1134,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             com.aura.aura_ui.services.VoiceControl.Command.PAUSE,
             com.aura.aura_ui.services.VoiceControl.Command.STOP,
             -> {
+                suppressNextPauseVoiceCut = true
                 lock.pause()
                 "Paused. Say continue when you're ready."
             }
@@ -1388,9 +1417,15 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         }
         serviceScope.launch {
             com.aura.aura_ui.services.ControlLockStore.shared.pausedByHuman.collect { paused ->
-                if (paused && loop.active) {
-                    loop.stopSpeaking()
-                    loop.quiet()
+                if (paused) {
+                    val suppress = suppressNextPauseVoiceCut
+                    suppressNextPauseVoiceCut = false
+                    if (!suppress && loop.active) {
+                        loop.stopSpeaking()
+                        loop.quiet()
+                    }
+                } else {
+                    suppressNextPauseVoiceCut = false
                 }
             }
         }
@@ -1600,19 +1635,26 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             return START_NOT_STICKY
         }
 
-        // Starts that bypass show()/showAndListen() (the pause pill, the run-task action, a
-        // sticky restart) must not open the assistant or run a task while the gate blocks.
-        val opens = intent?.action.let { it == ACTION_SHOW || it == ACTION_SHOW_AND_LISTEN || it == ACTION_RUN_TASK || it == null }
-        if (opens && com.aura.aura_ui.remote.RemoteGateManager.isBlocked()) {
-            Log.w(TAG, "Remote gate blocks AURA — not opening the overlay")
+        // Do NOT resurrect the floating overlay automatically if the system recreated us with a null intent.
+        if (intent == null) {
+            Log.i(TAG, "System restarted AuraOverlayService with null intent — staying hidden")
             hideOverlay()
-            // Only when a person asked; a sticky restart (null intent) just stops quietly.
-            if (intent != null) com.aura.aura_ui.remote.GateEnforcer.openBlockScreen(this)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        when (intent?.action) {
+        // Starts that bypass show()/showAndListen() (the pause pill, the run-task action, a
+        // sticky restart) must not open the assistant or run a task while the gate blocks.
+        val opens = intent.action.let { it == ACTION_SHOW || it == ACTION_SHOW_AND_LISTEN || it == ACTION_RUN_TASK }
+        if (opens && com.aura.aura_ui.remote.RemoteGateManager.isBlocked()) {
+            Log.w(TAG, "Remote gate blocks AURA — not opening the overlay")
+            hideOverlay()
+            com.aura.aura_ui.remote.GateEnforcer.openBlockScreen(this)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_SHOW -> showOverlay()
             ACTION_SHOW_AND_LISTEN -> showOverlayAndStartListening(
                 openSource = intent.getStringExtra(EXTRA_OPEN_SOURCE),
@@ -1653,7 +1695,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     Log.i(TAG, "Cancel requested for a remote MCP run")
                     remoteRun.stopByUser()
                     com.aura.aura_ui.services.ControlLockStore.shared.resume()
-                    return START_STICKY
+                    return START_NOT_STICKY
                 }
                 Log.i(TAG, "Cancel task requested from notification")
                 // Stop an in-flight on-device agent loop (maxIterations=50) first.
@@ -1662,20 +1704,22 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 conversationViewModel.resetToIdle()
             }
             else -> {
-                // Default action: show overlay
+                // Default explicit action: show overlay
                 showOverlay()
             }
         }
 
-        // Return START_STICKY to restart service if killed
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         super.onDestroy()
-        
+
+        // Cancel any open HITL prompt so waiting runs never hang past service destruction.
+        runCatching { AskUserBroker.shared.cancelAll() }
+
         // Cleanup
         hideOverlay()
         // A window left attached after the service dies leaks and can strand a control the
@@ -1861,7 +1905,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         if (_isMinimized.value && AskUserBroker.shared.pending.value != null) restoreOverlay()
         if (!wakeCommand.isNullOrBlank()) {
             hasGreetedThisSession = true
-            if (!voiceOn) voiceLoop.start(greet = false)
+            if (!voiceOn) voiceLoop.start(greet = false, listenOnOpen = false)
             onVoiceHeard(wakeCommand)
             return
         }
@@ -1893,6 +1937,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         runCatching { episodeWriter.onConversationEnded(conversationViewModel.messages.value) }
 
         try {
+            if (!agentDriving && agentRunJob?.isActive == true) {
+                agentRunJob?.cancel()
+            }
             // Stop the visibility probe FIRST. A deliberate teardown must never
             // let a pending deadline fire and tell a user with a perfectly
             // healthy phone that their manufacturer is blocking AURA.
@@ -2905,7 +2952,15 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 val clip = android.content.ClipData.newPlainText("Zara AI Message", text)
                 clipboard.setPrimaryClip(clip)
             },
-            onMessageRetry = { message -> runOnDeviceAgent(message.text) },
+            onMessageRetry = { message ->
+                if (agentRunJob?.isActive != true) {
+                    if (voiceOn) {
+                        voiceLoop.stopSpeaking()
+                        voiceLoop.end()
+                    }
+                    runOnDeviceAgent(message.text)
+                }
+            },
             onMessageShare = { text ->
                 val shareIntent = Intent().apply {
                     action = Intent.ACTION_SEND
@@ -2921,8 +2976,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 conversationViewModel.deleteMessage(messageId)
             },
             onSuggestionClick = { suggestion ->
-                conversationViewModel.addRecentCommand(suggestion)
-                runOnDeviceAgent(suggestion)
+                if (agentRunJob?.isActive != true) {
+                    conversationViewModel.addRecentCommand(suggestion)
+                    if (voiceOn) {
+                        voiceLoop.stopSpeaking()
+                        voiceLoop.end()
+                    }
+                    runOnDeviceAgent(suggestion)
+                }
             },
             onClearChat = {
                 runCatching { episodeWriter.onConversationEnded(conversationViewModel.messages.value) }

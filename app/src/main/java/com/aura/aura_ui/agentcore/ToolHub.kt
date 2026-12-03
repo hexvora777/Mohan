@@ -282,11 +282,11 @@ class UserBroker(
 
     suspend fun ask(turn: TurnState, question: String, options: List<String>): String? {
         if (turn.mode == RunMode.BACKGROUND) return null
+        val promptId = UUID.randomUUID().toString()
         elsewhere(turn, question, options)?.let { routed ->
-            turn.emit(AgentEvent.UserPromptRequested(UUID.randomUUID().toString(), question, options))
             return routed.getOrNull()
         }
-        val prompt = Pending(UUID.randomUUID().toString(), question, options)
+        val prompt = Pending(promptId, question, options)
         val answer = CompletableDeferred<String?>()
         waiting[prompt.id] = answer
         _pending.update { it + prompt }
@@ -819,7 +819,6 @@ class ToolHub(
             }
             val verdict = SafetyGate.evaluate(request, turn.mode, turn.taint, settings())
             val chatKey = (verdict as? Verdict.Ask)?.takeIf { !it.unlocksEgress }?.let { SafetyGate.chatKey(request, turn.taint) }
-            if (verdict !is Verdict.Deny && SafetyGate.effectiveRisk(request) != ToolRisk.READ) turn.changed = true
             if (verdict !is Verdict.Allow) journal?.note(turn.runId, gateTitle(verdict), gateDetail(request, verdict, turn.taint.origins), ok = verdict !is Verdict.Deny)
             val outcome = when (verdict) {
                 is Verdict.Deny -> ToolOutcome(verdict.modelMessage, isError = true)
@@ -863,6 +862,7 @@ class ToolHub(
                 Verdict.Allow -> dispatch(args)
             }
             if (!outcome.isError) {
+                if (SafetyGate.effectiveRisk(request) != ToolRisk.READ) turn.changed = true
                 if (spec.origin == ToolOrigin.PHONE && spec.risk != ToolRisk.READ) turn.trace += Step.of(spec.name, args, traceLabel)
                 if (spec.name == SKILL_VIEW) turn.skillUsed = args["name"]?.jsonPrimitive?.contentOrNull
             }

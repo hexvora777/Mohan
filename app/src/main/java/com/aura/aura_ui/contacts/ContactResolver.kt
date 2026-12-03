@@ -85,8 +85,11 @@ class ContactResolver @Inject constructor(
         if (scored.isEmpty()) return ResolveResult.ManualEntry
 
         val top = scored.first()
+        val runnerUp = scored.getOrNull(1)
+        val clearWinner = runnerUp == null ||
+            (runnerUp.score <= THRESHOLD_AUTO && (top.score - runnerUp.score) >= 0.15f)
         return when {
-            top.score > THRESHOLD_AUTO && scored.size == 1 -> ResolveResult.AutoResolve(top)
+            top.score > THRESHOLD_AUTO && clearWinner -> ResolveResult.AutoResolve(top)
             top.score > THRESHOLD_DISAMBIGUATE -> ResolveResult.Disambiguate(scored)
             else -> ResolveResult.ManualEntry
         }
@@ -100,29 +103,32 @@ class ContactResolver @Inject constructor(
         val aliases = parseJsonArray(entity.aliases)
         val tokens = tokenize(entity.displayName)
         val primaryPhone = parseJsonArray(entity.phoneNumbers).firstOrNull() ?: ""
+        val variantQueries = buildVariantQueries(query)
 
         var bestScore = 0f
         var bestStage = MatchStage.EXACT
 
-        // Stage 1 — Exact
-        val exactScore = scoreExact(query, entity.displayName, aliases)
-        if (exactScore > bestScore) { bestScore = exactScore; bestStage = MatchStage.EXACT }
+        for (qVariant in variantQueries) {
+            // Stage 1 — Exact
+            val exactScore = scoreExact(qVariant, entity.displayName, aliases)
+            if (exactScore > bestScore) { bestScore = exactScore; bestStage = MatchStage.EXACT }
 
-        // Stage 2 — Prefix
-        val prefixScore = scorePrefix(query, tokens, aliases)
-        if (prefixScore > bestScore) { bestScore = prefixScore; bestStage = MatchStage.PREFIX }
+            // Stage 2 — Prefix
+            val prefixScore = scorePrefix(qVariant, tokens, aliases)
+            if (prefixScore > bestScore) { bestScore = prefixScore; bestStage = MatchStage.PREFIX }
 
-        // Stage 3 — Levenshtein
-        val levScore = scoreLevenshtein(query, tokens, aliases)
-        if (levScore > bestScore) { bestScore = levScore; bestStage = MatchStage.LEVENSHTEIN }
+            // Stage 3 — Levenshtein
+            val levScore = scoreLevenshtein(qVariant, tokens, aliases)
+            if (levScore > bestScore) { bestScore = levScore; bestStage = MatchStage.LEVENSHTEIN }
 
-        // Stage 4 — Phonetic
-        val phoneticScore = scorePhonetic(query, tokens, entity)
-        if (phoneticScore > bestScore) { bestScore = phoneticScore; bestStage = MatchStage.PHONETIC }
+            // Stage 4 — Phonetic
+            val phoneticScore = scorePhonetic(qVariant, tokens, entity)
+            if (phoneticScore > bestScore) { bestScore = phoneticScore; bestStage = MatchStage.PHONETIC }
 
-        // Stage 5 — Token sort ratio
-        val tokenScore = scoreTokenSort(query, entity.displayName)
-        if (tokenScore > bestScore) { bestScore = tokenScore; bestStage = MatchStage.TOKEN_SORT }
+            // Stage 5 — Token sort ratio
+            val tokenScore = scoreTokenSort(qVariant, entity.displayName)
+            if (tokenScore > bestScore) { bestScore = tokenScore; bestStage = MatchStage.TOKEN_SORT }
+        }
 
         if (bestScore < THRESHOLD_CANDIDATE) return null
 
@@ -150,19 +156,22 @@ class ContactResolver @Inject constructor(
 
     // Stage 2
     private fun scorePrefix(query: String, tokens: List<String>, aliases: List<String>): Float {
-        // Full name or alias starts with query
+        if (query.length < 2) return 0f
+        // Full token starts with query, or long token is prefix of query (skip 1-2 char initials like "R")
         for (token in tokens) {
-            if (token.startsWith(query) || query.startsWith(token)) return SCORE_PREFIX
+            if (token.startsWith(query) || (token.length >= 3 && query.startsWith(token))) return SCORE_PREFIX
         }
         for (alias in aliases) {
             val an = normalize(alias)
-            if (an.startsWith(query) || query.startsWith(an)) return SCORE_PREFIX
+            if (an.startsWith(query) || (an.length >= 3 && query.startsWith(an))) return SCORE_PREFIX
         }
         // Partial prefix: first 3+ characters match
         if (query.length >= 3) {
             val prefix3 = query.take(3)
             for (token in tokens) {
-                if (token.startsWith(prefix3)) return SCORE_PREFIX * (prefix3.length.toFloat() / query.length)
+                if (token.length >= 3 && token.startsWith(prefix3)) {
+                    return SCORE_PREFIX * (prefix3.length.toFloat() / query.length)
+                }
             }
         }
         return 0f
@@ -221,6 +230,29 @@ class ContactResolver @Inject constructor(
     // ─────────────────────────────────────────────────────────────────────────
     // Utilities
     // ─────────────────────────────────────────────────────────────────────────
+
+    private fun buildVariantQueries(normalizedQuery: String): List<String> {
+        val variants = linkedSetOf(normalizedQuery)
+        val strippedHonorifics = normalizedQuery
+            .replace(
+                Regex("(?i)(?:\\b(?:sister|sis|akka|thangachi|brother|bro|anna|annan|thambi|sir|madam|mam|ji|garu)\\b|அக்கா|அண்ணா|அண்ணன்|தம்பி|தங்கை|சார்|மேடம்)"),
+                " ",
+            )
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (strippedHonorifics.length >= 2) variants += strippedHonorifics
+        if (normalizedQuery.any { it in '\u0B80'..'\u0BFF' }) {
+            val translit = normalize(com.aura.aura_ui.zara.ZaraTamilCommandEngine.transliterateTamilToLatin(normalizedQuery))
+            if (translit.length >= 2) variants += translit
+        }
+        when (normalizedQuery) {
+            "அம்மா" -> variants.addAll(listOf("amma", "mom", "mother", "mummy"))
+            "அப்பா" -> variants.addAll(listOf("appa", "dad", "father", "daddy"))
+            "அண்ணா" -> variants.addAll(listOf("anna", "brother", "bro"))
+            "அக்கா" -> variants.addAll(listOf("akka", "sister", "sis"))
+        }
+        return variants.toList()
+    }
 
     /** Lowercase + collapse whitespace. Does not strip diacritics — DM handles that. */
     private fun normalize(s: String): String =

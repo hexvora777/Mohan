@@ -131,8 +131,12 @@ class AgentCore private constructor(private val app: Context) {
         if (turn.threadId !in surfaceThreads) {
             null
         } else {
-            val answer = AskUserBroker.shared.ask(question, options, ASK_TIMEOUT_MS)
-            Result.success((answer as? AskUserAnswer.Answered)?.text)
+            turn.emit(AgentEvent.UserPromptRequested(java.util.UUID.randomUUID().toString(), question, options))
+            when (val answer = AskUserBroker.shared.ask(question, options, ASK_TIMEOUT_MS)) {
+                is AskUserAnswer.Answered -> Result.success(answer.text)
+                AskUserAnswer.Busy -> Result.failure(IllegalStateException("Another prompt is already open"))
+                AskUserAnswer.Dismissed, AskUserAnswer.Timeout -> Result.success(null)
+            }
         }
     }
     private val keyStore = ProviderKeyStore(app)
@@ -380,14 +384,15 @@ class AgentCore private constructor(private val app: Context) {
      */
     fun handOff(threadId: String, text: String) {
         handedOff = threadId to text
-        app.startService(
+        com.aura.aura_ui.compat.ForegroundServiceCompat.startSafely(
+            app,
             Intent(app, AuraOverlayService::class.java)
                 .setAction(AuraOverlayService.ACTION_RUN_TASK)
                 .putExtra(AuraOverlayService.EXTRA_TASK_TEXT, text),
         )
     }
 
-    fun hasPendingHandOff(text: String): Boolean = handedOff?.second == text
+    fun hasPendingHandOff(text: String): Boolean = handedOff?.second?.trim() == text.trim()
 
     /**
      * Mirror a fast-path voice/ZARA exchange into the active surface Room thread so multi-turn
@@ -426,7 +431,7 @@ class AgentCore private constructor(private val app: Context) {
         contextNote: String? = null,
         onEvent: (AgentStreamEvent) -> Unit,
     ): String {
-        val fromChat = handedOff?.takeIf { it.second == text }?.first
+        val fromChat = handedOff?.takeIf { it.second.trim() == text.trim() }?.first
         handedOff = null
         val threadId = fromChat ?: if (remember) surfaceThread() else threads.create().id
         if (fromChat == null && remember && engine.steer(threadId, text)) return "Okay, I'll take that into account."
@@ -437,7 +442,10 @@ class AgentCore private constructor(private val app: Context) {
         com.aura.aura_ui.island.OriginIslandController.startThinking(app, text.take(40))
         lock.noteLocalRunStarted()
         var answer: String? = null
+        var endedEvent: AgentEvent.TurnEnded? = null
         var outOfTime = false
+        var cancelled = false
+        var finishedEmitted = false
         var actions = 0
         var failedActions = 0
         val startedAtMs = System.currentTimeMillis()
@@ -460,8 +468,10 @@ class AgentCore private constructor(private val app: Context) {
                         },
                     ).also { if (!event.ok && drivesPhone(event.tool)) failedActions++ }
                     is AgentEvent.TurnEnded -> {
+                        endedEvent = event
                         answer = event.message
                         outOfTime = event.end == TurnEnd.LIMIT
+                        if (event.end == TurnEnd.CANCELLED) cancelled = true
                     }
                     is AgentEvent.AssistantText -> if (!event.final) onEvent(AgentStreamEvent.Narration(event.text))
                     is AgentEvent.PlanUpdated -> onEvent(AgentStreamEvent.Plan(event.steps, event.done))
@@ -469,23 +479,39 @@ class AgentCore private constructor(private val app: Context) {
                     is AgentEvent.Card, is AgentEvent.TurnStarted, is AgentEvent.UserPromptRequested -> Unit
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+            throw e
         } finally {
-            surfaceThreads -= threadId
-            // A question still on screen belongs to a run that is over.
-            runCatching { AskUserBroker.shared.cancelAll() }
-            lock.noteLocalRunFinished()
-            com.aura.aura_ui.island.OriginIslandController.setStandby(app)
-            if (!remember) withContext(NonCancellable) { runCatching { threads.delete(threadId) } }
+            withContext(NonCancellable) {
+                surfaceThreads -= threadId
+                // A question still on screen belongs to a run that is over.
+                runCatching { AskUserBroker.shared.cancelAll() }
+                lock.noteLocalRunFinished()
+                com.aura.aura_ui.island.OriginIslandController.setStandby(app)
+                if (!remember) runCatching { threads.delete(threadId) }
+                if (cancelled && !finishedEmitted) {
+                    finishedEmitted = true
+                    runCatching { onEvent(AgentStreamEvent.Finished("Cancelled.")) }
+                }
+            }
         }
+        val failed = cancelled || endedEvent == null || endedEvent?.end == TurnEnd.FAILED
         // The thread keeps the task for SURFACE_THREAD_IDLE_MS, so "keep going" picks it up.
         val reply = (answer ?: "I couldn't finish that.") + if (outOfTime) KEEP_GOING_HINT else ""
         if (fromChat != null) {
             com.aura.aura_ui.agent.OnDeviceReport.forTurn(
-                reply, failed = answer == null, cancelled = false, paused = false,
-                durationMs = System.currentTimeMillis() - startedAtMs, actions = actions, failedActions = failedActions,
+                reply,
+                failed = failed,
+                cancelled = cancelled,
+                paused = lock.isPausedByHuman && lock.activeTask == null,
+                durationMs = System.currentTimeMillis() - startedAtMs,
+                actions = actions,
+                failedActions = failedActions,
                 trail = com.aura.aura_ui.services.StepPill.trail(),
             )?.let { runCatching { threads.append(fromChat, ItemKind.CARD, reportCard(it).encode()) } }
         }
+        finishedEmitted = true
         return reply.also { onEvent(AgentStreamEvent.Finished(it)) }
     }
 
@@ -731,8 +757,12 @@ class AgentCore private constructor(private val app: Context) {
 
 /** Wakes about every 15 minutes to run [AgentCore.tick]. */
 class AgentWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
-        runCatching { AgentCore.get(applicationContext).tick() }
-        return Result.success()
+    override suspend fun doWork(): Result = try {
+        AgentCore.get(applicationContext).tick()
+        Result.success()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        Result.retry()
     }
 }

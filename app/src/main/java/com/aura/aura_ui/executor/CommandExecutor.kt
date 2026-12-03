@@ -8,6 +8,7 @@ import com.aura.aura_ui.accessibility.AuraAccessibilityService
 import com.aura.aura_ui.accessibility.gesture.*
 import com.aura.aura_ui.data.Command
 import com.aura.aura_ui.data.CommandResult
+import com.aura.aura_ui.services.startActivityAsAura
 import com.aura.aura_ui.utils.AgentLogger
 import java.util.UUID
 
@@ -46,7 +47,7 @@ class CommandExecutor(private val context: Context) {
             val intent = context.packageManager.getLaunchIntentForPackage(packageName)
             if (intent != null) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
+                context.startActivityAsAura(intent)
                 AgentLogger.Auto.i("Launched app: $packageName")
                 CommandResult(success = true)
             } else {
@@ -73,7 +74,7 @@ class CommandExecutor(private val context: Context) {
             }
             val resolveInfo = context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
             if (resolveInfo != null) {
-                context.startActivity(intent)
+                context.startActivityAsAura(intent)
                 AgentLogger.Auto.i("Launched deep link: $uri${if (packageName != null) " via $packageName" else ""}")
                 CommandResult(success = true)
             } else {
@@ -266,8 +267,11 @@ class CommandExecutor(private val context: Context) {
                     requestScreenCapturePermissionPrompt()
                     CommandResult(success = false, error = "Screen capture permission required - prompt shown")
                 } else {
-                    service.captureScreen()
-                    CommandResult(success = true)
+                    if (service.captureScreen() != null) {
+                        CommandResult(success = true)
+                    } else {
+                        CommandResult(success = false, error = "Screenshot capture returned empty")
+                    }
                 }
             }
             "control_torch", "control_flashlight", "toggle_flashlight",
@@ -276,8 +280,8 @@ class CommandExecutor(private val context: Context) {
             "volume_up", "volume_down", "mute", "unmute",
             "brightness_up", "brightness_down",
             -> {
-                service.executeSystemAction(action)
-                CommandResult(success = true)
+                val ok = service.executeSystemAction(action)
+                if (ok) CommandResult(success = true) else CommandResult(success = false, error = "System action '$action' failed")
             }
             else -> CommandResult(success = false, error = "Unknown gesture action: $action")
         }
@@ -291,8 +295,11 @@ class CommandExecutor(private val context: Context) {
                 requestScreenCapturePermissionPrompt()
                 CommandResult(success = false, error = "Screen capture permission required - prompt shown")
             } else {
-                service.captureScreen()
-                CommandResult(success = true)
+                if (service.captureScreen() != null) {
+                    CommandResult(success = true)
+                } else {
+                    CommandResult(success = false, error = "Screenshot capture returned empty")
+                }
             }
         } catch (e: Exception) {
             AgentLogger.Auto.e("Screenshot capture failed", e)
@@ -308,7 +315,7 @@ class CommandExecutor(private val context: Context) {
                 putExtra("REQUEST_SOURCE", "command")
                 putExtra("FINISH_AFTER_PERMISSION", true)
             }
-            context.startActivity(intent)
+            context.startActivityAsAura(intent)
         } catch (e: Exception) {
             AgentLogger.Auto.e("Failed to start permission request activity", e)
         }

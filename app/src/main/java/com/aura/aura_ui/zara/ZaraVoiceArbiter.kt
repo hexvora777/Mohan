@@ -16,22 +16,36 @@ object ZaraVoiceArbiter {
 
     private val lock = ReentrantLock()
     private val generationCounter = AtomicLong(0L)
+    private var activePreemptor: (() -> Unit)? = null
 
     @Volatile
     var activeChannel: Channel = Channel.NONE
         private set
 
-    fun acquire(channel: Channel, onInterruptPrevious: () -> Unit = {}): Long = lock.withLock {
-        if (activeChannel != Channel.NONE && activeChannel != channel) {
-            runCatching { onInterruptPrevious() }
+    fun acquire(channel: Channel, onPreempt: () -> Unit = {}): Long {
+        val prevPreemptor: (() -> Unit)?
+        val token: Long
+        lock.withLock {
+            prevPreemptor = if (activeChannel != Channel.NONE && activeChannel != channel) {
+                activePreemptor
+            } else {
+                null
+            }
+            activeChannel = channel
+            activePreemptor = onPreempt
+            token = generationCounter.incrementAndGet()
         }
-        activeChannel = channel
-        generationCounter.incrementAndGet()
+        // Invoke outside lock to prevent lock-inversion deadlocks with TTS/AudioTrack/LiveVoice.
+        if (prevPreemptor != null) {
+            runCatching { prevPreemptor.invoke() }
+        }
+        return token
     }
 
     fun release(token: Long, channel: Channel) = lock.withLock {
         if (generationCounter.get() == token && activeChannel == channel) {
             activeChannel = Channel.NONE
+            activePreemptor = null
         }
     }
 
@@ -40,5 +54,6 @@ object ZaraVoiceArbiter {
     fun clearAll() = lock.withLock {
         generationCounter.incrementAndGet()
         activeChannel = Channel.NONE
+        activePreemptor = null
     }
 }
