@@ -180,6 +180,13 @@ class TurnState(
     private val steering = ArrayDeque<String>()
     private val notes = ArrayDeque<String>()
     private val failures = mutableMapOf<String, Int>()
+    private val completedMutatingCalls = ConcurrentHashMap<String, ToolOutcome>()
+
+    fun cachedMutatingOutcome(key: String): ToolOutcome? = completedMutatingCalls[key]
+
+    fun recordMutatingOutcome(key: String, outcome: ToolOutcome) {
+        if (!outcome.isError) completedMutatingCalls[key] = outcome
+    }
 
     /** What the model wrote alongside the tool calls now running. Shown with a commit's Allow prompt. */
     @Volatile
@@ -870,9 +877,28 @@ class ToolHub(
         }
 
         private suspend fun dispatch(args: JsonObject): ToolOutcome {
+            val isMutatingDomainCall = spec.risk != ToolRisk.READ && (
+                (spec.name.startsWith("zara_") &&
+                    spec.name !in setOf("zara_device_status", "zara_find_contacts", "zara_notifications_summary")) ||
+                    spec.name == "notification_action"
+                )
+            val idempKey = if (isMutatingDomainCall) callKey(args) else null
+            if (idempKey != null) {
+                turn.cachedMutatingOutcome(idempKey)?.let { cached ->
+                    journal?.note(turn.runId, "Idempotent reuse of ${spec.name}", cached.text.take(120), ok = true)
+                    return ToolOutcome("Already completed in this turn: ${cached.text}", isError = false)
+                }
+            }
             if (spec.origin == ToolOrigin.PHONE) startWatching(turn)
+            val timeoutMs = when {
+                spec.name == "zara_whatsapp_send" || spec.name == "zara_youtube_play" -> 30_000L
+                spec.name == "web_search" || spec.name.startsWith("browser_") -> 45_000L
+                else -> DEFAULT_TOOL_TIMEOUT_MS
+            }
             val result = try {
-                source.call(spec.name, args, turn)
+                withTimeoutOrNull(timeoutMs) {
+                    source.call(spec.name, args, turn)
+                } ?: SourceResult("${spec.name} timed out after ${timeoutMs / 1000}s.", isError = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -907,7 +933,11 @@ class ToolHub(
             val screenId = recorded?.id
             val text = (screenId?.let { "[$it] " }.orEmpty()) + ContextAssembler.clamp(result.text, MAX_RESULT_CHARS) + hint
             val body = spec.resultOrigin?.takeIf { !result.isError }?.let { Fence.wrap(it, text) } ?: text
-            return ToolOutcome(body, result.isError)
+            val out = ToolOutcome(body, result.isError)
+            if (idempKey != null && !out.isError) {
+                turn.recordMutatingOutcome(idempKey, out)
+            }
+            return out
         }
 
         private fun callKey(args: JsonObject): String = spec.name + args.toString()
@@ -1094,6 +1124,7 @@ class ToolHub(
         private const val MAX_OPTIONS = 4
         private const val WARN_AFTER_FAILURES = 2
         private const val BLOCK_AFTER_FAILURES = 4
+        private const val DEFAULT_TOOL_TIMEOUT_MS = 20_000L
 
         /** A `seen` note is one line; anything longer is cut before it reaches the screen history. */
         private const val MAX_NOTE_CHARS = 200

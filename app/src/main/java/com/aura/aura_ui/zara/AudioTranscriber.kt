@@ -69,8 +69,6 @@ object AudioTranscriber {
 
     private sealed interface AudioProvider {
         data class Gemini(val apiKey: String, val modelId: String) : AudioProvider
-        data class Groq(val apiKey: String) : AudioProvider
-        data class OpenAi(val apiKey: String) : AudioProvider
     }
 
     @Volatile private var cachedHints: List<String> = emptyList()
@@ -82,8 +80,6 @@ object AudioTranscriber {
 
     private fun providerKey(provider: AudioProvider): String = when (provider) {
         is AudioProvider.Gemini -> "gemini"
-        is AudioProvider.Groq -> "groq"
-        is AudioProvider.OpenAi -> "openai"
     }
 
     private fun isCooledDown(provider: AudioProvider): Boolean =
@@ -100,31 +96,21 @@ object AudioTranscriber {
         }
     }
 
-    /** True when a multimodal STT backend key AND active internet connection are available. */
+    /** True when a Gemini API key AND active internet connection are available for multimodal STT. */
     fun isAvailable(context: Context): Boolean =
         orderedProviders(context).any { !isCooledDown(it) } && hasNetwork(context)
 
     private fun orderedProviders(context: Context): List<AudioProvider> = runCatching {
         val list = mutableListOf<AudioProvider>()
         val brain = BrainChat.resolve(context)
-        if (brain != null && brain.apiKey.isNotBlank()) {
-            when (brain.endpoint.id) {
-                LlmEndpointCatalog.GEMINI_ID -> list += AudioProvider.Gemini(brain.apiKey, brain.modelId)
-                LlmEndpointCatalog.GROQ_ID -> list += AudioProvider.Groq(brain.apiKey)
-                LlmEndpointCatalog.OPENAI_ID -> list += AudioProvider.OpenAi(brain.apiKey)
-            }
+        if (brain != null && brain.apiKey.isNotBlank() && brain.endpoint.id == LlmEndpointCatalog.GEMINI_ID) {
+            list += AudioProvider.Gemini(brain.apiKey, brain.modelId)
         }
         val store = ProviderKeyStore(context)
         store.getKey(LlmEndpointCatalog.GEMINI_ID)?.takeIf { it.isNotBlank() }?.let { key ->
             val savedModel = store.getSelectedModel(LlmEndpointCatalog.GEMINI_ID)
                 ?.takeIf { it.isNotBlank() } ?: GEMINI_DEFAULT_AUDIO_MODEL
             if (list.none { it is AudioProvider.Gemini }) list += AudioProvider.Gemini(key, savedModel)
-        }
-        store.getKey(LlmEndpointCatalog.GROQ_ID)?.takeIf { it.isNotBlank() }?.let { key ->
-            if (list.none { it is AudioProvider.Groq }) list += AudioProvider.Groq(key)
-        }
-        store.getKey(LlmEndpointCatalog.OPENAI_ID)?.takeIf { it.isNotBlank() }?.let { key ->
-            if (list.none { it is AudioProvider.OpenAi }) list += AudioProvider.OpenAi(key)
         }
         list
     }.getOrDefault(emptyList())
@@ -261,28 +247,6 @@ object AudioTranscriber {
                 }
                 callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 380)
             }
-            is AudioProvider.Groq -> {
-                val hintPrompt = "Colloquial Tamil, Tanglish & English speech. Preserve contact names, song titles, numbers & apps in English script without literary Tamil translation: ${hintsLine.take(460)}"
-                callWhisperMultipart(
-                    url = "https://api.groq.com/openai/v1/audio/transcriptions",
-                    apiKey = provider.apiKey,
-                    modelId = "whisper-large-v3-turbo",
-                    wavBytes = wavBytes,
-                    hintPrompt = hintPrompt,
-                    language = whisperLanguage,
-                )
-            }
-            is AudioProvider.OpenAi -> {
-                val hintPrompt = "Colloquial Tamil, Tanglish & English speech. Preserve contact names, song titles, numbers & apps in English script without literary Tamil translation: ${hintsLine.take(460)}"
-                callWhisperMultipart(
-                    url = "https://api.openai.com/v1/audio/transcriptions",
-                    apiKey = provider.apiKey,
-                    modelId = "whisper-1",
-                    wavBytes = wavBytes,
-                    hintPrompt = hintPrompt,
-                    language = whisperLanguage,
-                )
-            }
             }
             val cleaned = sanitizeSttOutput(raw, durationMs)
             if (cleaned != null) {
@@ -350,26 +314,6 @@ object AudioTranscriber {
                 """.trimIndent()
                 val raw = callGeminiAudio(provider.apiKey, wakeModel, wavBytes, prompt, maxTokens = 96)
                 raw?.let(::parseHeyZaraResponse)
-            }
-            is AudioProvider.Groq, is AudioProvider.OpenAi -> {
-                val transcript = when (provider) {
-                    is AudioProvider.Groq -> callWhisperMultipart(
-                        url = "https://api.groq.com/openai/v1/audio/transcriptions",
-                        apiKey = provider.apiKey,
-                        modelId = "whisper-large-v3-turbo",
-                        wavBytes = wavBytes,
-                        hintPrompt = "Hey Zara. ஹே ஜாரா.",
-                    )
-                    is AudioProvider.OpenAi -> callWhisperMultipart(
-                        url = "https://api.openai.com/v1/audio/transcriptions",
-                        apiKey = provider.apiKey,
-                        modelId = "whisper-1",
-                        wavBytes = wavBytes,
-                        hintPrompt = "Hey Zara. ஹே ஜாரா.",
-                    )
-                    else -> null
-                }
-                transcript?.let(StandbyWakeListener::extractWakeCommand)
             }
             }
             if (match != null) return@withContext match

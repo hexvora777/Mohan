@@ -93,10 +93,14 @@ fun ProviderSettingsScreen(onOpenApiKeys: (endpointId: String) -> Unit) {
         CustomEndpointStore(EncryptedJsonStore(context.applicationContext, CustomEndpointStore.STORE_NAME))
     }
 
-    var allEndpoints by remember { mutableStateOf(customStore.allEndpoints()) }
+    var allEndpoints by remember {
+        mutableStateOf(
+            LlmEndpointCatalog.BUILTINS.filter { it.id == LlmEndpointCatalog.GEMINI_ID }
+                .ifEmpty { listOfNotNull(LlmEndpointCatalog.builtinById(LlmEndpointCatalog.GEMINI_ID)) },
+        )
+    }
     var endpoint by remember {
-        val id = keyStore.getSelectedEndpointId()
-        mutableStateOf(allEndpoints.firstOrNull { it.id == id } ?: allEndpoints.first())
+        mutableStateOf(allEndpoints.first())
     }
     var selectedModel by remember { mutableStateOf(keyStore.getSelectedModel(endpoint.id)) }
     var models by remember { mutableStateOf<List<ModelInfo>>(emptyList()) }
@@ -205,49 +209,25 @@ fun ProviderSettingsScreen(onOpenApiKeys: (endpointId: String) -> Unit) {
     LaunchedEffect(thinkingLevels) { reasoning = ThinkingSupport.clamp(reasoning, thinkingLevels) }
     val canSave = hasKey && !selectedModel.isNullOrBlank()
 
-    AuraPage("Model") {
-        AuraSection(title = "Provider") {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                EndpointDropdown(
-                    cs = cs,
-                    endpoints = allEndpoints,
-                    selected = endpoint,
-                    onSelect = ::switchEndpoint,
-                    onAddCustom = { showEditor = true },
-                )
-                // Ollama: show a host URL input right under the picker instead of the API-key row.
-                // The host is validated on Save; here just capture the text.
-                if (isOllama) {
-                    OllamaHostField(
-                        cs = cs,
-                        host = ollamaHost,
-                        onHost = { ollamaHost = it; savedAt = null },
-                    )
-                }
-                if (!endpoint.isBuiltIn) {
-                    AuraButton("Remove this endpoint", {
-                        customStore.remove(endpoint.id)
-                        keyStore.clearKey(endpoint.id)
-                        allEndpoints = customStore.allEndpoints()
-                        switchEndpoint(allEndpoints.first())
-                    }, Modifier.fillMaxWidth(), destructive = true)
-                }
-            }
+    AuraPage("Gemini model") {
+        AuraSection(title = "Provider (Gemini Only)") {
+            AuraRow(
+                endpoint.displayName,
+                icon = Icons.Filled.CheckCircle,
+                value = "Active",
+                subtitle = "Zara AI uses Google Gemini exclusively for reasoning and tool planning.",
+            )
             AuraDivider()
-            // Ollama needs no API key — the host URL above is the only credential. For
-            // every other endpoint show the key row as normal.
-            if (!isOllama) {
-                AuraRow(
-                    "API key",
-                    icon = Icons.Filled.Key,
-                    value = when {
-                        !keyRequired -> "Not needed"
-                        key != null -> "Saved"
-                        else -> "Add"
-                    },
-                    onClick = if (keyRequired) ({ onOpenApiKeys(endpoint.id) }) else null,
-                )
-            }
+            AuraRow(
+                "API key",
+                icon = Icons.Filled.Key,
+                value = when {
+                    !keyRequired -> "Not needed"
+                    key != null -> "Saved"
+                    else -> "Add"
+                },
+                onClick = if (keyRequired) ({ onOpenApiKeys(endpoint.id) }) else null,
+            )
         }
 
         if (hasKey) {

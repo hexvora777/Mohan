@@ -59,7 +59,10 @@ object ZaraVideoPlaybackEngine {
 
     enum class PlaybackStatus {
         PLAYING,
+        PAUSED,
+        SELECTED,
         OPENED,
+        SEARCHED,
         SEARCH_ONLY,
         FAILED,
     }
@@ -685,4 +688,60 @@ object ZaraVideoPlaybackEngine {
 
     private fun searchUrlFor(query: String): String =
         "https://www.youtube.com/results?search_query=${Uri.encode(query)}"
+
+    /** Execute and verify playback transport controls (pause/resume/play/next/previous/stop). */
+    suspend fun controlMediaPlayback(
+        context: Context,
+        commandName: String,
+        tamil: Boolean,
+    ): PlaybackResult {
+        val bridge = AppMediaBridge(context)
+        val cmd = when (commandName.lowercase(Locale.ROOT).trim()) {
+            "pause" -> MediaCommand.PAUSE
+            "play", "resume" -> MediaCommand.PLAY
+            "next", "skip" -> MediaCommand.NEXT
+            "previous", "prev", "back" -> MediaCommand.PREVIOUS
+            "stop" -> MediaCommand.STOP
+            else -> return PlaybackResult(
+                status = PlaybackStatus.FAILED,
+                replyText = if (tamil) "தெரியாத media command: $commandName" else "Unknown media command: $commandName",
+                verificationEvidence = "unknown_media_command:$commandName",
+            )
+        }
+        val opResult = runCatching { bridge.sendCommand(null, cmd) }.getOrNull()
+            ?: return PlaybackResult(
+                status = PlaybackStatus.FAILED,
+                replyText = if (tamil) "Media control இயங்கல." else "Media control unavailable.",
+                verificationEvidence = "media_bridge_error",
+            )
+        if (!opResult.success) {
+            return PlaybackResult(
+                status = PlaybackStatus.FAILED,
+                replyText = opResult.error ?: if (tamil) "Active media session கிடைக்கல." else "No active media session found.",
+                verificationEvidence = opResult.error ?: "media_command_failed",
+            )
+        }
+        delay(220L)
+        val snap = verifyPlaybackState(context, expectedPackage = null, searchOpened = true)
+        val isPauseCmd = cmd == MediaCommand.PAUSE || cmd == MediaCommand.STOP
+        val amPlaying = runCatching { (context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMusicActive == true }.getOrDefault(false)
+        val finalStatus = when {
+            isPauseCmd && !amPlaying -> PlaybackStatus.PAUSED
+            !isPauseCmd && (snap.status == PlaybackStatus.PLAYING || amPlaying) -> PlaybackStatus.PLAYING
+            isPauseCmd -> PlaybackStatus.PAUSED
+            else -> snap.status
+        }
+        val reply = when (finalStatus) {
+            PlaybackStatus.PAUSED -> if (tamil) "Media pause பண்ணிட்டேன்." else "Paused media playback."
+            PlaybackStatus.PLAYING -> if (tamil) "Media இப்போ play ஆகுது." else "Resumed media playback."
+            else -> if (tamil) "Media command ($commandName) அனுப்பிட்டேன்." else "Sent media command ($commandName)."
+        }
+        return PlaybackResult(
+            status = finalStatus,
+            videoTitle = snap.activeTitle,
+            targetPackage = snap.activePackage,
+            replyText = reply,
+            verificationEvidence = "${snap.evidence},cmd=${cmd.name}",
+        )
+    }
 }

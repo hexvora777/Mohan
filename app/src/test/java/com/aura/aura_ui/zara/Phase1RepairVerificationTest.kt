@@ -263,4 +263,49 @@ class Phase1RepairVerificationTest {
             ),
         )
     }
+
+    @Test
+    fun `Gemini-only gateway disables non-Gemini fallback, hard-requires Gemini key for song recommend, and exposes unified tools`() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val keyStore = com.aura.aura_ui.mcp.bridge.ProviderKeyStore(app)
+        keyStore.setSelectedEndpointId(com.aura.aura_ui.agent.llm.LlmEndpointCatalog.GROQ_ID)
+        assertEquals(com.aura.aura_ui.agent.llm.LlmEndpointCatalog.GEMINI_ID, keyStore.getSelectedEndpointId())
+
+        keyStore.setKey(com.aura.aura_ui.agent.llm.LlmEndpointCatalog.GROQ_ID, "gsk_fake_ignored")
+        keyStore.clearKey(com.aura.aura_ui.agent.llm.LlmEndpointCatalog.GEMINI_ID)
+        val modelProvider = com.aura.aura_ui.agentcore.SavedSettingsModelProvider(app)
+        assertNull(modelProvider.resolve(com.aura.aura_ui.agentcore.ModelRole.FALLBACK))
+        assertNull(modelProvider.resolve(com.aura.aura_ui.agentcore.ModelRole.MAIN))
+
+        val noKeySong = VoiceFastBrain.recommendSong(app, "Suggest a good Tamil song")
+        assertTrue(noKeySong.isError)
+        assertNull(noKeySong.songTitle)
+        assertFalse(noKeySong.spokenReply.contains("Munbe Vaa", ignoreCase = true))
+
+        val registeredNames = ZaraTamilCommandEngine.zaraTools(app).map { it.spec.name }.toSet()
+        val requiredUnified = setOf(
+            "zara_flashlight",
+            "zara_volume",
+            "zara_brightness",
+            "zara_device_status",
+            "zara_youtube_play",
+            "zara_media_control",
+            "zara_whatsapp_send",
+            "zara_whatsapp_open",
+            "zara_sms",
+            "zara_call_contact",
+            "zara_wifi",
+            "zara_bluetooth",
+            "zara_set_alarm",
+            "zara_set_timer",
+            "zara_open_app",
+            "zara_open_settings",
+            "zara_find_contacts",
+            "zara_notifications_summary",
+        )
+        assertTrue(
+            "Missing unified Gemini tools: ${requiredUnified - registeredNames}",
+            registeredNames.containsAll(requiredUnified),
+        )
+    }
 }

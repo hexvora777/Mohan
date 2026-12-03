@@ -14,6 +14,10 @@ import androidx.core.app.NotificationManagerCompat
 import com.aura.aura_ui.agent.state.AuraStateStore
 import com.aura.aura_ui.agent.state.NotificationBrief
 import com.aura.aura_ui.agentcore.AgentCore
+import com.aura.aura_ui.agentcore.SecretPatterns
+import com.aura.aura_ui.mcp.AppRestrictedApps
+import com.aura.aura_ui.zara.ZaraTamilCommandEngine
+import com.aura.mcp.server.SensitivePolicy
 
 /**
  * AURA's notification listener — the agent's **event sense**.
@@ -58,6 +62,7 @@ class AuraNotificationListenerService : NotificationListenerService() {
      */
     private fun feedState() {
         runCatching {
+            val restricted = runCatching { AppRestrictedApps.get(applicationContext) }.getOrNull()
             val briefs = snapshots()
                 .asSequence()
                 .filter { sbn ->
@@ -70,12 +75,21 @@ class AuraNotificationListenerService : NotificationListenerService() {
                     )
                 }
                 .filterNot { it.packageName == packageName }
-                .map { sbn ->
+                .filterNot { sbn ->
+                    SensitivePolicy.screenPackage(sbn.packageName) is SensitivePolicy.Decision.Block ||
+                        restricted?.contains(sbn.packageName) == true
+                }
+                .mapNotNull { sbn ->
+                    val label = appLabel(sbn.packageName)
+                    val title = sbn.notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+                    val text = sbn.notification.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                    if (ZaraTamilCommandEngine.containsFinancialOrSecretNotification(label, title, text)) {
+                        return@mapNotNull null
+                    }
+                    val safeSender = title?.takeIf { it.isNotBlank() }?.let(SecretPatterns::redact)
                     NotificationBrief(
-                        app = appLabel(sbn.packageName),
-                        sender = sbn.notification.extras
-                            ?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
-                            ?.takeIf { it.isNotBlank() },
+                        app = label,
+                        sender = safeSender,
                     )
                 }
                 .distinct()

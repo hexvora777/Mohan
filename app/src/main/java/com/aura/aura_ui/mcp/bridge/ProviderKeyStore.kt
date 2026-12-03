@@ -76,14 +76,17 @@ class ProviderKeyStore(context: Context) {
 
     fun isConfigured(endpointId: String): Boolean = !getKey(endpointId).isNullOrBlank()
 
-    /** The endpoint the agent should use. Defaults to Groq; legacy uppercase values are normalized. */
-    fun getSelectedEndpointId(): String =
-        prefs.getString(KEY_SELECTED_PROVIDER, null)?.let { normalizeSelectedId(it) }
-            ?: LlmEndpointCatalog.GROQ_ID
+    /**
+     * Phase 1.4 Gemini-Only enforcement: every active reasoning lane uses Gemini exclusively.
+     * Legacy stored provider preferences automatically upgrade to [LlmEndpointCatalog.GEMINI_ID].
+     */
+    fun getSelectedEndpointId(): String = LlmEndpointCatalog.GEMINI_ID
 
     fun setSelectedEndpointId(endpointId: String) {
-        prefs.edit().putString(KEY_SELECTED_PROVIDER, endpointId).apply()
+        prefs.edit().putString(KEY_SELECTED_PROVIDER, LlmEndpointCatalog.GEMINI_ID).apply()
     }
+
+    fun isGeminiConfigured(): Boolean = isConfigured(LlmEndpointCatalog.GEMINI_ID)
 
     /** The model id selected for [endpointId], or null if none chosen yet. */
     fun getSelectedModel(endpointId: String): String? =

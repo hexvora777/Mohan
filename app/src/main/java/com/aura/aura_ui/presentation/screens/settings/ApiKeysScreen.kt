@@ -168,12 +168,13 @@ fun ApiKeysScreen(preselect: String? = null) {
 }
 
 private fun providers(context: Context): List<KeyProvider> {
-    val custom = runCatching {
-        CustomEndpointStore(EncryptedJsonStore(context, CustomEndpointStore.STORE_NAME)).allEndpoints()
-    }.getOrDefault(emptyList())
-    val models = (LlmEndpointCatalog.BUILTINS + custom).distinctBy { it.id }.filter { it.requiresKey }
-        .map { KeyProvider(it.id, it.displayName, it.keyHint, it.keyUrl) }
-    return models + KeyProvider(TAVILY_KEY_ID, "Tavily web search", "tvly-…", "https://app.tavily.com/home")
+    val gemini = LlmEndpointCatalog.BUILTINS
+        .firstOrNull { it.id == LlmEndpointCatalog.GEMINI_ID }
+        ?.let { KeyProvider(it.id, it.displayName, it.keyHint, it.keyUrl) }
+    return listOfNotNull(
+        gemini,
+        KeyProvider(TAVILY_KEY_ID, "Tavily web search", "tvly-…", "https://app.tavily.com/home"),
+    )
 }
 
 private fun keyOf(id: String, keys: ProviderKeyStore, tavily: TavilyKeyStore): String? =

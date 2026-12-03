@@ -63,10 +63,9 @@ object VoiceFastBrain {
     }
 
     /**
-     * Structured music recommendation helper: asks the configured AI model (or falls back cleanly)
-     * to recommend one specific Tamil/appropriate song in `"Title" (Artist)` format plus a warm
-     * natural voice line, so dependent follow-ups (`"... panni atha YouTube-la play pannu"` or
-     * `"Athaye YouTube-la play pannu"`) have an exact playable song title.
+     * Structured music recommendation helper: asks Gemini to recommend one matching song in
+     * `"Title" (Artist)` format. Never invents hardcoded offline fallback songs when Gemini
+     * is unconfigured or unreachable — surfaces an honest unavailability error instead.
      */
     suspend fun recommendSong(
         context: Context,
@@ -77,16 +76,23 @@ object VoiceFastBrain {
         val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userRequest)
         val tamilMix = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
         val brain = BrainChat.resolve(context)
-        if (brain != null) {
-            val sysPrompt = buildString {
-                appendLine(ZaraLanguagePolicy.buildConversationalSystemPrompt(replyMode, contextSummary = contextSummary))
-                appendLine("TASK: Recommend ONE great Tamil (or matching user request) song that actually fits what the user asked for.")
-                append("Respond in 1-2 short warm spoken sentences, putting the exact song title in double quotes like \"Munbe Vaa\" followed by artist/movie (e.g., \"Munbe Vaa\" by AR Rahman).")
-            }
-            val historyMessages = recentTurns.takeLast(MAX_RECENT_TURNS)
-                .filter { it.second.isNotBlank() }
-                .map { (r, t) -> r to t.take(MAX_TURN_CHARS) } + ("user" to userRequest)
-            val aiReply = BrainChat.completeMessages(
+            ?: return@withContext SongSuggestion(
+                spokenReply = BrainChat.userFacingFailureMessage(BrainChat.FailureKind.NOT_CONFIGURED, tamilMix),
+                songTitle = null,
+                artist = null,
+                providerModel = "gemini_not_configured",
+                isError = true,
+            )
+        val sysPrompt = buildString {
+            appendLine(ZaraLanguagePolicy.buildConversationalSystemPrompt(replyMode, contextSummary = contextSummary))
+            appendLine("TASK: Recommend ONE great Tamil (or matching user request) song that actually fits what the user asked for.")
+            append("Respond in 1-2 short warm spoken sentences, putting the exact song title in double quotes followed by artist/movie.")
+        }
+        val historyMessages = recentTurns.takeLast(MAX_RECENT_TURNS)
+            .filter { it.second.isNotBlank() }
+            .map { (r, t) -> r to t.take(MAX_TURN_CHARS) } + ("user" to userRequest)
+        when (
+            val result = BrainChat.completeMessagesDetailed(
                 brain = brain,
                 messages = historyMessages,
                 systemPrompt = sysPrompt,
@@ -94,30 +100,33 @@ object VoiceFastBrain {
                 maxTokens = FAST_MAX_TOKENS,
                 httpClient = streamClient,
             )
-                ?.let { cleanForSpeech(it, tamilMix) }
-                ?.takeIf { it.isNotBlank() }
-            if (aiReply != null) {
+        ) {
+            is BrainChat.BrainResult.Success -> {
+                val aiReply = cleanForSpeech(result.text, tamilMix).takeIf { it.isNotBlank() }
+                    ?: return@withContext SongSuggestion(
+                        spokenReply = BrainChat.userFacingFailureMessage(BrainChat.FailureKind.EMPTY_RESPONSE, tamilMix),
+                        songTitle = null,
+                        artist = null,
+                        providerModel = "${brain.endpoint.id}/${brain.modelId}",
+                        isError = true,
+                    )
                 val extracted = VoiceSessionContext.extractRecommendedSongTitle(aiReply)
-                return@withContext SongSuggestion(
+                SongSuggestion(
                     spokenReply = aiReply,
                     songTitle = extracted,
                     artist = null,
                     providerModel = "${brain.endpoint.id}/${brain.modelId}",
+                    isError = false,
                 )
             }
+            is BrainChat.BrainResult.Failure -> SongSuggestion(
+                spokenReply = BrainChat.userFacingFailureMessage(result.kind, tamilMix),
+                songTitle = null,
+                artist = null,
+                providerModel = "${brain.endpoint.id}/${brain.modelId}",
+                isError = true,
+            )
         }
-        // Offline / keyless graceful suggestion (actually spoken aloud so Turn 2 matches)
-        val fallbackReply = if (tamilMix) {
-            "ஒரு நல்ல Tamil song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
-        } else {
-            "I'd suggest \"Munbe Vaa\" by AR Rahman — it's a timeless Tamil melody."
-        }
-        SongSuggestion(
-            spokenReply = fallbackReply,
-            songTitle = "Munbe Vaa AR Rahman",
-            artist = "AR Rahman",
-            providerModel = "offline_fallback",
-        )
     }
 
     data class SongSuggestion(
@@ -125,19 +134,23 @@ object VoiceFastBrain {
         val songTitle: String?,
         val artist: String?,
         val providerModel: String,
+        val isError: Boolean = false,
     )
 
     /**
-     * Multi-turn non-streaming conversational completion used by LiveVoice, typed overlay input,
-     * and multi-step voice plans so history and context are preserved identically to [streamReply].
+     * Multi-turn non-streaming conversational completion returning explicit [BrainChat.BrainResult].
      */
-    suspend fun reply(
+    suspend fun replyDetailed(
         context: Context,
         userText: String,
         recentTurns: List<Pair<String, String>> = emptyList(),
         contextSummary: String? = null,
-    ): String? = withContext(Dispatchers.IO) {
-        val brain = BrainChat.resolve(context) ?: return@withContext null
+    ): BrainChat.BrainResult = withContext(Dispatchers.IO) {
+        val brain = BrainChat.resolve(context)
+            ?: return@withContext BrainChat.BrainResult.Failure(
+                BrainChat.FailureKind.NOT_CONFIGURED,
+                "Gemini API key not configured",
+            )
         val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userText)
         val tamilPrimary = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
         val systemPrompt = ZaraLanguagePolicy.buildConversationalSystemPrompt(
@@ -148,28 +161,53 @@ object VoiceFastBrain {
         val historyMessages = recentTurns.takeLast(MAX_RECENT_TURNS)
             .filter { it.second.isNotBlank() }
             .map { (r, m) -> r to m.take(MAX_TURN_CHARS) } + ("user" to userText)
-        BrainChat.completeMessages(
-            brain = brain,
-            messages = historyMessages,
-            systemPrompt = systemPrompt,
-            temperature = 0.5,
-            maxTokens = FAST_MAX_TOKENS,
-            httpClient = streamClient,
-        )?.let { cleanForSpeech(it, tamilPrimary) }?.takeIf { it.isNotBlank() }
+        when (
+            val res = BrainChat.completeMessagesDetailed(
+                brain = brain,
+                messages = historyMessages,
+                systemPrompt = systemPrompt,
+                temperature = 0.5,
+                maxTokens = FAST_MAX_TOKENS,
+                httpClient = streamClient,
+            )
+        ) {
+            is BrainChat.BrainResult.Success -> {
+                val cleaned = cleanForSpeech(res.text, tamilPrimary).takeIf { it.isNotBlank() }
+                if (cleaned != null) {
+                    BrainChat.BrainResult.Success(cleaned, brain.modelId)
+                } else {
+                    BrainChat.BrainResult.Failure(BrainChat.FailureKind.EMPTY_RESPONSE, "Empty cleaned response")
+                }
+            }
+            is BrainChat.BrainResult.Failure -> res
+        }
+    }
+
+    suspend fun reply(
+        context: Context,
+        userText: String,
+        recentTurns: List<Pair<String, String>> = emptyList(),
+        contextSummary: String? = null,
+    ): String? = when (val res = replyDetailed(context, userText, recentTurns, contextSummary)) {
+        is BrainChat.BrainResult.Success -> res.text
+        is BrainChat.BrainResult.Failure -> null
     }
 
     /**
-     * Stream a conversational answer via SSE and invoke [onChunk] on each complete sentence.
-     * Returns the full sanitized answer text, or null on error / empty stream (caller falls back to AgentCore).
+     * Stream a conversational answer via Gemini SSE and return explicit [BrainChat.BrainResult].
      */
-    suspend fun streamReply(
+    suspend fun streamReplyDetailed(
         context: Context,
         userText: String,
         recentTurns: List<Pair<String, String>> = emptyList(),
         contextSummary: String? = null,
         onChunk: suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit,
-    ): String? = withContext(Dispatchers.IO) {
-        val brain = BrainChat.resolve(context) ?: return@withContext null
+    ): BrainChat.BrainResult = withContext(Dispatchers.IO) {
+        val brain = BrainChat.resolve(context)
+            ?: return@withContext BrainChat.BrainResult.Failure(
+                BrainChat.FailureKind.NOT_CONFIGURED,
+                "Gemini API key not configured",
+            )
         val replyMode = ZaraLanguagePolicy.resolveReplyMode(context, userText)
         val tamilPrimary = replyMode == ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
         val systemPrompt = ZaraLanguagePolicy.buildConversationalSystemPrompt(
@@ -241,13 +279,29 @@ object VoiceFastBrain {
         val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause != null) call.cancel()
         }
-        val ok = try {
+        var failureKind: BrainChat.FailureKind? = null
+        var failureDetail = ""
+        var failureCode: Int? = null
+        try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    Log.w(TAG, "fast SSE HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
-                    return@use false
+                    val code = resp.code
+                    val why = runCatching { resp.body?.string()?.take(240) }.getOrNull().orEmpty()
+                    Log.w(TAG, "fast SSE HTTP $code: $why")
+                    failureCode = code
+                    failureDetail = why.ifBlank { "HTTP $code" }
+                    failureKind = when (code) {
+                        401, 403 -> BrainChat.FailureKind.UNAUTHORIZED
+                        429 -> BrainChat.FailureKind.RATE_LIMITED
+                        in 500..599 -> BrainChat.FailureKind.SERVER_ERROR
+                        else -> BrainChat.FailureKind.NETWORK_ERROR
+                    }
+                    return@use
                 }
-                val source = resp.body?.source() ?: return@use false
+                val source = resp.body?.source() ?: run {
+                    failureKind = BrainChat.FailureKind.EMPTY_RESPONSE
+                    return@use
+                }
                 while (!source.exhausted()) {
                     coroutineContext.ensureActive()
                     val line = source.readUtf8Line() ?: break
@@ -262,19 +316,36 @@ object VoiceFastBrain {
                     }
                 }
                 flushSentence(force = true)
-                fullReply.isNotEmpty()
             }
         } catch (e: CancellationException) {
             call.cancel()
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "fast SSE failed: ${e.message}")
-            false
+            failureKind = BrainChat.FailureKind.NETWORK_ERROR
+            failureDetail = e.message ?: "network_error"
         } finally {
             cancelHook?.dispose()
         }
 
-        if (!ok || fullReply.isEmpty()) null else fullReply.toString()
+        if (failureKind != null) {
+            BrainChat.BrainResult.Failure(failureKind!!, failureDetail, failureCode)
+        } else if (fullReply.isEmpty()) {
+            BrainChat.BrainResult.Failure(BrainChat.FailureKind.EMPTY_RESPONSE, "Empty stream")
+        } else {
+            BrainChat.BrainResult.Success(fullReply.toString(), brain.modelId)
+        }
+    }
+
+    suspend fun streamReply(
+        context: Context,
+        userText: String,
+        recentTurns: List<Pair<String, String>> = emptyList(),
+        contextSummary: String? = null,
+        onChunk: suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit,
+    ): String? = when (val res = streamReplyDetailed(context, userText, recentTurns, contextSummary, onChunk)) {
+        is BrainChat.BrainResult.Success -> res.text
+        is BrainChat.BrainResult.Failure -> null
     }
 
     internal fun parseSseDelta(jsonPayload: String): String? = runCatching {

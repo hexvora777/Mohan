@@ -1450,34 +1450,29 @@ object VoiceTaskExecutor {
         }
 
         return if (isWhatsApp) {
-            val res = ZaraTamilCommandEngine.openWhatsAppChatDetailed(
+            val res = ZaraTamilCommandEngine.sendWhatsAppVerified(
                 context = context,
                 recipient = resolvedName,
                 message = body,
                 tamil = tamil,
                 resolvedPhoneOverride = resolvedNumber,
             )
-            val waStatus = if (res.success) ExecutionStatus.PREFILLED else ExecutionStatus.FAILED
             SingleStepResult(
                 reply = res.replyText,
                 toolArg = "whatsapp(recipient=$resolvedName,message=<${body.length}c>)",
-                toolResult = res.replyText,
+                toolResult = "${res.status.name}:${res.verificationEvidence}",
                 error = res.errorCode,
                 recordedContactName = resolvedName,
                 recordedOpenedApp = res.openedApp,
                 stepReport = VerifiedStepResult(
                     actionId = "${task.intent.name}_${task.order}",
                     requestedOperation = task.rawClause,
-                    selectedTool = "zara_whatsapp",
-                    status = waStatus,
+                    selectedTool = "zara_whatsapp_send",
+                    status = res.status,
                     actualResult = res.replyText,
-                    verificationStatus = if (res.success) {
-                        "whatsapp_composer_prefilled_user_send_required"
-                    } else {
-                        "whatsapp_launch_failed"
-                    },
+                    verificationStatus = res.verificationEvidence.ifBlank { res.status.name },
                     errorDetails = res.errorCode,
-                    userInteractionRequired = res.success,
+                    userInteractionRequired = res.status == ExecutionStatus.PREFILLED,
                 ),
             )
         } else {
@@ -1920,8 +1915,11 @@ object VoiceTaskExecutor {
         val verifiedTitle = result.videoTitle?.takeIf { it.isNotBlank() }
         val openedApp = if (!isFailed) (result.targetPackage ?: fallbackOpenedApp) else null
         val stepStatus = when (result.status) {
-            ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING -> ExecutionStatus.VERIFIED
+            ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING,
+            ZaraVideoPlaybackEngine.PlaybackStatus.PAUSED -> ExecutionStatus.VERIFIED
+            ZaraVideoPlaybackEngine.PlaybackStatus.SELECTED,
             ZaraVideoPlaybackEngine.PlaybackStatus.OPENED,
+            ZaraVideoPlaybackEngine.PlaybackStatus.SEARCHED,
             ZaraVideoPlaybackEngine.PlaybackStatus.SEARCH_ONLY -> ExecutionStatus.OPENED
             ZaraVideoPlaybackEngine.PlaybackStatus.FAILED -> ExecutionStatus.FAILED
         }

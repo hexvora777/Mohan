@@ -545,11 +545,13 @@ class AgentEngine(
         val detail = generateSequence<Throwable>(e) { it.cause }.take(MAX_CAUSES)
             .joinToString(" ") { "${it::class.simpleName} ${it.message.orEmpty()}" }
         return when {
-            AUTH_ERROR.containsMatchIn(detail) -> "The model provider rejected the API key. Check it in Settings."
+            AUTH_ERROR.containsMatchIn(detail) ->
+                "Gemini rejected the API key. Check your Gemini key in Settings → API keys and retry."
             QUOTA_ERROR.containsMatchIn(detail) ->
-                "The model provider is rate limiting or out of quota. Try again in a minute, or switch model in Settings."
-            NETWORK_ERROR.containsMatchIn(detail) -> "I couldn't reach the model provider. Check the connection and try again."
-            else -> "I couldn't finish that: ${e.message ?: e::class.simpleName}."
+                "Gemini is rate limiting or out of quota. Wait a moment and retry."
+            NETWORK_ERROR.containsMatchIn(detail) ->
+                "Unable to reach Gemini. Check your internet connection and try again."
+            else -> "Gemini request failed: ${e.message ?: e::class.simpleName}. Please retry."
         }
     }
 
@@ -659,16 +661,8 @@ class AgentEngine(
         }
     }
 
-    /** [main]'s executor, switching to the fallback provider for the rest of the turn if [main]'s is down. */
-    private fun executorFor(main: ResolvedModel, turn: TurnState): PromptExecutor {
-        val fallback = models.resolve(ModelRole.FALLBACK)?.takeIf { it.label != main.label } ?: return main.executor()
-        val client = FallbackClient(main.client, fallback) { reason ->
-            val notice = "${main.label.substringBefore(" /")} is $reason, so I continued with ${fallback.label}."
-            journal?.note(turn.runId, notice, ok = false)
-            runCatching { threads.append(turn.threadId, ItemKind.NOTICE, notice) }
-        }
-        return MultiLLMPromptExecutor(main.model.provider to client)
-    }
+    /** Phase 1.4 Gemini-Only executor: never switches to non-Gemini fallback providers. */
+    private fun executorFor(main: ResolvedModel, turn: TurnState): PromptExecutor = main.executor()
 
     /** Puts the model's thinking for [reply] in the run log: reasoning parts and inline `<think>` blocks. */
     private fun noteThinking(turn: TurnState, reply: Message.Assistant) {
@@ -786,7 +780,7 @@ class AgentEngine(
     private fun visibleText(reply: Message.Assistant): String = THINKING.replace(reply.textContent(), "").trim()
 
     private companion object {
-        const val NO_MODEL = "No model is set up yet. Add a provider and pick a model in Settings."
+        const val NO_MODEL = "Gemini API key is not configured yet. Add your Gemini API key in Settings → API keys."
         const val NO_ANSWER = "I finished working, but the model gave no answer. Please try again."
 
         /** Sent with no tools attached, so the only possible move is to say what is already known. */

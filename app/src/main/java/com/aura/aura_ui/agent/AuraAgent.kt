@@ -1108,9 +1108,9 @@ class AuraAgent(private val context: Context) {
                 }
             }
 
-            val groq = LlmEndpointCatalog.builtinById(LlmEndpointCatalog.GROQ_ID)!!
-            val client = ProviderRegistry.clientFor(groq, apiKey, LlmEndpointCatalog.DEFAULT_MODEL_ID)
-            val response = client.execute(visionPrompt, ProviderRegistry.modelFor(groq, LlmEndpointCatalog.DEFAULT_MODEL_ID))
+            val gemini = LlmEndpointCatalog.builtinById(LlmEndpointCatalog.GEMINI_ID)!!
+            val client = ProviderRegistry.clientFor(gemini, apiKey, LlmEndpointCatalog.GEMINI_DEFAULT_MODEL_ID)
+            val response = client.execute(visionPrompt, ProviderRegistry.modelFor(gemini, LlmEndpointCatalog.GEMINI_DEFAULT_MODEL_ID))
             val answer = (response as? Message.Assistant)?.textContent() ?: response.toString()
             Log.i(TAG, "🖼️ Vision answer: $answer")
             answer

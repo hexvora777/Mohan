@@ -2,23 +2,27 @@ package com.aura.aura_ui.zara
 
 import android.content.Context
 import com.aura.aura_ui.agent.conversation.BrainChat
+import com.aura.aura_ui.agentcore.SecretPatterns
+import com.aura.mcp.server.SensitivePolicy
 
 /**
- * Single authoritative entry point connecting:
- * 1. Input normalization (uniform wake-phrase stripping preserving raw transcript),
- * 2. Active session context retrieval ([VoiceSessionContext]),
- * 3. Deterministic + bilingual Tamil/Tanglish/English NLU ([VoiceIntelligenceEngine]),
- * 4. Complexity & tool-need route selection across verified direct execution, multi-turn
- *    clarification resume, full Koog/MCP AgentCore delegation (Gemini / BYOK brain), and
- *    graceful offline fallback when no LLM provider is configured.
+ * Single Gemini-First central gateway connecting:
+ * 1. Input normalization (wake-phrase stripping + bilingual detection + privacy redaction),
+ * 2. Active session context hydration ([VoiceSessionContext]),
+ * 3. Deterministic NLU hint extraction ([VoiceIntelligenceEngine]) — strictly as context &
+ *    parameter hints for Gemini, NEVER as a reasoning/execution bypass,
+ * 4. Strict Gemini-Only route selection (`GEMINI_AGENT_GATEWAY` / `GEMINI_CONVERSATION_STREAM` /
+ *    `GEMINI_UNAVAILABLE`) with honest connection/key failure reporting.
  */
 object ZaraUnifiedRouter {
 
     enum class RouteLane {
-        CLARIFICATION_RESUME,
-        VERIFIED_DIRECT_EXECUTOR,
-        AGENT_CORE_COMPLEX,
-        OFFLINE_SAFE_FALLBACK,
+        /** Primary Gemini AgentCore reasoning + unified tool selection gateway. */
+        GEMINI_AGENT_GATEWAY,
+        /** Pure conversational voice streaming directly over Gemini SSE (no tools/actions needed). */
+        GEMINI_CONVERSATION_STREAM,
+        /** Gemini API key missing or Gemini unreachable: refuses offline/non-Gemini bypass cleanly. */
+        GEMINI_UNAVAILABLE,
     }
 
     data class RoutingDecision(
@@ -30,24 +34,25 @@ object ZaraUnifiedRouter {
         val requiresToolsOrReasoning: Boolean,
     )
 
-    private val NON_DEVICE_PURE_QA_INTENTS = setOf(
+    private val NON_DEVICE_PURE_CHAT_INTENTS = setOf(
         ZaraIntent.CONVERSATION,
-        ZaraIntent.QUESTION_ANSWER,
         ZaraIntent.GREETING_THANKS,
-        ZaraIntent.CREATOR_IDENTITY,
-        ZaraIntent.TIME_DATE,
-        ZaraIntent.RECOMMEND_MUSIC,
     )
 
-    private val AGENT_CORE_DELEGATED_INTENTS = setOf(
-        ZaraIntent.SCREEN_AUTOMATION,
-        ZaraIntent.CALENDAR_EVENT,
-        ZaraIntent.REMINDER,
-        ZaraIntent.WEB_SEARCH,
-        ZaraIntent.UNKNOWN,
+    private val REALTIME_OR_FACT_HINTS = listOf(
+        "weather", "news", "latest", "today", "price", "score", "time", "date",
+        "search", "find", "who is", "who won", "recommend", "suggest", "song",
+        "brightness", "battery", "storage", "notification", "alarm", "timer",
+        "வானிலை", "செய்தி", "நேரம்", "தேதி", "பாட்டு", "சொல்லு",
     )
 
-    /** Pure-JVM routing planner usable in both production runtime and regression tests. */
+    /**
+     * Pure-JVM Gemini-First planner usable in both production runtime and regression tests.
+     *
+     * Every user request routes through Gemini (`GEMINI_AGENT_GATEWAY` or
+     * `GEMINI_CONVERSATION_STREAM`) when Gemini is configured, or fails honestly with
+     * `GEMINI_UNAVAILABLE` when Gemini is unconfigured. Local regex rules never bypass Gemini.
+     */
     fun planTurn(
         rawInput: String,
         contextSnapshot: VoiceSessionContext.ContextSnapshot,
@@ -63,31 +68,40 @@ object ZaraUnifiedRouter {
             tamilConfigured = tamilConfigured,
         )
 
-        if (contextSnapshot.pendingClarification != null) {
+        val lower = stripped.lowercase()
+        val hasDeviceAction = understanding.subTasks.any {
+            it.intent !in NON_DEVICE_PURE_CHAT_INTENTS && it.intent != ZaraIntent.QUESTION_ANSWER
+        }
+        val mayNeedToolsOrFacts = understanding.subTasks.isEmpty() ||
+            hasDeviceAction ||
+            understanding.subTasks.size > 1 ||
+            understanding.subTasks.any { it.intent == ZaraIntent.QUESTION_ANSWER } ||
+            contextSnapshot.pendingClarification != null ||
+            REALTIME_OR_FACT_HINTS.any { lower.contains(it) } ||
+            VoiceIntelligenceEngine.containsMediaPronoun(stripped)
+
+        if (!hasBrainConfigured) {
             return RoutingDecision(
                 originalInput = rawInput,
                 normalizedCommand = stripped,
                 understanding = understanding,
-                lane = RouteLane.CLARIFICATION_RESUME,
-                reason = "pending_clarification_active",
-                requiresToolsOrReasoning = false,
+                lane = RouteLane.GEMINI_UNAVAILABLE,
+                reason = "gemini_not_configured",
+                requiresToolsOrReasoning = true,
             )
         }
 
-        val hasDeviceAction = understanding.subTasks.any { it.intent !in NON_DEVICE_PURE_QA_INTENTS }
-        val needsComplexAgent = understanding.subTasks.isEmpty() ||
-            understanding.subTasks.any { it.intent in AGENT_CORE_DELEGATED_INTENTS } ||
-            (!directCommandsEnabled && hasDeviceAction)
-
-        if (needsComplexAgent) {
-            val lane = if (hasBrainConfigured) RouteLane.AGENT_CORE_COMPLEX else RouteLane.OFFLINE_SAFE_FALLBACK
+        if (!mayNeedToolsOrFacts &&
+            understanding.subTasks.size == 1 &&
+            understanding.subTasks.first().intent in NON_DEVICE_PURE_CHAT_INTENTS
+        ) {
             return RoutingDecision(
                 originalInput = rawInput,
                 normalizedCommand = stripped,
                 understanding = understanding,
-                lane = lane,
-                reason = if (hasBrainConfigured) "complex_or_tool_request_to_agent_core" else "complex_request_no_llm_configured",
-                requiresToolsOrReasoning = true,
+                lane = RouteLane.GEMINI_CONVERSATION_STREAM,
+                reason = "gemini_pure_conversation_stream",
+                requiresToolsOrReasoning = false,
             )
         }
 
@@ -95,13 +109,72 @@ object ZaraUnifiedRouter {
             originalInput = rawInput,
             normalizedCommand = stripped,
             understanding = understanding,
-            lane = RouteLane.VERIFIED_DIRECT_EXECUTOR,
-            reason = if (hasDeviceAction) "verified_local_execution" else "fast_qa_with_session_context",
-            requiresToolsOrReasoning = hasDeviceAction,
+            lane = RouteLane.GEMINI_AGENT_GATEWAY,
+            reason = if (hasDeviceAction) "gemini_gateway_device_or_tool_request" else "gemini_gateway_reasoning",
+            requiresToolsOrReasoning = true,
         )
     }
 
-    /** Executes one routed voice or typed turn through [VoiceTaskExecutor] with consistent tracing context. */
+    /** Screen input BEFORE it reaches Gemini: block financial app automation or redact secrets/OTPs/PINs. */
+    fun screenInputBeforeGemini(rawText: String, tamil: Boolean): Pair<String, String?> {
+        val policyDecision = SensitivePolicy.screenSpokenRequest(rawText)
+        if (policyDecision is SensitivePolicy.Decision.Block) {
+            val blockMsg = if (tamil) {
+                "பாதுகாப்பு காரணத்தால் banking/payment apps அல்லது financial transactions-ஐ Zara AI இயக்காது."
+            } else {
+                policyDecision.message
+            }
+            return "" to blockMsg
+        }
+        val safeText = SecretPatterns.redact(rawText)
+        return safeText to null
+    }
+
+    /** Build structured normalization + session context hints passed to Gemini (no bypass). */
+    fun buildGeminiContextNote(
+        decision: RoutingDecision,
+        snapshot: VoiceSessionContext.ContextSnapshot,
+        tamilConfigured: Boolean,
+    ): String = buildString {
+        val u = decision.understanding
+        val replyMode = if (u.language == SpokenLanguage.TAMIL || u.language == SpokenLanguage.TANGLISH || u.language == SpokenLanguage.MIXED || tamilConfigured) {
+            "Tamil / natural Tanglish-English mix matching user's language"
+        } else {
+            "Natural concise English"
+        }
+        appendLine("Language & tone: $replyMode.")
+        appendLine("Normalized intent hints (for reference only — always reason & choose verified tools yourself): ${u.subTasks.joinToString(", ") { it.intent.name }}")
+        val hints = u.subTasks.mapNotNull { st ->
+            val e = st.entities
+            val parts = listOfNotNull(
+                e.contactName?.let { "contact=$it" },
+                e.phoneNumber?.let { "phone=$it" },
+                e.targetApplication?.let { "app=$it" },
+                e.songTitle?.let { "song=$it" },
+                e.searchQuery?.let { "query=$it" },
+                e.alarmHour?.let { h -> "time=%02d:%02d".format(h, e.alarmMinute ?: 0) },
+                e.messageContent?.let { "message=$it" },
+            )
+            parts.takeIf { it.isNotEmpty() }?.joinToString(", ")
+        }
+        if (hints.isNotEmpty()) {
+            appendLine("Extracted entity hints: ${hints.joinToString(" | ")}")
+        }
+        snapshot.pendingClarification?.let { pc ->
+            appendLine("Active pending clarification question: \"${pc.question}\" for ${pc.task.intent.name} (original: \"${pc.originalUtterance}\").")
+        }
+        val summary = VoiceTaskExecutor.buildContextSummaryForPrompt(snapshot)
+        if (summary.isNotBlank()) {
+            appendLine("Session context: $summary")
+        }
+    }.trim()
+
+    /**
+     * Executes one Gemini-First routed turn.
+     * - [RouteLane.GEMINI_UNAVAILABLE]: fails honestly without local/Groq bypass.
+     * - [RouteLane.GEMINI_CONVERSATION_STREAM]: streams directly over Gemini SSE (no offline guess).
+     * - [RouteLane.GEMINI_AGENT_GATEWAY]: hands off cleanly to AgentCore Gemini tool-calling loop.
+     */
     suspend fun executePlannedTurn(
         context: Context,
         rawInput: String,
@@ -117,13 +190,107 @@ object ZaraUnifiedRouter {
         onBeforeCall: (() -> Unit)? = null,
         onStreamSentence: (suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit)? = null,
     ): VoiceTaskExecutor.ExecutionOutcome {
-        return VoiceTaskExecutor.execute(
-            context = context,
-            understanding = decision.understanding,
-            isActiveConversation = isActiveConversation,
-            source = source,
-            onBeforeCall = onBeforeCall,
-            onStreamSentence = onStreamSentence,
-        )
+        val tamil = ZaraLanguagePolicy.resolveReplyMode(context, decision.normalizedCommand) ==
+            ZaraLanguagePolicy.ReplyMode.TAMIL_ENGLISH_MIX
+        val snapshot = VoiceSessionContext.shared.snapshot()
+
+        // Privacy & SensitivePolicy pre-screen BEFORE sending any text to Gemini
+        val (safeInput, policyRefusal) = screenInputBeforeGemini(decision.normalizedCommand, tamil)
+        if (policyRefusal != null) {
+            return VoiceTaskExecutor.ExecutionOutcome(
+                handled = true,
+                replyText = policyRefusal,
+                summaryTitle = "Security Policy",
+                providerModel = "sensitive_policy_guard",
+                responseStatus = "policy_blocked",
+                errors = listOf("policy_blocked"),
+                aiInputSummary = "[blocked sensitive financial request]",
+                executionStatus = ExecutionStatus.FAILED,
+            )
+        }
+
+        return when (decision.lane) {
+            RouteLane.GEMINI_UNAVAILABLE -> {
+                val msg = BrainChat.userFacingFailureMessage(BrainChat.FailureKind.NOT_CONFIGURED, tamil)
+                VoiceTaskExecutor.ExecutionOutcome(
+                    handled = true,
+                    replyText = msg,
+                    summaryTitle = "Gemini Setup Required",
+                    providerModel = "gemini_not_configured",
+                    responseStatus = "gemini_not_configured",
+                    errors = listOf("gemini_not_configured"),
+                    aiInputSummary = safeInput.take(140),
+                    executionStatus = ExecutionStatus.FAILED,
+                )
+            }
+
+            RouteLane.GEMINI_CONVERSATION_STREAM -> {
+                val contextSummary = buildGeminiContextNote(decision, snapshot, tamil)
+                val recentTurns = snapshot.recentTurns.map { it.role to it.text }
+                val streamResult = if (onStreamSentence != null) {
+                    VoiceFastBrain.streamReplyDetailed(
+                        context = context,
+                        userText = safeInput,
+                        recentTurns = recentTurns,
+                        contextSummary = contextSummary,
+                        onChunk = onStreamSentence,
+                    )
+                } else {
+                    VoiceFastBrain.replyDetailed(
+                        context = context,
+                        userText = safeInput,
+                        recentTurns = recentTurns,
+                        contextSummary = contextSummary,
+                    )
+                }
+                when (streamResult) {
+                    is BrainChat.BrainResult.Success -> {
+                        VoiceSessionContext.shared.recordUserTurn(safeInput, decision.understanding.intent.name)
+                        VoiceSessionContext.shared.recordAssistantTurn(
+                            text = streamResult.text,
+                            recommendedSong = VoiceSessionContext.extractRecommendedSongTitle(streamResult.text),
+                            actionSummary = "gemini_conversation",
+                        )
+                        VoiceTaskExecutor.ExecutionOutcome(
+                            handled = true,
+                            replyText = streamResult.text,
+                            summaryTitle = "Zara AI",
+                            streamedViaTts = onStreamSentence != null,
+                            providerModel = "gemini/${streamResult.modelId}",
+                            toolResultSummary = "gemini_conversation_ok",
+                            responseStatus = "ok",
+                            aiInputSummary = safeInput.take(140),
+                            executionStatus = ExecutionStatus.COMPLETED,
+                        )
+                    }
+                    is BrainChat.BrainResult.Failure -> {
+                        val errMsg = BrainChat.userFacingFailureMessage(streamResult.kind, tamil)
+                        VoiceTaskExecutor.ExecutionOutcome(
+                            handled = true,
+                            replyText = errMsg,
+                            summaryTitle = "Gemini Error",
+                            providerModel = "gemini_error",
+                            responseStatus = streamResult.kind.name.lowercase(),
+                            errors = listOf(streamResult.kind.name.lowercase()),
+                            aiInputSummary = safeInput.take(140),
+                            executionStatus = ExecutionStatus.FAILED,
+                        )
+                    }
+                }
+            }
+
+            RouteLane.GEMINI_AGENT_GATEWAY -> {
+                val contextNote = buildGeminiContextNote(decision, snapshot, tamil)
+                VoiceSessionContext.shared.recordUserTurn(safeInput, decision.understanding.intent.name)
+                VoiceTaskExecutor.ExecutionOutcome(
+                    handled = false,
+                    shouldDelegateToAgentCore = true,
+                    agentPromptOverride = safeInput.ifBlank { decision.normalizedCommand },
+                    agentContextNote = contextNote,
+                    providerModel = BrainChat.resolve(context)?.let { "${it.endpoint.id}/${it.modelId}" } ?: "gemini",
+                    aiInputSummary = safeInput.take(140),
+                )
+            }
+        }
     }
 }

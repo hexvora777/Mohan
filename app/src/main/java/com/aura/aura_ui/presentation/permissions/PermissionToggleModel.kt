@@ -46,3 +46,10 @@ fun toggleAction(p: AuraPermission, granted: Boolean, desired: Boolean): ToggleA
     granted && !desired -> ToggleAction.OPEN_SYSTEM
     else -> ToggleAction.NONE
 }
+
+fun permissionStatusLabel(p: AuraPermission, granted: Boolean, supported: Boolean = true): String = when {
+    !supported -> "NOT SUPPORTED"
+    granted -> "ENABLED"
+    p.kind == PermissionKind.SPECIAL -> "REQUIRES SYSTEM SETTINGS"
+    else -> "NOT GRANTED"
+}

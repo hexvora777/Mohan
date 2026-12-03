@@ -41,21 +41,37 @@ object BrainChat {
     private const val TAG = "BrainChat"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-    /** True when any built-in or custom provider has usable credentials (or is selected keyless). */
+    enum class FailureKind {
+        NONE,
+        NOT_CONFIGURED,
+        UNAUTHORIZED,
+        RATE_LIMITED,
+        SERVER_ERROR,
+        NETWORK_ERROR,
+        EMPTY_RESPONSE,
+    }
+
+    sealed interface BrainResult {
+        data class Success(val text: String, val modelId: String) : BrainResult
+        data class Failure(
+            val kind: FailureKind,
+            val message: String,
+            val httpCode: Int? = null,
+        ) : BrainResult
+    }
+
+    /** True only when Gemini has usable credentials and model configured. */
     fun isConfigured(context: Context): Boolean = resolve(context) != null
 
     /**
-     * Mirrors `AuraAgent.savedCredentials` while avoiding silent BYOK lockouts:
-     * resolves the selected endpoint first, and if it has no saved key/model, falls back to
-     * configured providers (preferring [LlmEndpointCatalog.GEMINI_ID] when present).
+     * Phase 1.4 Gemini-Only resolution: resolves ONLY [LlmEndpointCatalog.GEMINI_ID] with its
+     * encrypted API key and selected/default Gemini model. Never falls back to Groq/OpenAI/others.
      */
     fun resolve(context: Context): Brain? = runCatching {
         val store = ProviderKeyStore(context)
-        val selectedId = store.getSelectedEndpointId()
-        val endpoints = LlmEndpointCatalog.BUILTINS +
-            CustomEndpointStore(EncryptedJsonStore(context, CustomEndpointStore.STORE_NAME)).allEndpoints()
+        val endpoints = LlmEndpointCatalog.BUILTINS
         resolveEndpointSpec(
-            selectedId = selectedId,
+            selectedId = LlmEndpointCatalog.GEMINI_ID,
             endpoints = endpoints,
             keyFor = { id -> store.getKey(id) },
             modelFor = { id -> store.getSelectedModel(id) },
@@ -68,26 +84,46 @@ object BrainChat {
         keyFor: (String) -> String?,
         modelFor: (String) -> String?,
     ): Brain? {
-        val orderedIds = buildList {
-            add(selectedId)
-            if (selectedId != LlmEndpointCatalog.GEMINI_ID) add(LlmEndpointCatalog.GEMINI_ID)
-            for (ep in endpoints) {
-                if (ep.id != selectedId && ep.id != LlmEndpointCatalog.GEMINI_ID) add(ep.id)
-            }
+        // Strict Gemini-only architecture: ignore selected non-Gemini providers and never fail over.
+        val gemini = endpoints.firstOrNull { it.id == LlmEndpointCatalog.GEMINI_ID } ?: return null
+        val apiKey = keyFor(LlmEndpointCatalog.GEMINI_ID)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val modelId = modelFor(LlmEndpointCatalog.GEMINI_ID)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: gemini.defaultModelId.trim().takeIf { it.isNotEmpty() }
+            ?: return null
+        return Brain(gemini, apiKey, modelId)
+    }
+
+    fun userFacingFailureMessage(kind: FailureKind, tamil: Boolean): String = when (kind) {
+        FailureKind.NOT_CONFIGURED -> if (tamil) {
+            "Gemini API key இன்னும் set பண்ணல. Settings → API keys-ல Gemini key add பண்ணுங்க."
+        } else {
+            "Gemini API key is not configured. Please add your Gemini API key in Settings → API keys."
         }
-        for (id in orderedIds) {
-            val endpoint = endpoints.firstOrNull { it.id == id } ?: continue
-            val savedModel = modelFor(id)?.trim()?.takeIf { it.isNotEmpty() }
-            if (!endpoint.requiresKey && id != selectedId && savedModel == null) continue
-            val apiKey = if (endpoint.requiresKey) {
-                keyFor(id)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            } else {
-                ""
-            }
-            val modelId = savedModel ?: endpoint.defaultModelId.trim().takeIf { it.isNotEmpty() } ?: continue
-            return Brain(endpoint, apiKey, modelId)
+        FailureKind.UNAUTHORIZED -> if (tamil) {
+            "Gemini API key invalid அல்லது expire ஆயிடுச்சு. Settings → API keys-ல check பண்ணுங்க."
+        } else {
+            "Gemini rejected the API key. Please verify your Gemini API key in Settings."
         }
-        return null
+        FailureKind.RATE_LIMITED -> if (tamil) {
+            "Gemini quota அல்லது rate limit ஆச்சு. கொஞ்ச நேரம் கழிச்சு retry பண்ணுங்க."
+        } else {
+            "Gemini is rate limited right now. Please wait a moment and try again."
+        }
+        FailureKind.SERVER_ERROR -> if (tamil) {
+            "Gemini server-ல temporary problem இருக்கு. மீண்டும் முயற்சி பண்ணுங்க."
+        } else {
+            "Gemini returned a temporary server error. Please try again."
+        }
+        FailureKind.NETWORK_ERROR, FailureKind.NONE -> if (tamil) {
+            "இப்போ Gemini connect ஆகல. Internet check பண்ணி மீண்டும் முயற்சி பண்ணுங்க."
+        } else {
+            "Unable to reach Gemini right now. Please check your internet connection and try again."
+        }
+        FailureKind.EMPTY_RESPONSE -> if (tamil) {
+            "Gemini பதில் கொடுக்கல. மீண்டும் கேளுங்க."
+        } else {
+            "Gemini returned an empty response. Please try again."
+        }
     }
 
     /** One chat/completions turn. Returns the assistant text, or null on any failure. */
@@ -113,7 +149,20 @@ object BrainChat {
         temperature: Double = 0.5,
         maxTokens: Int? = null,
         httpClient: OkHttpClient,
-    ): String? = withContext(Dispatchers.IO) {
+    ): String? = when (val res = completeMessagesDetailed(brain, messages, systemPrompt, temperature, maxTokens, httpClient)) {
+        is BrainResult.Success -> res.text
+        is BrainResult.Failure -> null
+    }
+
+    /** Multi-turn completion returning explicit [BrainResult] diagnostics on auth/rate/network failures. */
+    suspend fun completeMessagesDetailed(
+        brain: Brain,
+        messages: List<Pair<String, String>>,
+        systemPrompt: String? = null,
+        temperature: Double = 0.5,
+        maxTokens: Int? = null,
+        httpClient: OkHttpClient,
+    ): BrainResult = withContext(Dispatchers.IO) {
         val jsonMessages = JSONArray().apply {
             systemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 put(JSONObject().put("role", "system").put("content", it))
@@ -145,16 +194,6 @@ object BrainChat {
         val builder = Request.Builder()
             .url(brain.endpoint.baseUrl.trimEnd('/') + brain.endpoint.chatCompletionsPath)
             .post(body.toRequestBody(JSON_MEDIA))
-        // Bearer for every endpoint, exactly as [LlmEndpoint.authScheme] says: that field
-        // describes the /models fetch, and "the chat leg is always Bearer". Gemini is the
-        // one provider where the two differ — its native /v1beta/models requires
-        // `x-goog-api-key`, while the OpenAI-compatibility path this call uses accepts only
-        // `Authorization: Bearer` and answers anything else with
-        // `400 Missing or invalid Authorization header`. Switching on authScheme here made
-        // every Gemini brain call fail while the model list kept working, which is how the
-        // voice assistant ended up telling users it could not reach its own brain.
-        //
-        // No key means a keyless local endpoint (Ollama): an empty Bearer is a 401 we invent.
         if (brain.apiKey.isNotBlank()) builder.header("Authorization", "Bearer ${brain.apiKey}")
         val call: Call = httpClient.newCall(builder.build())
         val cancelHook = coroutineContext[Job]?.invokeOnCompletion { cause ->
@@ -163,25 +202,32 @@ object BrainChat {
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    // The provider's own explanation, not just the number. A bare "HTTP 400"
-                    // is unactionable — it cannot distinguish a dead model id from a rejected
-                    // parameter, and both look identical to the user as AURA saying it can't
-                    // reach its brain. Truncated because provider errors can echo the prompt.
                     val why = runCatching { resp.body?.string().orEmpty() }.getOrDefault("").take(400)
                     Log.w(TAG, "brain HTTP ${resp.code} (${brain.endpoint.id}/${brain.modelId}): $why")
-                    return@withContext null
+                    val kind = when (resp.code) {
+                        401, 403 -> FailureKind.UNAUTHORIZED
+                        429 -> FailureKind.RATE_LIMITED
+                        in 500..599 -> FailureKind.SERVER_ERROR
+                        else -> FailureKind.NETWORK_ERROR
+                    }
+                    return@withContext BrainResult.Failure(kind, why.ifBlank { "HTTP ${resp.code}" }, resp.code)
                 }
                 Log.i(TAG, "brain HTTP ${resp.code} in ${System.currentTimeMillis() - startedAt} ms")
-                JSONObject(resp.body?.string().orEmpty())
+                val text = JSONObject(resp.body?.string().orEmpty())
                     .optJSONArray("choices")?.optJSONObject(0)
                     ?.optJSONObject("message")?.optString("content")?.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    BrainResult.Success(text, brain.modelId)
+                } else {
+                    BrainResult.Failure(FailureKind.EMPTY_RESPONSE, "Empty response content", resp.code)
+                }
             }
         } catch (e: CancellationException) {
             call.cancel()
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "brain call failed after ${System.currentTimeMillis() - startedAt} ms: $e")
-            null
+            BrainResult.Failure(FailureKind.NETWORK_ERROR, e.message ?: e::class.simpleName.orEmpty())
         } finally {
             cancelHook?.dispose()
         }

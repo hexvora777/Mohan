@@ -391,61 +391,56 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val preSnapshot = com.aura.aura_ui.zara.VoiceSessionContext.shared.snapshot()
-        var contextNote: String? = com.aura.aura_ui.zara.VoiceTaskExecutor
-            .buildContextSummaryForPrompt(preSnapshot)
-            .takeIf { it.isNotBlank() }
-        val canTryZara = files.isEmpty() &&
-            !text.trimStart().startsWith("/") &&
-            Goals.goalIn(text) == null &&
-            com.aura.aura_ui.zara.ZaraConfigStore.isDirectCommandsEnabled(app)
-        if (canTryZara) {
-            val hasPending = com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null ||
-                com.aura.aura_ui.zara.ZaraTamilCommandEngine.hasPendingCall()
-            val understanding = com.aura.aura_ui.zara.VoiceIntelligenceEngine.analyze(
-                originalTranscript = text,
-                contextSnapshot = preSnapshot,
-                tamilConfigured = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(app),
+        val tamilPrimary = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(app)
+        val hasGeminiConfigured = com.aura.aura_ui.agent.conversation.BrainChat.isConfigured(app)
+        val normalizedPlan = com.aura.aura_ui.zara.ZaraUnifiedRouter.planTurn(
+            rawInput = text,
+            contextSnapshot = preSnapshot,
+            tamilConfigured = tamilPrimary,
+            directCommandsEnabled = com.aura.aura_ui.zara.ZaraConfigStore.isDirectCommandsEnabled(app),
+            hasBrainConfigured = hasGeminiConfigured,
+        )
+        val (safeText, policyRefusal) = com.aura.aura_ui.zara.ZaraUnifiedRouter
+            .screenInputBeforeGemini(normalizedPlan.normalizedCommand, tamilPrimary)
+        if (policyRefusal != null) {
+            withContext(Dispatchers.IO) {
+                core.threads.append(id, ItemKind.USER, text, attachments = files)
+                core.threads.append(id, ItemKind.ASSISTANT, policyRefusal)
+            }
+            running.value = false
+            status.value = null
+            live.value = null
+            return
+        }
+        if (normalizedPlan.lane == com.aura.aura_ui.zara.ZaraUnifiedRouter.RouteLane.GEMINI_UNAVAILABLE) {
+            val setupMsg = com.aura.aura_ui.agent.conversation.BrainChat.userFacingFailureMessage(
+                com.aura.aura_ui.agent.conversation.BrainChat.FailureKind.NOT_CONFIGURED,
+                tamilPrimary,
             )
-            val isExplicitZaraAction = understanding.subTasks.any {
-                it.intent in ZARA_DIRECT_CHAT_INTENTS
+            withContext(Dispatchers.IO) {
+                core.threads.append(id, ItemKind.USER, safeText.ifBlank { text }, attachments = files)
+                core.threads.append(id, ItemKind.ASSISTANT, setupMsg)
             }
-            if (hasPending || isExplicitZaraAction) {
-                val outcome = withContext(Dispatchers.IO) {
-                    com.aura.aura_ui.zara.VoiceTaskExecutor.execute(
-                        context = app,
-                        understanding = understanding,
-                        isActiveConversation = true,
-                        source = "chat_ui",
-                    )
-                }
-                if (outcome.handled) {
-                    withContext(Dispatchers.IO) {
-                        core.threads.append(id, ItemKind.USER, text)
-                        core.threads.append(id, ItemKind.ASSISTANT, outcome.replyText)
-                    }
-                    running.value = false
-                    status.value = null
-                    live.value = null
-                    return
-                }
-                if (outcome.shouldDelegateToAgentCore) {
-                    contextNote = listOfNotNull(
-                        outcome.agentContextNote,
-                        outcome.agentPromptOverride?.let { "Remaining request after handled steps: $it" },
-                    ).joinToString(" | ").ifBlank { null }
-                }
-            }
+            running.value = false
+            status.value = null
+            live.value = null
+            return
         }
 
+        val routedText = safeText.ifBlank { text }
+        val contextNote: String? = com.aura.aura_ui.zara.ZaraUnifiedRouter
+            .buildGeminiContextNote(normalizedPlan, preSnapshot, tamilPrimary)
+            .takeIf { it.isNotBlank() }
+
         if (files.isEmpty() && !text.trimStart().startsWith("/")) {
-            com.aura.aura_ui.zara.VoiceSessionContext.shared.recordUserTurn(text, "CHAT_UI")
+            com.aura.aura_ui.zara.VoiceSessionContext.shared.recordUserTurn(routedText, "CHAT_UI")
         }
 
         running.value = true
         status.value = "Thinking"
         turn = viewModelScope.launch {
             try {
-                val goal = Goals.goalIn(text)
+                val goal = Goals.goalIn(routedText)
                 // A goal stays in the chat for all its turns, so the loop keeps control: no hand-off.
                 val turnFlow = if (goal != null) {
                     Goals.goalLoop(
@@ -461,7 +456,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 } else {
                     core.engine.runTurn(
-                        id, text, files,
+                        id, routedText, files,
                         handOffScreen = core.handsOffScreen(), stream = true, contextNote = contextNote,
                     )
                 }
@@ -485,11 +480,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                 com.aura.aura_ui.zara.VoiceSessionContext.shared.recordAssistantTurn(
                                     text = event.message,
                                     recommendedSong = extractedSong,
-                                    actionSummary = "chat_ui_agent",
+                                    actionSummary = "chat_ui_gemini",
                                 )
                             }
                             when (event.end) {
-                                TurnEnd.HANDED_OFF -> core.handOff(id, text)
+                                TurnEnd.HANDED_OFF -> core.handOff(id, routedText)
                                 TurnEnd.LIMIT -> outOfTime.value = true
                                 else -> Unit
                             }
@@ -505,35 +500,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 live.value = null
             }
         }
-    }
-
-    private companion object {
-        val ZARA_DIRECT_CHAT_INTENTS = setOf(
-            com.aura.aura_ui.zara.ZaraIntent.RECOMMEND_MUSIC,
-            com.aura.aura_ui.zara.ZaraIntent.WHATSAPP_MESSAGE,
-            com.aura.aura_ui.zara.ZaraIntent.SMS_MESSAGE,
-            com.aura.aura_ui.zara.ZaraIntent.PHONE_CALL,
-            com.aura.aura_ui.zara.ZaraIntent.CONTACT_LOOKUP,
-            com.aura.aura_ui.zara.ZaraIntent.SET_ALARM,
-            com.aura.aura_ui.zara.ZaraIntent.SET_TIMER,
-            com.aura.aura_ui.zara.ZaraIntent.SHOW_ALARMS,
-            com.aura.aura_ui.zara.ZaraIntent.FLASHLIGHT_CONTROL,
-            com.aura.aura_ui.zara.ZaraIntent.WIFI_CONTROL,
-            com.aura.aura_ui.zara.ZaraIntent.BLUETOOTH_CONTROL,
-            com.aura.aura_ui.zara.ZaraIntent.VOLUME_CONTROL,
-            com.aura.aura_ui.zara.ZaraIntent.DEVICE_STATUS,
-            com.aura.aura_ui.zara.ZaraIntent.NAVIGATION,
-            com.aura.aura_ui.zara.ZaraIntent.MEDIA_CONTROL,
-            com.aura.aura_ui.zara.ZaraIntent.NOTIFICATION_READ,
-            com.aura.aura_ui.zara.ZaraIntent.YOUTUBE_SEARCH,
-            com.aura.aura_ui.zara.ZaraIntent.YOUTUBE_PLAY,
-            com.aura.aura_ui.zara.ZaraIntent.VIDEO_PLAY,
-            com.aura.aura_ui.zara.ZaraIntent.VIDEO_CONTINUE,
-            com.aura.aura_ui.zara.ZaraIntent.MUSIC_PLAYBACK,
-            com.aura.aura_ui.zara.ZaraIntent.OPEN_APPLICATION,
-            com.aura.aura_ui.zara.ZaraIntent.DEVICE_SETTINGS,
-            com.aura.aura_ui.zara.ZaraIntent.TIME_DATE,
-        )
     }
 
     /** What [uri] is (name, type, size), taking a lasting read grant; null when it cannot be read. */

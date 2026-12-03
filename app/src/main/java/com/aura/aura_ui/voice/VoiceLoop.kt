@@ -43,13 +43,16 @@ class VoiceLoop(
 
     enum class Phase { OFF, CONNECTING, LISTENING, THINKING, SPEAKING, IDLE }
 
-    /** Granular 9-state lifecycle mirror for complete diagnostic traceability & state synchronization. */
+    /** Granular 12-state voice lifecycle for deterministic tracing & UI synchronization. */
     enum class VoiceSessionState {
         IDLE,
-        WAKE_WORD_DETECTED,
+        WAKE_DETECTED,
         LISTENING,
         PROCESSING,
-        THINKING,
+        GEMINI_REASONING,
+        PLANNING,
+        EXECUTING,
+        VERIFYING,
         SPEAKING,
         INTERRUPTED,
         RECONNECTING,
@@ -91,8 +94,37 @@ class VoiceLoop(
         Phase.OFF, Phase.IDLE -> VoiceSessionState.IDLE
         Phase.CONNECTING -> VoiceSessionState.RECONNECTING
         Phase.LISTENING -> VoiceSessionState.LISTENING
-        Phase.THINKING -> VoiceSessionState.THINKING
+        Phase.THINKING -> VoiceSessionState.GEMINI_REASONING
         Phase.SPEAKING -> VoiceSessionState.SPEAKING
+    }
+
+    /** Advance granular reasoning/execution lifecycle stage during an active Gemini turn. */
+    fun updateExecutionStage(stage: VoiceSessionState, reason: String) {
+        if (stage !in setOf(
+                VoiceSessionState.GEMINI_REASONING,
+                VoiceSessionState.PLANNING,
+                VoiceSessionState.EXECUTING,
+                VoiceSessionState.VERIFYING,
+                VoiceSessionState.ERROR,
+            )
+        ) {
+            return
+        }
+        val prev = _sessionState.value
+        if (prev == stage) return
+        _sessionState.value = stage
+        com.aura.aura_ui.zara.ZaraDiagnosticTracer.recordStateTransition(
+            context = context,
+            event = com.aura.aura_ui.zara.VoiceStateTransitionRecord(
+                sessionId = sessionId,
+                turnSeq = turnCounter.get(),
+                previousState = prev.name,
+                currentState = stage.name,
+                reason = reason,
+                micStatus = if (io?.listening == true) "open" else "closed",
+                vadResult = lastVadResult,
+            ),
+        )
     }
 
     private fun setPhase(
@@ -548,7 +580,7 @@ class VoiceLoop(
             scope.launch {
                 if (_phase.value != Phase.IDLE || io == null || opening?.isActive == true) return@launch
                 Log.i(TAG, "Woke from Standby via voice (trailing=${trailing != null})")
-                _sessionState.value = VoiceSessionState.WAKE_WORD_DETECTED
+                _sessionState.value = VoiceSessionState.WAKE_DETECTED
                 standbyWake.stopAndAwaitRelease()
                 if (!trailing.isNullOrBlank()) {
                     heard(trailing)

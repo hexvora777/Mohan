@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.aura.aura_ui.presentation.permissions.AuraPermission
 import com.aura.aura_ui.presentation.permissions.ToggleAction
+import com.aura.aura_ui.presentation.permissions.permissionStatusLabel
 import com.aura.aura_ui.presentation.permissions.toggleAction
 import com.aura.aura_ui.presentation.permissions.toggleUiState
 
@@ -74,6 +75,16 @@ fun PermissionToggleRow(
             }
             Spacer(Modifier.height(2.dp))
             Text(permission.why, style = MaterialTheme.typography.bodySmall, color = scheme.textSecondary)
+            val context = LocalContext.current
+            val supported = remember(permission.id) { permission.isSupported(context) }
+            val statusText = remember(permission.id, granted, supported) {
+                permissionStatusLabel(permission, granted, supported)
+            }
+            Text(
+                statusText,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = if (granted) scheme.textSecondary else scheme.textPrimary,
+            )
             if (ui.caption != null) {
                 Spacer(Modifier.height(2.dp))
                 Text(ui.caption, style = MaterialTheme.typography.labelSmall, color = scheme.textSecondary)
@@ -82,7 +93,6 @@ fun PermissionToggleRow(
             // because on MIUI/ColorOS/Funtouch/EMUI the Android toggle reading
             // "on" is not proof the permission actually works — a second vendor
             // switch can still be suppressing the overlay.
-            val context = LocalContext.current
             val oemNote = remember(permission.id) { permission.oemNote?.invoke(context) }
             if (oemNote != null) {
                 Spacer(Modifier.height(6.dp))

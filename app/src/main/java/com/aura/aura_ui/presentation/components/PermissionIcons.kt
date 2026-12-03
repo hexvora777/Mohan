@@ -4,6 +4,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Accessibility
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Contacts
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Keyboard
@@ -12,6 +13,7 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.ui.graphics.vector.ImageVector
 
 // ============================================================================
@@ -26,6 +28,8 @@ fun permissionIcon(id: String): ImageVector = when (id) {
     "accessibility" -> Icons.Outlined.Accessibility
     "notifications" -> Icons.Outlined.Notifications
     "contacts" -> Icons.Outlined.Contacts
+    "phone_calls" -> Icons.Outlined.Call
+    "modify_settings" -> Icons.Outlined.Tune
     "files" -> Icons.Outlined.Folder
     "notification_access" -> Icons.Outlined.NotificationsActive
     "exact_alarms" -> Icons.Outlined.Alarm

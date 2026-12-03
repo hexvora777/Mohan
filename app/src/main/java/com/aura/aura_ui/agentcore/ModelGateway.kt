@@ -79,43 +79,19 @@ class SavedSettingsModelProvider(context: Context) : ModelProvider {
     private val app = context.applicationContext
 
     override fun resolve(role: ModelRole): ResolvedModel? = when (role) {
-        ModelRole.MAIN -> resolvePrimaryWithSideJob(sideJob = false)
-        ModelRole.FAST -> resolvePrimaryWithSideJob(sideJob = true)
+        ModelRole.MAIN -> resolveGeminiWithSideJob(sideJob = false)
+        ModelRole.FAST -> resolveGeminiWithSideJob(sideJob = true)
         ModelRole.LOCAL -> null
-        ModelRole.FALLBACK -> runCatching { fallback() }.getOrNull()
+        // Phase 1.4 Gemini-Only enforcement: cross-provider fallback is disabled.
+        ModelRole.FALLBACK -> null
     }
 
-    private fun orderedCandidateEndpointIds(): List<String> {
-        val keys = ProviderKeyStore(app)
-        val main = keys.getSelectedEndpointId()
-        val custom = CustomEndpointStore(EncryptedJsonStore(app, CustomEndpointStore.STORE_NAME)).allEndpoints().map { it.id }
-        val builtins = LlmEndpointCatalog.BUILTINS.map { it.id }
-        return buildList {
-            add(main)
-            if (main != LlmEndpointCatalog.GEMINI_ID) add(LlmEndpointCatalog.GEMINI_ID)
-            for (id in builtins + custom) {
-                if (id != main && id != LlmEndpointCatalog.GEMINI_ID) add(id)
-            }
-        }.distinct()
-    }
+    fun isGeminiConfigured(): Boolean = runCatching {
+        saved(LlmEndpointCatalog.GEMINI_ID, sideJob = false) != null
+    }.getOrDefault(false)
 
-    private fun resolvePrimaryWithSideJob(sideJob: Boolean): ResolvedModel? {
-        for (id in orderedCandidateEndpointIds()) {
-            val resolved = runCatching { saved(id, sideJob) }.getOrNull()
-            if (resolved != null) return resolved
-        }
-        return null
-    }
-
-    /** The first other provider (after whichever primary is active) with a key and model. */
-    private fun fallback(): ResolvedModel? {
-        val primaryId = orderedCandidateEndpointIds().firstOrNull { id ->
-            runCatching { saved(id, sideJob = false) }.getOrNull() != null
-        }
-        return orderedCandidateEndpointIds()
-            .filter { it != primaryId }
-            .firstNotNullOfOrNull { id -> runCatching { saved(id, sideJob = false) }.getOrNull() }
-    }
+    private fun resolveGeminiWithSideJob(sideJob: Boolean): ResolvedModel? =
+        runCatching { saved(LlmEndpointCatalog.GEMINI_ID, sideJob = sideJob) }.getOrNull()
 
     /**
      * The saved model. [sideJob] runs it at its cheapest thinking level: a chat title or a summary

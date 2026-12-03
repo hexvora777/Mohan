@@ -44,6 +44,7 @@ data class AuraPermission(
      * cannot see — where `isGranted` returning true is NOT proof it works.
      */
     val oemNote: ((Context) -> String?)? = null,
+    val isSupported: (Context) -> Boolean = { true },
 )
 
 object PermissionRegistry {
@@ -178,6 +179,14 @@ object PermissionRegistry {
                     true
                 }
             },
+        ),
+        AuraPermission(
+            id = "modify_settings",
+            title = "Modify system settings",
+            why = "Adjust screen brightness directly when you ask Zara AI to brighten or dim the screen.",
+            tier = 2,
+            kind = PermissionKind.SPECIAL,
+            isGranted = { ctx -> Settings.System.canWrite(ctx) },
         ),
         AuraPermission(
             id = "battery",

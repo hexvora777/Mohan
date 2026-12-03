@@ -26,9 +26,11 @@ import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.aura.aura_ui.accessibility.AuraAccessibilityService
+import com.aura.aura_ui.accessibility.ScreenGeometry
 import com.aura.aura_ui.accessibility.UIElementData
 import com.aura.aura_ui.accessibility.UITreeExtractor
 import com.aura.aura_ui.agentcore.NativeTool
+import com.aura.aura_ui.agentcore.SecretPatterns
 import com.aura.aura_ui.agentcore.SourceResult
 import com.aura.aura_ui.agentcore.ToolHub
 import com.aura.aura_ui.agentcore.ToolOrigin
@@ -39,10 +41,13 @@ import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.mcp.AppRestrictedApps
 import com.aura.aura_ui.mcp.bridge.AppContactsBridge
 import com.aura.aura_ui.mcp.bridge.AppDeviceBridge
+import com.aura.aura_ui.mcp.bridge.AppNotificationBridge
 import com.aura.aura_ui.mcp.bridge.AppSystemIntentBridge
 import com.aura.aura_ui.services.startActivityAsAura
+import com.aura.mcp.bridge.SpecialAccessState
 import com.aura.mcp.bridge.SystemIntentSpec
 import com.aura.mcp.server.SensitivePolicy
+import com.aura.mcp.tools.NotificationDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -89,6 +94,17 @@ object ZaraTamilCommandEngine {
         val success: Boolean,
         val openedApp: String? = null,
         val errorCode: String? = null,
+        val status: ExecutionStatus = if (success) ExecutionStatus.PREFILLED else ExecutionStatus.FAILED,
+        val resolvedRecipient: String? = null,
+        val resolvedDigits: String? = null,
+        val verificationEvidence: String = "",
+    )
+
+    internal data class WhatsAppSendUiMatch(
+        val sendButton: UIElementData?,
+        val recipientConfirmed: Boolean,
+        val wrongChatDetected: Boolean,
+        val observedHeader: String?,
     )
 
     internal data class HardwareActionResult(
@@ -583,8 +599,267 @@ object ZaraTamilCommandEngine {
         }
 
         return listOf(
-            flashlightTool, volumeTool, deviceStatusTool, youtubeTool,
-            whatsappTool, smsTool, callTool, wifiTool, bluetoothTool,
+            flashlightTool,
+            volumeTool,
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_brightness",
+                        description = "Read or adjust screen brightness (action: up | down | set, optional percent 0-100).",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("action", "up | down | set", ToolParameterType.String),
+                        ),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("percent", "Target brightness percentage 0-100 when action=set", ToolParameterType.Integer),
+                        ),
+                    ),
+                ),
+            ) { args, _ ->
+                val action = args.str("action").ifBlank { "set" }
+                val pct = args["percent"]?.jsonPrimitive?.intOrNull
+                val res = adjustBrightnessVerified(app, action, pct, ZaraConfigStore.prefersTamil(app))
+                SourceResult(
+                    "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                    isError = res.status == ExecutionStatus.FAILED,
+                )
+            },
+            deviceStatusTool,
+            youtubeTool,
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_media_control",
+                        description = "Control active media/YouTube/music playback (pause | resume | play | next | previous | stop) with playback verification.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("command", "pause | resume | play | next | previous | stop", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                ),
+            ) { args, _ ->
+                val cmd = args.str("command")
+                val res = ZaraVideoPlaybackEngine.controlMediaPlayback(app, cmd, ZaraConfigStore.prefersTamil(app))
+                SourceResult(
+                    "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                    isError = res.status == ZaraVideoPlaybackEngine.PlaybackStatus.FAILED,
+                )
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_whatsapp_send",
+                        description = "Resolve a contact/number, open WhatsApp chat with clean message text, verify the recipient header, and tap Send automatically when Accessibility is active (falls back honestly to PREFILLED if Send tap needs user action).",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("recipient", "Contact name, relation, or phone number", ToolParameterType.String),
+                            ToolParameterDescriptor("message", "Exact clean message body to send", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                    risk = ToolRisk.COMMIT,
+                ),
+            ) { args, _ ->
+                val recipient = args.str("recipient")
+                val message = args.str("message")
+                if (recipient.isBlank() || message.isBlank()) {
+                    SourceResult("Both recipient and message are required to send a WhatsApp message.", isError = true)
+                } else {
+                    val res = sendWhatsAppVerified(app, recipient, message, ZaraConfigStore.prefersTamil(app))
+                    SourceResult(
+                        "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                        isError = res.status == ExecutionStatus.FAILED || res.errorCode != null,
+                    )
+                }
+            },
+            whatsappTool,
+            smsTool,
+            callTool,
+            wifiTool,
+            bluetoothTool,
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_set_alarm",
+                        description = "Set a device alarm for an exact 24h hour (0-23) and minute (0-59) with optional clean label.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("hour", "24-hour clock hour 0-23", ToolParameterType.Integer),
+                            ToolParameterDescriptor("minute", "Minute 0-59", ToolParameterType.Integer),
+                        ),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("label", "Optional concise alarm label", ToolParameterType.String),
+                        ),
+                    ),
+                ),
+            ) { args, _ ->
+                val h = args["hour"]?.jsonPrimitive?.intOrNull ?: -1
+                val m = args["minute"]?.jsonPrimitive?.intOrNull ?: 0
+                val label = args.str("label").takeIf { it.isNotBlank() }
+                val tamil = ZaraConfigStore.prefersTamil(app)
+                val msg = setAlarmFromParsed(app, h, m, tamil, label)
+                if (msg != null) {
+                    SourceResult("status=COMPLETED; $msg")
+                } else {
+                    SourceResult("status=FAILED; Could not set alarm for $h:$m.", isError = true)
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_set_timer",
+                        description = "Start a countdown timer for the given duration in seconds.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("seconds", "Timer duration in seconds (>=1)", ToolParameterType.Integer),
+                        ),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("label", "Optional concise timer label", ToolParameterType.String),
+                        ),
+                    ),
+                ),
+            ) { args, _ ->
+                val secs = (args["seconds"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(1)
+                val label = args.str("label").takeIf { it.isNotBlank() }
+                val res = AppSystemIntentBridge(app).dispatch(SystemIntentSpec.SetTimer(secs, label))
+                if (res.success) {
+                    SourceResult("status=COMPLETED; Timer started for $secs seconds.")
+                } else {
+                    SourceResult("status=FAILED; ${res.error ?: "Could not start timer."}", isError = true)
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_open_app",
+                        description = "Open an installed app by its name cleanly (enforces security & payment privacy policy).",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("app_name", "Human-readable name of the installed app", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                ),
+            ) { args, _ ->
+                val name = args.str("app_name")
+                val tamil = ZaraConfigStore.prefersTamil(app)
+                if (name.isBlank()) {
+                    SourceResult("app_name is required.", isError = true)
+                } else {
+                    val reply = launchInstalledAppByName(app, name, tamil)
+                    if (reply == null) {
+                        SourceResult("status=FAILED; Could not find installed app '$name'.", isError = true)
+                    } else {
+                        val blocked = reply.contains("security policy", ignoreCase = true) ||
+                            reply.contains("முடியாது") ||
+                            reply.contains("முடியல")
+                        SourceResult(
+                            "status=${if (blocked) "FAILED" else "OPENED"}; $reply",
+                            isError = blocked,
+                        )
+                    }
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_open_settings",
+                        description = "Open a specific Android Settings page (general | wifi | bluetooth | display | sound | battery | notifications | accessibility | apps).",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("panel", "Settings section identifier", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                ),
+            ) { args, _ ->
+                val panel = args.str("panel").lowercase(Locale.ROOT)
+                val action = when (panel) {
+                    "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+                    "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                    "display", "brightness" -> Settings.ACTION_DISPLAY_SETTINGS
+                    "sound", "volume" -> Settings.ACTION_SOUND_SETTINGS
+                    "battery" -> Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                    "notifications" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+                    "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+                    "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+                    else -> Settings.ACTION_SETTINGS
+                }
+                val ok = runCatching {
+                    app.startActivityAsAura(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.isSuccess
+                if (ok) {
+                    SourceResult("status=OPENED; Opened $panel settings.")
+                } else {
+                    SourceResult("status=FAILED; Could not open $panel settings.", isError = true)
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_find_contacts",
+                        description = "Search contacts by name, relation (Amma/Appa/Anna/Sis), or alias via Zara's unified contact resolver.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("query", "Contact name or relation to look up", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                    risk = ToolRisk.READ,
+                ),
+            ) { args, _ ->
+                val query = args.str("query")
+                if (query.isBlank()) {
+                    SourceResult("query is required.", isError = true)
+                } else {
+                    when (val lookup = resolveMessagingRecipient(app, query, query)) {
+                        is ContactLookupResult.ExactUnique -> SourceResult("FOUND: ${lookup.displayName} (${lookup.number})")
+                        is ContactLookupResult.Ambiguous -> SourceResult(
+                            "AMBIGUOUS: Multiple contacts matched '$query': " +
+                                lookup.candidates.take(6).joinToString(", ") { "${it.first} (${it.second})" },
+                        )
+                        ContactLookupResult.MissingPermission -> SourceResult(
+                            "status=WAITING_FOR_PERMISSION; READ_CONTACTS permission not granted.",
+                            isError = true,
+                        )
+                        ContactLookupResult.NotFound -> SourceResult("NOT_FOUND: No saved contact matching '$query'.")
+                    }
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "zara_notifications_summary",
+                        description = "Read non-sensitive active notifications summary (strictly excludes financial/banking/auth notifications and OTP/PIN/CVV secrets).",
+                        requiredParameters = emptyList(),
+                        optionalParameters = emptyList(),
+                    ),
+                    risk = ToolRisk.READ,
+                ),
+            ) { _, _ ->
+                val bridge = AppNotificationBridge(app)
+                if (bridge.accessState() != SpecialAccessState.ENABLED) {
+                    SourceResult("status=WAITING_FOR_PERMISSION; Notification listener access is not enabled.", isError = true)
+                } else {
+                    val restricted = runCatching { AppRestrictedApps.get(app) }.getOrNull()
+                    val selected = NotificationDigest.select(
+                        snapshots = bridge.activeNotifications(),
+                        includeOngoing = false,
+                        packageFilter = null,
+                        limit = 8,
+                        isBlocked = { pkg ->
+                            NotificationDigest.isSensitivePackage(pkg) ||
+                                SensitivePolicy.screenPackage(pkg) is SensitivePolicy.Decision.Block ||
+                                (restricted?.contains(pkg) == true)
+                        },
+                    ).filter { snap ->
+                        !containsFinancialOrSecretNotification(snap.appName, snap.title, snap.text)
+                    }
+                    if (selected.isEmpty()) {
+                        SourceResult("No non-sensitive notifications to show.")
+                    } else {
+                        val lines = selected.joinToString("\n") { n ->
+                            val cleanTitle = SecretPatterns.redact(NotificationDigest.clip(n.title, 80).orEmpty())
+                            val cleanText = SecretPatterns.redact(NotificationDigest.clip(n.text, 160).orEmpty())
+                            "- ${n.appName}: $cleanTitle ${if (cleanText.isNotBlank()) "— $cleanText" else ""}".trim()
+                        }
+                        SourceResult(lines)
+                    }
+                }
+            },
         )
     }
 
@@ -1712,6 +1987,10 @@ object ZaraTamilCommandEngine {
                     },
                     success = true,
                     openedApp = "WhatsApp",
+                    status = ExecutionStatus.PREFILLED,
+                    resolvedRecipient = resolvedLabel,
+                    resolvedDigits = cleanPhone,
+                    verificationEvidence = "whatsapp_chat_prefilled:$resolvedLabel",
                 )
             } else {
                 WhatsAppOpenResult(
@@ -1723,6 +2002,7 @@ object ZaraTamilCommandEngine {
                     success = false,
                     openedApp = "WhatsApp",
                     errorCode = "whatsapp_recipient_not_found",
+                    status = ExecutionStatus.FAILED,
                 )
             }
         } else {
@@ -1730,6 +2010,287 @@ object ZaraTamilCommandEngine {
                 replyText = if (tamil) "WhatsApp open பண்ண முடியல." else "Could not open WhatsApp.",
                 success = false,
                 errorCode = "whatsapp_launch_failed",
+                status = ExecutionStatus.FAILED,
+            )
+        }
+    }
+
+    /** True when notification metadata looks financial, banking, OTP, or PIN-related (never read aloud or sent to Gemini). */
+    internal fun containsFinancialOrSecretNotification(appName: String?, title: String?, text: String?): Boolean {
+        val combined = listOfNotNull(appName, title, text).joinToString(" ")
+        if (combined.isBlank()) return false
+        if (SecretPatterns.containsSecret(combined)) return true
+        val lower = combined.lowercase(Locale.ROOT)
+        val otpOrPinWord = listOf(
+            "otp", "one time password", "one-time password", "verification code",
+            "upi pin", "mpin", "atm pin", "cvv", "debited", "credited", "a/c ",
+            "bank", "transaction password", "netbanking", "card ending", "txn ",
+        )
+        return otpOrPinWord.any { lower.contains(it) }
+    }
+
+    /** Adjust screen brightness via WRITE_SETTINGS with verification or permission settings handoff. */
+    internal fun adjustBrightnessVerified(
+        context: Context,
+        action: String,
+        percent: Int?,
+        tamil: Boolean,
+    ): HardwareActionResult {
+        if (!Settings.System.canWrite(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivityAsAura(intent) }
+            val reply = if (tamil) {
+                "Brightness மாற்ற Modify System Settings permission வேணும். Settings open பண்ணிட்டேன், allow பண்ணுங்க."
+            } else {
+                "Modify System Settings permission is needed to adjust screen brightness. I opened the permission screen for you."
+            }
+            return HardwareActionResult(
+                replyText = reply,
+                status = ExecutionStatus.WAITING_FOR_PERMISSION,
+                verificationEvidence = "write_settings_permission_missing",
+                userInteractionRequired = true,
+                errorCode = "missing_write_settings",
+            )
+        }
+        return runCatching {
+            val resolver = context.contentResolver
+            Settings.System.putInt(
+                resolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+            )
+            val current = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128).coerceIn(10, 255)
+            val target = when (action.lowercase(Locale.ROOT).trim()) {
+                "up", "increase", "brighter", "high" -> (current + 51).coerceIn(10, 255)
+                "down", "decrease", "dim", "low" -> (current - 51).coerceIn(10, 255)
+                else -> {
+                    val p = (percent ?: 60).coerceIn(5, 100)
+                    ((p / 100.0) * 255.0).toInt().coerceIn(10, 255)
+                }
+            }
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, target)
+            val readBack = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, target)
+            val readPct = ((readBack * 100.0) / 255.0).toInt().coerceIn(0, 100)
+            val reply = if (tamil) {
+                "Screen brightness $readPct%-க்கு set பண்ணிட்டேன்."
+            } else {
+                "Set screen brightness to $readPct%."
+            }
+            HardwareActionResult(
+                replyText = reply,
+                status = ExecutionStatus.VERIFIED,
+                verificationEvidence = "brightness_verified_raw=$readBack($readPct%)",
+            )
+        }.getOrElse { e ->
+            HardwareActionResult(
+                replyText = if (tamil) "Brightness மாற்ற முடியல." else "Could not adjust screen brightness.",
+                status = ExecutionStatus.FAILED,
+                verificationEvidence = "brightness_exception:${e.message ?: "error"}",
+                errorCode = "brightness_failed",
+            )
+        }
+    }
+
+    /**
+     * Pure-JVM evaluator inspecting an Accessibility UI tree inside WhatsApp:
+     * verifies recipient chat header match (when visible) and finds the Send button safely.
+     */
+    internal fun evaluateWhatsAppSendUi(
+        elements: List<UIElementData>,
+        expectedRecipient: String,
+        expectedPhoneDigits: String,
+        screenHeightPx: Int,
+    ): WhatsAppSendUiMatch {
+        val headerLimitY = (screenHeightPx.coerceAtLeast(1000) * 0.20f).toInt()
+        val topTexts = elements.filter { el ->
+            el.bounds.top <= headerLimitY &&
+                (!el.text.isNullOrBlank() || !el.contentDescription.isNullOrBlank()) &&
+                (el.viewId?.contains("conversation_contact_name", ignoreCase = true) == true ||
+                    el.viewId?.contains("action_bar", ignoreCase = true) == true ||
+                    el.viewId?.contains("toolbar", ignoreCase = true) == true ||
+                    el.bounds.top >= 40)
+        }.mapNotNull { (it.text ?: it.contentDescription)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+
+        val recipientTokens = expectedRecipient.lowercase(Locale.ROOT)
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 }
+        val tailDigits = expectedPhoneDigits.filter(Char::isDigit).takeLast(7)
+
+        val matchedHeader = topTexts.firstOrNull { hdr ->
+            val lowerHdr = hdr.lowercase(Locale.ROOT)
+            val hdrDigits = hdr.filter(Char::isDigit)
+            (recipientTokens.isNotEmpty() && recipientTokens.any { lowerHdr.contains(it) }) ||
+                (tailDigits.length >= 6 && hdrDigits.contains(tailDigits))
+        }
+        val explicitHeaderCandidate = elements.firstOrNull {
+            it.viewId?.contains("conversation_contact_name", ignoreCase = true) == true &&
+                !it.text.isNullOrBlank()
+        }?.text?.trim()
+        val wrongChat = matchedHeader == null &&
+            !explicitHeaderCandidate.isNullOrBlank() &&
+            !explicitHeaderCandidate.lowercase(Locale.ROOT).let { h ->
+                recipientTokens.any { h.contains(it) } ||
+                    (tailDigits.length >= 6 && explicitHeaderCandidate.filter(Char::isDigit).contains(tailDigits))
+            }
+
+        val sendBtn = elements.firstOrNull { el ->
+            val vid = el.viewId?.lowercase(Locale.ROOT).orEmpty()
+            val desc = el.contentDescription?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val txt = el.text?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val isVoiceNote = desc.contains("voice message") || desc.contains("record")
+            !isVoiceNote && el.isEnabled && (
+                (vid.endsWith(":id/send") || vid.endsWith("/send") || vid.contains("conversation_send")) ||
+                    ((el.isClickable || el.bounds.bottom > screenHeightPx * 0.45) &&
+                        (desc == "send" || txt == "send"))
+                )
+        }
+
+        return WhatsAppSendUiMatch(
+            sendButton = sendBtn,
+            recipientConfirmed = matchedHeader != null,
+            wrongChatDetected = wrongChat,
+            observedHeader = matchedHeader ?: explicitHeaderCandidate,
+        )
+    }
+
+    /** Verify after tapping Send whether the composer cleared or the message bubble appeared. */
+    internal fun verifyWhatsAppSentAfterTap(
+        elementsAfter: List<UIElementData>,
+        sentMessage: String,
+    ): Boolean {
+        val normMsg = sentMessage.trim().lowercase(Locale.ROOT)
+        if (normMsg.isBlank()) return false
+        val composerNode = elementsAfter.firstOrNull {
+            it.viewId?.contains("entry", ignoreCase = true) == true ||
+                it.viewId?.contains("input", ignoreCase = true) == true
+        }
+        val composerCleared = composerNode != null &&
+            (composerNode.text.isNullOrBlank() || composerNode.text?.trim().equals("Message", ignoreCase = true))
+        val bubbleSeen = elementsAfter.any { el ->
+            el.viewId?.contains("entry", ignoreCase = true) != true &&
+                (el.text?.trim()?.lowercase(Locale.ROOT)?.contains(normMsg) == true)
+        }
+        return composerCleared || bubbleSeen
+    }
+
+    /**
+     * Full end-to-end WhatsApp send pipeline:
+     * 1. Cleans quote particles & blocks secret/OTP exfiltration,
+     * 2. Resolves exact contact (never auto-sends on Ambiguous),
+     * 3. Launches pre-filled WhatsApp chat,
+     * 4. Uses AccessibilityService to verify chat header, tap Send, and confirm sent state.
+     */
+    internal suspend fun sendWhatsAppVerified(
+        context: Context,
+        recipient: String,
+        message: String,
+        tamil: Boolean,
+        resolvedPhoneOverride: String? = null,
+    ): WhatsAppOpenResult {
+        val cleanMsg = VoiceTaskExecutor.stripTrailingQuoteParticle(message)
+        if (cleanMsg.isBlank()) {
+            return WhatsAppOpenResult(
+                replyText = if (tamil) "அனுப்ப வேண்டிய message என்னன்னு சொல்லுங்க." else "What message should I send on WhatsApp?",
+                success = false,
+                errorCode = "empty_whatsapp_message",
+                status = ExecutionStatus.FAILED,
+            )
+        }
+        if (SecretPatterns.containsSecret(cleanMsg)) {
+            return WhatsAppOpenResult(
+                replyText = if (tamil) {
+                    "OTP, PIN, password அல்லது card details-ஐ message வழியா அனுப்ப பாதுகாப்பு கொள்கை அனுமதிக்காது."
+                } else {
+                    "For your security, I cannot send OTPs, PINs, passwords, or payment details in messages."
+                },
+                success = false,
+                errorCode = "secret_blocked_whatsapp",
+                status = ExecutionStatus.FAILED,
+            )
+        }
+
+        val opened = openWhatsAppChatDetailed(context, recipient, cleanMsg, tamil, resolvedPhoneOverride)
+        if (!opened.success) return opened
+
+        val label = opened.resolvedRecipient ?: recipient
+        val digits = opened.resolvedDigits.orEmpty()
+        val svc = AuraAccessibilityService.instance
+            ?: return opened.copy(
+                verificationEvidence = "prefilled_accessibility_disabled",
+            )
+
+        val deviceBridge = AppDeviceBridge(context)
+        val (_, screenH) = ScreenGeometry.realSizePx(svc)
+        var uiMatch: WhatsAppSendUiMatch? = null
+        for (attempt in 0 until 7) {
+            delay(if (attempt == 0) 800L else 350L)
+            val fg = deviceBridge.foregroundPackage()
+            if (fg == "com.whatsapp" || fg == "com.whatsapp.w4b") {
+                val elements = runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList())
+                val match = evaluateWhatsAppSendUi(elements, label, digits, screenH)
+                if (match.wrongChatDetected) {
+                    return WhatsAppOpenResult(
+                        replyText = if (tamil) {
+                            "WhatsApp-ல வேற chat (${match.observedHeader}) open ஆகிருக்கறதால auto-send நிறுத்திட்டேன். நீங்க check பண்ணி Send பண்ணுங்க."
+                        } else {
+                            "Opened WhatsApp, but the visible header (${match.observedHeader}) didn't clearly match $label, so I stopped before sending. Please review and tap Send."
+                        },
+                        success = true,
+                        openedApp = "WhatsApp",
+                        status = ExecutionStatus.PREFILLED,
+                        resolvedRecipient = label,
+                        resolvedDigits = digits,
+                        verificationEvidence = "header_mismatch:${match.observedHeader}",
+                    )
+                }
+                if (match.sendButton != null) {
+                    uiMatch = match
+                    break
+                }
+            }
+        }
+
+        val sendBtn = uiMatch?.sendButton ?: return opened.copy(
+            verificationEvidence = "prefilled_send_button_not_found",
+        )
+        val tapped = runCatching { svc.tapAwait(sendBtn.bounds.centerX, sendBtn.bounds.centerY) }.getOrDefault(false)
+        if (!tapped) {
+            return opened.copy(verificationEvidence = "prefilled_send_tap_failed")
+        }
+
+        delay(480L)
+        val postElements = runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList())
+        val sentConfirmed = verifyWhatsAppSentAfterTap(postElements, cleanMsg)
+        return if (sentConfirmed) {
+            WhatsAppOpenResult(
+                replyText = if (tamil) {
+                    "$label-க்கு WhatsApp message அனுப்பிட்டேன்."
+                } else {
+                    "Sent your WhatsApp message to $label."
+                },
+                success = true,
+                openedApp = "WhatsApp",
+                status = ExecutionStatus.VERIFIED,
+                resolvedRecipient = label,
+                resolvedDigits = digits,
+                verificationEvidence = "whatsapp_send_verified_ui",
+            )
+        } else {
+            WhatsAppOpenResult(
+                replyText = if (tamil) {
+                    "$label-க்கு WhatsApp-ல Send tap பண்ணிட்டேன்."
+                } else {
+                    "Tapped Send on WhatsApp for $label."
+                },
+                success = true,
+                openedApp = "WhatsApp",
+                status = ExecutionStatus.COMPLETED,
+                resolvedRecipient = label,
+                resolvedDigits = digits,
+                verificationEvidence = "whatsapp_send_tapped_unverified_bubble",
             )
         }
     }

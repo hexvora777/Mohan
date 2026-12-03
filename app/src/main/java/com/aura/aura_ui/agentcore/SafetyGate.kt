@@ -580,12 +580,13 @@ object SecretPatterns {
         Regex("""\bAIza[0-9A-Za-z_\-]{30,}"""),
         Regex("""(?i)\bbearer\s+[A-Za-z0-9._\-]{20,}"""),
         Regex("""-----BEGIN [A-Z ]*PRIVATE KEY-----"""),
-        // "pin: 4321", "cvv is 123". Digits are required, so "the pin is ready" passes.
-        Regex("""(?i)\b(?:pin|cvv|passcode)\b\s*(?:is|:|=)\s*\d{3,8}\b"""),
+        // "pin: 4321", "upi pin is 1234", "mpin: 5678", "cvv is 123". Digits are required.
+        Regex("""(?i)\b(?:upi[\s_-]*pin|mpin|atm[\s_-]*pin|tpin|pin|cvv|passcode)\b\s*(?:is|:|=|-)?\s*\d{3,8}\b"""),
         // "password is hunter2". A token holding a digit or symbol, so "password is wrong" passes.
-        Regex("""(?i)\bpassword\b\s*(?:is|:|=)\s*(?=\S*[\d!@#$%^&*])\S{4,}"""),
-        // "otp 123456", "verification code is 4821".
-        Regex("""(?i)\b(?:otp|verification code|security code|one[- ]time code)\b\D{0,12}\d{4,8}\b"""),
+        Regex("""(?i)\b(?:netbanking\s+)?password\b\s*(?:is|:|=)\s*(?=\S*[\d!@#$%^&*])\S{4,}"""),
+        // "otp 123456", "verification code is 4821", "483920 is your OTP".
+        Regex("""(?i)\b(?:otp|verification code|security code|one[- ]time code)\b\D{0,16}\d{4,8}\b"""),
+        Regex("""(?i)\b\d{4,8}\b\D{0,24}\b(?:otp|one[- ]time password|verification code)\b"""),
     )
 
     fun containsSecret(text: String): Boolean =

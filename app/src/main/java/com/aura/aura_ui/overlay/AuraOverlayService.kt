@@ -717,16 +717,39 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // spoken "pause" only ever worked on typed input, which is exactly the reported
         // "it says paused but it is actually running".
         val lock = com.aura.aura_ui.services.ControlLockStore.shared
+        val tamilPrimary = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this@AuraOverlayService)
+        val strippedForControl = com.aura.aura_ui.zara.ZaraTamilCommandEngine.stripLeadingWakePhrase(text)
+            .ifBlank { text.trim() }
+        val isStandbyRequest = lock.activeTask == null &&
+            com.aura.aura_ui.zara.ZaraTamilCommandEngine.isStandbyVoiceCommand(
+                strippedForControl,
+                strippedForControl.lowercase(java.util.Locale.ROOT),
+            )
+        if (isStandbyRequest) {
+            val standbyRes = com.aura.aura_ui.zara.ZaraTamilCommandEngine.tryStandbyCommand(
+                strippedForControl,
+                strippedForControl.lowercase(java.util.Locale.ROOT),
+                tamilPrimary,
+            )
+            if (standbyRes != null) {
+                conversationViewModel.clearAgentOutputs()
+                conversationViewModel.clearAgentSteps()
+                conversationViewModel.addUserMessage(text)
+                conversationViewModel.addAssistantMessage(standbyRes.replyText)
+                finishRun(
+                    reply = standbyRes.replyText,
+                    card = null,
+                    after = com.aura.aura_ui.voice.VoiceLoop.After.CLOSE,
+                )
+                return
+            }
+        }
         val hasVoiceClarificationPending =
             com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null ||
                 com.aura.aura_ui.zara.ZaraTamilCommandEngine.hasPendingCall()
-        val skipControlForStandby = lock.activeTask == null &&
-            com.aura.aura_ui.zara.ZaraTamilCommandEngine.isStandbyVoiceCommand(text, text.lowercase(java.util.Locale.ROOT))
-        if (!hasVoiceClarificationPending && !skipControlForStandby && handleControlUtterance(text)) return
+        if (!hasVoiceClarificationPending && handleControlUtterance(text)) return
 
         // Spec 2026-08-02 — refuse new work while the human has the wheel, OUT LOUD.
-        // Previously a new task ran silently while the pill read "Paused". A UI that
-        // lies is worse than a pause that fails, because the user acts on what they see.
         val pausedOn = lock.activeTask
         if (lock.isPausedByHuman && pausedOn != null) {
             val refusal = "I'm paused on $pausedOn. Say continue to carry on, or drop it to start something new."
@@ -735,17 +758,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             speak(refusal, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
             return
         }
-        // Paused, but on nothing — there is no half-finished task to protect, so the
-        // refusal had nothing to name ("I'm paused." → paused on WHAT?) and no purpose.
-        // Someone opening AURA and asking for something IS the hand-back; making them say
-        // "continue" first, to continue nothing, is a dead end dressed up as safety.
         if (lock.isPausedByHuman) lock.resume()
 
-        // Unified Global Voice Intelligence Pipeline (NLU + Multi-Intent Task Planner + Context Memory + 16-Point Tracing)
+        // Gemini-First Gateway Pipeline (Input Normalization + Context Hydration + 16-Point Tracing)
         val turnStartedAt = System.currentTimeMillis()
         val preAudioSnap = com.aura.aura_ui.zara.ZaraDiagnosticTracer.snapshotAudioCapture()
         val sessionSnapshot = com.aura.aura_ui.zara.VoiceSessionContext.shared.snapshot()
-        val tamilPrimary = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this@AuraOverlayService)
 
         val nluStartAt = System.currentTimeMillis()
         val routeDecision = com.aura.aura_ui.zara.ZaraUnifiedRouter.planTurn(
@@ -761,17 +779,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
         val execStartAt = System.currentTimeMillis()
         var streamedAny = false
-        val streamTts = source == "voice" && voiceOn
+        val streamTts = source == "voice" && voiceOn &&
+            routeDecision.lane == com.aura.aura_ui.zara.ZaraUnifiedRouter.RouteLane.GEMINI_CONVERSATION_STREAM
         var userLogged = false
 
         val outcome = try {
-            val willStreamFastQa = source == "voice" &&
-                com.aura.aura_ui.zara.VoiceFastBrain.isPureConversationalQuery(text) &&
-                understanding.subTasks.size == 1 &&
-                understanding.intent in setOf(
-                    com.aura.aura_ui.zara.ZaraIntent.CONVERSATION,
-                    com.aura.aura_ui.zara.ZaraIntent.QUESTION_ANSWER,
-                )
+            val willStreamFastQa = streamTts
             if (source != "voice" || willStreamFastQa) {
                 conversationViewModel.clearAgentOutputs()
                 conversationViewModel.clearAgentSteps()
@@ -972,13 +985,21 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 val onEvent: (com.aura.aura_ui.agent.AgentStreamEvent) -> Unit = { event ->
                     when (event) {
                         is com.aura.aura_ui.agent.AgentStreamEvent.ToolStarting -> {
+                            if (voiceOn) voiceLoop.updateExecutionStage(com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.EXECUTING, "tool:${event.tool}")
                             steps++
                             executedTools += event.tool
                             if (McpToolScopes.requiredScopeFor(event.tool) == McpScope.WRITE) phoneActions++
                         }
                         is com.aura.aura_ui.agent.AgentStreamEvent.ToolFailed -> {
+                            if (voiceOn) voiceLoop.updateExecutionStage(com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.VERIFYING, "tool_failed:${event.tool}")
                             toolFailures++
                             if (McpToolScopes.requiredScopeFor(event.tool) == McpScope.WRITE) failedPhoneActions++
+                        }
+                        is com.aura.aura_ui.agent.AgentStreamEvent.Plan -> {
+                            if (voiceOn) voiceLoop.updateExecutionStage(com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.PLANNING, "plan_updated")
+                        }
+                        is com.aura.aura_ui.agent.AgentStreamEvent.ToolCompleted -> {
+                            if (voiceOn) voiceLoop.updateExecutionStage(com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.VERIFYING, "tool_done:${event.tool}")
                         }
                         else -> Unit
                     }
@@ -1378,13 +1399,16 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 conversationViewModel.updatePhase(
                     when (st) {
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.LISTENING,
-                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.WAKE_WORD_DETECTED,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.WAKE_DETECTED,
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.INTERRUPTED,
                         -> ConversationPhase.LISTENING
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.SPEAKING -> ConversationPhase.RESPONDING
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.PROCESSING,
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.RECONNECTING,
-                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.THINKING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.GEMINI_REASONING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.PLANNING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.EXECUTING,
+                        com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.VERIFYING,
                         -> ConversationPhase.THINKING
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.ERROR -> ConversationPhase.ERROR
                         com.aura.aura_ui.voice.VoiceLoop.VoiceSessionState.IDLE ->

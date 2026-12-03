@@ -359,7 +359,7 @@ class ZaraPhase12RepairTest {
     }
 
     @Test
-    fun scenarioG_unifiedRouterSelectsAppropriateLanesAndPreservesBilingualEntities() {
+    fun scenarioG_unifiedRouterSelectsGeminiLanesAndRefusesWithoutGemini() {
         val snapshot = VoiceSessionContext.shared.snapshot()
 
         val webDecision = ZaraUnifiedRouter.planTurn(
@@ -369,7 +369,7 @@ class ZaraPhase12RepairTest {
             directCommandsEnabled = true,
             hasBrainConfigured = true,
         )
-        assertEquals(ZaraUnifiedRouter.RouteLane.AGENT_CORE_COMPLEX, webDecision.lane)
+        assertEquals(ZaraUnifiedRouter.RouteLane.GEMINI_AGENT_GATEWAY, webDecision.lane)
 
         val offlineWebDecision = ZaraUnifiedRouter.planTurn(
             rawInput = "Search latest Android 16 news",
@@ -378,18 +378,28 @@ class ZaraPhase12RepairTest {
             directCommandsEnabled = true,
             hasBrainConfigured = false,
         )
-        assertEquals(ZaraUnifiedRouter.RouteLane.OFFLINE_SAFE_FALLBACK, offlineWebDecision.lane)
+        assertEquals(ZaraUnifiedRouter.RouteLane.GEMINI_UNAVAILABLE, offlineWebDecision.lane)
 
-        val directDecision = ZaraUnifiedRouter.planTurn(
+        // Phase 1.4 Gemini-First: even alarms must NOT bypass Gemini when Gemini is unconfigured
+        val unconfiguredAlarm = ZaraUnifiedRouter.planTurn(
             rawInput = "நாளைக்கு 7 மணிக்கு அலாரம் வை.",
             contextSnapshot = snapshot,
             tamilConfigured = true,
             directCommandsEnabled = true,
             hasBrainConfigured = false,
         )
-        assertEquals(ZaraUnifiedRouter.RouteLane.VERIFIED_DIRECT_EXECUTOR, directDecision.lane)
-        assertEquals(ZaraIntent.SET_ALARM, directDecision.understanding.intent)
-        assertEquals(7, directDecision.understanding.subTasks.first().entities.alarmHour)
+        assertEquals(ZaraUnifiedRouter.RouteLane.GEMINI_UNAVAILABLE, unconfiguredAlarm.lane)
+
+        val geminiAlarm = ZaraUnifiedRouter.planTurn(
+            rawInput = "நாளைக்கு 7 மணிக்கு அலாரம் வை.",
+            contextSnapshot = snapshot,
+            tamilConfigured = true,
+            directCommandsEnabled = true,
+            hasBrainConfigured = true,
+        )
+        assertEquals(ZaraUnifiedRouter.RouteLane.GEMINI_AGENT_GATEWAY, geminiAlarm.lane)
+        assertEquals(ZaraIntent.SET_ALARM, geminiAlarm.understanding.intent)
+        assertEquals(7, geminiAlarm.understanding.subTasks.first().entities.alarmHour)
     }
 
     // ─── Scenario H: Wake-word consistency (standby strict vs active strip) ─
