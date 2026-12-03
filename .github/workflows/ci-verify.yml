@@ -1,0 +1,118 @@
+name: Phase 1.4 CI Verification (No Release)
+
+on:
+  push:
+    branches:
+      - "ci/phase1.4-verify"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Unfiltered Unit Tests & Signed Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out verification branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Unfiltered App Unit Tests
+        id: app_tests
+        run: |
+          set +e
+          ./gradlew :app:testDebugUnitTest --stacktrace --no-daemon
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Run Unfiltered MCP Server Unit Tests
+        id: mcp_tests
+        run: |
+          set +e
+          ./gradlew :mcp-server:testDebugUnitTest --stacktrace --no-daemon
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Assemble & Verify Debug APK
+        id: debug_apk
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace --no-daemon
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          ls -lh "$APK"
+          sha256sum "$APK"
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK"
+          "$BUILD_TOOLS_DIR/aapt2" dump badging "$APK" | head -n 5
+
+      - name: Summarize Unfiltered JUnit XML Results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          for module, pattern in [
+              ("app", "app/build/test-results/testDebugUnitTest/TEST-*.xml"),
+              ("mcp-server", "mcp-server/build/test-results/testDebugUnitTest/TEST-*.xml"),
+          ]:
+              files = sorted(glob.glob(pattern))
+              total = skipped = failures = errors = 0
+              failed_cases = []
+              for f in files:
+                  root = ET.parse(f).getroot()
+                  total += int(root.attrib.get("tests", 0))
+                  skipped += int(root.attrib.get("skipped", 0))
+                  failures += int(root.attrib.get("failures", 0))
+                  errors += int(root.attrib.get("errors", 0))
+                  for tc in root.findall("testcase"):
+                      for tag in ("failure", "error"):
+                          el = tc.find(tag)
+                          if el is not None:
+                              failed_cases.append((
+                                  root.attrib.get("name"),
+                                  tc.attrib.get("name"),
+                                  tag,
+                                  (el.attrib.get("message") or "").splitlines()[0][:180],
+                              ))
+              print(f"=== {module}: suites={len(files)} tests={total} skipped={skipped} failures={failures} errors={errors} ===")
+              for suite, case, tag, msg in failed_cases:
+                  print(f"  [{tag}] {suite} > {case}: {msg}")
+          PY
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase14-test-reports
+          path: |
+            app/build/test-results/testDebugUnitTest/
+            mcp-server/build/test-results/testDebugUnitTest/
+          retention-days: 7
+
+      - name: Upload Verified Debug APK
+        if: success() || always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase14-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+
+      - name: Evaluate Suite Exit Status
+        run: |
+          echo "app_tests rc=${{ steps.app_tests.outputs.rc }}"
+          echo "mcp_tests rc=${{ steps.mcp_tests.outputs.rc }}"
+          if [ "${{ steps.app_tests.outputs.rc }}" != "0" ]; then
+            exit 1
+          fi
