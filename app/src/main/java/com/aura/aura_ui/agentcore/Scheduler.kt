@@ -161,9 +161,7 @@ class JobRunner(
         }
         if (ended == null || ended.end == TurnEnd.FAILED || ended.end == TurnEnd.CANCELLED) {
             threads.delete(thread.id)
-            if (target == null) {
-                jobs.finished(job, ended?.message)
-            }
+            jobs.finished(job, ended?.message ?: "failed")
             return
         }
         val answer = ended.message

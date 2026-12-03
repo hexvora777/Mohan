@@ -44,6 +44,7 @@ object ZaraVoiceArbiter {
 
     fun release(token: Long, channel: Channel) = lock.withLock {
         if (generationCounter.get() == token && activeChannel == channel) {
+            generationCounter.incrementAndGet()
             activeChannel = Channel.NONE
             activePreemptor = null
         }

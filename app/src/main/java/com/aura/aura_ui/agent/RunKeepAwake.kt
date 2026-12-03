@@ -23,7 +23,7 @@ import android.util.Log
  */
 class RunKeepAwake(context: Context) {
 
-    private val appContext = context.applicationContext
+    private val appContext = context.applicationContext ?: context
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -35,9 +35,6 @@ class RunKeepAwake(context: Context) {
     fun acquire() {
         if (wakeLock?.isHeld == true) return
         runCatching {
-            if (!powerManager.isInteractive) {
-                com.aura.aura_ui.services.keepawake.ScreenWakeActivity.wake(appContext)
-            }
             @Suppress("DEPRECATION")
             wakeLock = powerManager.newWakeLock(
                 PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
@@ -48,6 +45,11 @@ class RunKeepAwake(context: Context) {
             }
             Log.i(TAG, "Screen keep-awake acquired for automation run")
         }.onFailure { Log.w(TAG, "Could not acquire keep-awake — screen may sleep mid-run", it) }
+        runCatching {
+            if (!powerManager.isInteractive) {
+                com.aura.aura_ui.services.keepawake.ScreenWakeActivity.wake(appContext)
+            }
+        }
     }
 
     /** Let the screen sleep normally again. Safe to call without a prior [acquire]. */

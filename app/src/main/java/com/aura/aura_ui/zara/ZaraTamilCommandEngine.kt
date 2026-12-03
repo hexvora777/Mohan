@@ -978,7 +978,7 @@ object ZaraTamilCommandEngine {
         if (candidates.isEmpty() || lowerTrimmed.isBlank()) return null
         val cleaned = stripLeadingWakePhrase(lowerTrimmed)
             .replace(Regex("^(?:option|number|no\\.?|select|pick|call)\\s+"), "")
-            .replace(Regex("\\s+(?:one|please|pls|pannu|panna|pannunga)$"), "")
+            .replace(Regex("(?:\\s+(?:one|number|option|please|pls|pannu|panna|pannunga))+$"), "")
             .trim()
             .ifBlank { lowerTrimmed }
 
@@ -1826,7 +1826,13 @@ object ZaraTamilCommandEngine {
 
     internal fun extractCallTargetCandidate(clean: String): String? {
         val variants = extractCallTargetVariants(clean)
-        return variants.lastOrNull()
+        val first = variants.firstOrNull() ?: return null
+        val honorificStripped = first
+            .replace(RELATION_HONORIFIC_TOKENS, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim('-', '_', ' ', ',', '.', '!', '?')
+            .takeIf { it.length >= 2 }
+        return honorificStripped ?: first
     }
 
     internal fun transliterateTamilToLatin(text: String): String {

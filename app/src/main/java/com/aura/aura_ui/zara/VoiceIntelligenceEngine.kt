@@ -1466,7 +1466,7 @@ object VoiceIntelligenceEngine {
         }
 
         // Guard against relative durations like "In 20 minutes set alarm" being misread as 20:00 clock hour
-        val p = Pattern.compile("(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|manikku|mani|மணிக்கு|மணி)?")
+        val p = Pattern.compile("(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm|a\\.m\\.?|p\\.m\\.?|manikku|mani|மணிக்கு|மணி)?")
         val m = p.matcher(lower)
         if (!m.find()) {
             return ExtractedEntities(targetApplication = "Clock", date = date)
