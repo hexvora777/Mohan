@@ -111,7 +111,7 @@ object PiperSpeaker {
         player.execute {
             val usage = if (voiceChat) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
             val finished = runCatching { play(queue, gen, full, offsets, usage, onStart) }
-                .onFailure { Log.e(TAG, "Piper playback failed: ${it.message}", t = it) }
+                .onFailure { Log.e(TAG, "Piper playback failed: ${it.message}", it) }
                 .getOrDefault(false)
             val completed = finished && gen == generation.get()
             if (completed) onDone()

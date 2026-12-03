@@ -393,7 +393,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val hasPending = com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null ||
                 com.aura.aura_ui.zara.ZaraTamilCommandEngine.hasPendingCall()
             val understanding = com.aura.aura_ui.zara.VoiceIntelligenceEngine.analyze(
-                rawText = text,
+                originalTranscript = text,
                 contextSnapshot = snapshot,
                 tamilConfigured = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(app),
             )
@@ -414,6 +414,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         core.threads.append(id, ItemKind.USER, text)
                         core.threads.append(id, ItemKind.ASSISTANT, outcome.replyText)
                     }
+                    running.value = false
                     status.value = null
                     live.value = null
                     return

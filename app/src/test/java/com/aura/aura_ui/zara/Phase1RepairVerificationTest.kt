@@ -104,7 +104,7 @@ class Phase1RepairVerificationTest {
 
         // Turn 1: "ZARA WhatsApp open panni Monisha sis-ku message pannu."
         val u1 = VoiceIntelligenceEngine.analyze(
-            rawTranscript = "ZARA WhatsApp open panni Monisha sis-ku message pannu.",
+            originalTranscript = "ZARA WhatsApp open panni Monisha sis-ku message pannu.",
             contextSnapshot = VoiceSessionContext.shared.snapshot(),
         )
         val out1 = VoiceTaskExecutor.execute(
@@ -126,7 +126,7 @@ class Phase1RepairVerificationTest {
 
         // Turn 2: User supplies ONLY message body
         val u2 = VoiceIntelligenceEngine.analyze(
-            rawTranscript = "Happy birthday!",
+            originalTranscript = "Happy birthday!",
             contextSnapshot = VoiceSessionContext.shared.snapshot(),
         )
         val out2 = VoiceTaskExecutor.execute(
@@ -150,7 +150,7 @@ class Phase1RepairVerificationTest {
     fun `unknown WhatsApp recipient clarification preserves pre-supplied message body across turns`() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
         val u1 = VoiceIntelligenceEngine.analyze(
-            rawTranscript = "WhatsApp Ramesh-ku Happy Diwali nu message pannu.",
+            originalTranscript = "WhatsApp Ramesh-ku Happy Diwali nu message pannu.",
             contextSnapshot = VoiceSessionContext.shared.snapshot(),
         )
         val out1 = VoiceTaskExecutor.execute(
@@ -166,7 +166,7 @@ class Phase1RepairVerificationTest {
         assertEquals("Happy Diwali", pending.task.entities.messageContent)
 
         val u2 = VoiceIntelligenceEngine.analyze(
-            rawTranscript = "+919876543210",
+            originalTranscript = "+919876543210",
             contextSnapshot = VoiceSessionContext.shared.snapshot(),
         )
         val out2 = VoiceTaskExecutor.execute(
