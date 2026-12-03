@@ -45,7 +45,54 @@ object VoiceTaskExecutor {
         val responseStatus: String = "ok",
         val errors: List<String> = emptyList(),
         val aiInputSummary: String = "",
+        val executionStatus: ExecutionStatus = ExecutionStatus.COMPLETED,
+        val stepReports: List<VerifiedStepResult> = emptyList(),
     )
+
+    internal data class DeferredUiPartition(
+        val immediateSafeTasks: List<VoiceSubTask>,
+        val deferredUiTasks: List<VoiceSubTask>,
+    )
+
+    private val FOREGROUND_UI_INTENTS = setOf(
+        ZaraIntent.WIFI_CONTROL,
+        ZaraIntent.BLUETOOTH_CONTROL,
+        ZaraIntent.OPEN_APPLICATION,
+        ZaraIntent.DEVICE_SETTINGS,
+        ZaraIntent.YOUTUBE_SEARCH,
+        ZaraIntent.YOUTUBE_PLAY,
+        ZaraIntent.VIDEO_PLAY,
+        ZaraIntent.VIDEO_CONTINUE,
+        ZaraIntent.WHATSAPP_MESSAGE,
+        ZaraIntent.SMS_MESSAGE,
+        ZaraIntent.PHONE_CALL,
+        ZaraIntent.NAVIGATION,
+        ZaraIntent.SET_ALARM,
+        ZaraIntent.SET_TIMER,
+    )
+
+    private val DEFERRED_UI_CONTINUE_WORDS = setOf(
+        "done", "next", "ok", "okay", "continue", "proceed",
+        "seri", "sari", "ready", "finished", "panniyaachu", "panniten", "mudinchiduchu",
+        "முடிஞ்சது", "முடிச்சிட்டேன்", "அடுத்து", "தொடரு", "சரி", "பண்ணு",
+    )
+
+    internal fun requiresForegroundUi(task: VoiceSubTask): Boolean = task.intent in FOREGROUND_UI_INTENTS
+
+    internal fun partitionDeferredUiTasks(tail: List<VoiceSubTask>): DeferredUiPartition {
+        val immediate = mutableListOf<VoiceSubTask>()
+        val deferred = mutableListOf<VoiceSubTask>()
+        for (item in tail) {
+            if (requiresForegroundUi(item)) deferred += item else immediate += item
+        }
+        return DeferredUiPartition(immediateSafeTasks = immediate, deferredUiTasks = deferred)
+    }
+
+    internal fun stripTrailingQuoteParticle(text: String): String =
+        text.trim()
+            .replace(Regex("(?i)(?:\\s+(?:nu|endru|னு|என்று)|(?<=\\u0BCD)\\u0BA9\\u0BC1)[.!?,]*$"), "")
+            .trim()
+            .trim('"', '“', '”', '\'', '‘', '’')
 
     suspend fun execute(
         context: Context,
@@ -156,8 +203,12 @@ object VoiceTaskExecutor {
             // unless the user explicitly issued an unmistakable device command (alarm/timer/toggles/standby).
             val waitingForMessageBody = (pending.task.intent == ZaraIntent.WHATSAPP_MESSAGE ||
                 pending.task.intent == ZaraIntent.SMS_MESSAGE) &&
+                pending.task.entities.otherEntities["deferred_ui_continuation"] != "true" &&
                 (!pending.task.entities.contactName.isNullOrBlank() || !pending.task.entities.phoneNumber.isNullOrBlank()) &&
                 pending.task.entities.messageContent.isNullOrBlank()
+
+            val waitingForUiContinuation =
+                pending.task.entities.otherEntities["deferred_ui_continuation"] == "true"
 
             val hardDeviceSwitchIntents = setOf(
                 ZaraIntent.SET_ALARM,
@@ -183,10 +234,15 @@ object VoiceTaskExecutor {
                 (pending.task.intent in mediaGroup && understanding.intent in mediaGroup) ||
                 (pending.task.intent in messagingGroup && understanding.intent in messagingGroup)
 
-            val switchedIntent = if (waitingForMessageBody) {
-                understanding.intent in hardDeviceSwitchIntents
-            } else {
-                understanding.intent !in setOf(
+            val switchedIntent = when {
+                waitingForUiContinuation -> {
+                    val explicitlyContinues = cleanReplyBare in DEFERRED_UI_CONTINUE_WORDS ||
+                        listOf("done", "next", "mudinch", "panniten", "finished", "அடுத்து", "முடி")
+                            .any { cleanReplyBare.contains(it) }
+                    !explicitlyContinues
+                }
+                waitingForMessageBody -> understanding.intent in hardDeviceSwitchIntents
+                else -> understanding.intent !in setOf(
                     ZaraIntent.CONVERSATION,
                     ZaraIntent.QUESTION_ANSWER,
                     ZaraIntent.UNKNOWN,
@@ -278,6 +334,7 @@ object VoiceTaskExecutor {
         val toolArgs = initialToolArgs.toMutableList()
         val toolResults = initialToolResults.toMutableList()
         val errors = initialErrors.toMutableList()
+        val stepReports = mutableListOf<VerifiedStepResult>()
         var providerModel = initialProviderModel ?: "native_zara"
         var didPlaceCall = initialDidPlaceCall
         var didEnterStandby = false
@@ -294,6 +351,44 @@ object VoiceTaskExecutor {
         var recordedVideoUrl: String? = null
         var recordedMediaApp: String? = null
         var recordedMediaTitle: String? = null
+
+        fun applyStepOutcome(stepTask: VoiceSubTask, stepOutcome: SingleStepResult) {
+            if (stepOutcome.reply.isNotBlank()) stepReplies += stepOutcome.reply
+            stepOutcome.toolArg?.let { toolArgs += it }
+            stepOutcome.toolResult?.let { toolResults += it }
+            stepOutcome.error?.let { errors += it }
+            stepOutcome.providerModel?.let { providerModel = it }
+            stepOutcome.aiInputSummary?.let { aiInputSummary = it }
+
+            stepReports += stepOutcome.stepReport ?: VerifiedStepResult(
+                actionId = "${stepTask.intent.name}_${stepTask.order}",
+                requestedOperation = stepTask.rawClause,
+                selectedTool = stepOutcome.toolArg ?: stepTask.intent.name.lowercase(Locale.ROOT),
+                status = when {
+                    stepOutcome.pausedForClarification -> ExecutionStatus.WAITING_FOR_USER
+                    stepOutcome.error != null -> ExecutionStatus.FAILED
+                    else -> ExecutionStatus.COMPLETED
+                },
+                actualResult = stepOutcome.reply,
+                verificationStatus = stepOutcome.toolResult ?: "executed",
+                errorDetails = stepOutcome.error,
+                userInteractionRequired = stepOutcome.pausedForClarification,
+            )
+
+            if (stepOutcome.didPlaceCall) didPlaceCall = true
+            if (stepOutcome.didEnterStandby) didEnterStandby = true
+            if (stepOutcome.streamedViaTts) streamedViaTts = true
+            stepOutcome.producedSongTitle?.let { lastProducedSongTitle = it }
+            stepOutcome.producedArtist?.let { lastProducedArtist = it }
+            stepOutcome.recordedSearchQuery?.let { recordedSearchQuery = it }
+            stepOutcome.recordedContactName?.let { recordedContactName = it }
+            stepOutcome.recordedOpenedApp?.let { recordedOpenedApp = it }
+            stepOutcome.recordedVideoQuery?.let { recordedVideoQuery = it }
+            stepOutcome.recordedVideoTitle?.let { recordedVideoTitle = it }
+            stepOutcome.recordedVideoUrl?.let { recordedVideoUrl = it }
+            stepOutcome.recordedMediaApp?.let { recordedMediaApp = it }
+            stepOutcome.recordedMediaTitle?.let { recordedMediaTitle = it }
+        }
 
         for (index in orderedTasks.indices) {
             val task = orderedTasks[index]
@@ -342,30 +437,64 @@ object VoiceTaskExecutor {
                 )
             }
 
-            if (stepOutcome.reply.isNotBlank()) stepReplies += stepOutcome.reply
-            stepOutcome.toolArg?.let { toolArgs += it }
-            stepOutcome.toolResult?.let { toolResults += it }
-            stepOutcome.error?.let { errors += it }
-            stepOutcome.providerModel?.let { providerModel = it }
-            stepOutcome.aiInputSummary?.let { aiInputSummary = it }
-
-            if (stepOutcome.didPlaceCall) didPlaceCall = true
-            if (stepOutcome.didEnterStandby) didEnterStandby = true
-            if (stepOutcome.streamedViaTts) streamedViaTts = true
-            stepOutcome.producedSongTitle?.let { lastProducedSongTitle = it }
-            stepOutcome.producedArtist?.let { lastProducedArtist = it }
-            stepOutcome.recordedSearchQuery?.let { recordedSearchQuery = it }
-            stepOutcome.recordedContactName?.let { recordedContactName = it }
-            stepOutcome.recordedOpenedApp?.let { recordedOpenedApp = it }
-            stepOutcome.recordedVideoQuery?.let { recordedVideoQuery = it }
-            stepOutcome.recordedVideoTitle?.let { recordedVideoTitle = it }
-            stepOutcome.recordedVideoUrl?.let { recordedVideoUrl = it }
-            stepOutcome.recordedMediaApp?.let { recordedMediaApp = it }
-            stepOutcome.recordedMediaTitle?.let { recordedMediaTitle = it }
+            applyStepOutcome(task, stepOutcome)
 
             if (stepOutcome.pausedForClarification) {
                 // Remaining follow-up tasks (if any) are stored with the pending clarification.
                 break
+            }
+
+            if (stepOutcome.defersRemainingUiTasks) {
+                val partition = partitionDeferredUiTasks(orderedTasks.drop(index + 1))
+                if (partition.deferredUiTasks.isNotEmpty()) {
+                    for (safeTask in partition.immediateSafeTasks) {
+                        if (didEnterStandby) break
+                        val safeOutcome = executeSingleTask(
+                            context = context,
+                            task = safeTask,
+                            understanding = understanding,
+                            snapshot = snapshot,
+                            tamil = tamil,
+                            isActiveConversation = isActiveConversation,
+                            priorProducedSongTitle = lastProducedSongTitle,
+                            remainingTasks = emptyList(),
+                            onBeforeCall = null,
+                            onStreamSentence = null,
+                        )
+                        applyStepOutcome(safeTask, safeOutcome)
+                    }
+                    for (deferredTask in partition.deferredUiTasks) {
+                        stepReports += VerifiedStepResult(
+                            actionId = "${deferredTask.intent.name}_${deferredTask.order}",
+                            requestedOperation = deferredTask.rawClause,
+                            selectedTool = deferredTask.intent.name.lowercase(Locale.ROOT),
+                            status = ExecutionStatus.PLANNED,
+                            actualResult = "Deferred until active interactive settings panel completes",
+                            verificationStatus = "deferred_until_current_ui_done",
+                            userInteractionRequired = true,
+                        )
+                        toolArgs += "${deferredTask.intent.name.lowercase(Locale.ROOT)}(deferred)"
+                        toolResults += "deferred_planned"
+                    }
+                    val firstDeferred = partition.deferredUiTasks.first()
+                    val deferredPrompt = if (tamil) {
+                        "இப்ப open பண்ணின screen-ல toggle பண்ணின பிறகு 'next' அல்லது 'done' சொல்லுங்க, அடுத்த step-க்கு போலாம்."
+                    } else {
+                        "After completing that panel, say 'next' or 'done' to continue with the remaining step."
+                    }
+                    VoiceSessionContext.shared.setPendingClarification(
+                        task = firstDeferred.copy(
+                            entities = firstDeferred.entities.copy(
+                                otherEntities = firstDeferred.entities.otherEntities + ("deferred_ui_continuation" to "true"),
+                            ),
+                        ),
+                        originalUtterance = understanding.originalTranscript,
+                        question = deferredPrompt,
+                        remainingTasks = partition.deferredUiTasks.drop(1),
+                    )
+                    stepReplies += deferredPrompt
+                    break
+                }
             }
         }
 
@@ -402,6 +531,7 @@ object VoiceTaskExecutor {
                 ?: "Zara"
         }
 
+        val aggregatedStatus = ZaraExecutionContract.aggregateStatus(stepReports)
         return ExecutionOutcome(
             handled = true,
             replyText = combinedReply,
@@ -413,9 +543,15 @@ object VoiceTaskExecutor {
             providerModel = providerModel,
             toolArguments = toolArgs,
             toolResultSummary = toolResults.joinToString(" | ").ifBlank { combinedReply },
-            responseStatus = if (errors.isEmpty()) "ok" else "partial_or_error",
+            responseStatus = if (errors.isEmpty() && aggregatedStatus != ExecutionStatus.PARTIALLY_COMPLETED) {
+                "ok"
+            } else {
+                ZaraExecutionContract.responseStatusLabel(aggregatedStatus)
+            },
             errors = errors,
             aiInputSummary = aiInputSummary,
+            executionStatus = aggregatedStatus,
+            stepReports = stepReports,
         )
     }
 
@@ -431,6 +567,8 @@ object VoiceTaskExecutor {
         val streamedViaTts: Boolean = false,
         val pausedForClarification: Boolean = false,
         val shouldDelegateToAgentCore: Boolean = false,
+        val defersRemainingUiTasks: Boolean = false,
+        val stepReport: VerifiedStepResult? = null,
         val producedSongTitle: String? = null,
         val producedArtist: String? = null,
         val recordedSearchQuery: String? = null,
@@ -441,6 +579,30 @@ object VoiceTaskExecutor {
         val recordedVideoUrl: String? = null,
         val recordedMediaApp: String? = null,
         val recordedMediaTitle: String? = null,
+    )
+
+    private fun hardwareActionToStepResult(
+        task: VoiceSubTask,
+        toolName: String,
+        toolArg: String,
+        res: ZaraTamilCommandEngine.HardwareActionResult,
+    ): SingleStepResult = SingleStepResult(
+        reply = res.replyText,
+        toolArg = toolArg,
+        toolResult = "${res.status.name}:${res.verificationEvidence}",
+        error = res.errorCode,
+        defersRemainingUiTasks = res.status == ExecutionStatus.WAITING_FOR_USER ||
+            res.status == ExecutionStatus.OPENED,
+        stepReport = VerifiedStepResult(
+            actionId = "${task.intent.name}_${task.order}",
+            requestedOperation = task.rawClause,
+            selectedTool = toolName,
+            status = res.status,
+            actualResult = res.replyText,
+            verificationStatus = res.verificationEvidence,
+            errorDetails = res.errorCode,
+            userInteractionRequired = res.userInteractionRequired,
+        ),
     )
 
     private suspend fun executeSingleTask(
@@ -495,7 +657,7 @@ object VoiceTaskExecutor {
                 SingleStepResult(
                     reply = suggestion.spokenReply,
                     toolArg = "recommend_music(query=${clause.take(60)})",
-                    toolResult = "recommended=${suggestion.songTitle}",
+                    toolResult = "recommended=${suggestion.songTitle ?: "unextracted"}",
                     providerModel = suggestion.providerModel,
                     producedSongTitle = suggestion.songTitle,
                     producedArtist = suggestion.artist,
@@ -708,6 +870,13 @@ object VoiceTaskExecutor {
                             remainingTasks = remainingTasks,
                         )
                     }
+                    val callStatus = when {
+                        res.errorCode == "missing_contacts_permission" -> ExecutionStatus.WAITING_FOR_PERMISSION
+                        res.awaitingDisambiguation -> ExecutionStatus.WAITING_FOR_USER
+                        res.didPlaceCall -> ExecutionStatus.COMPLETED
+                        res.didOpenDialer -> ExecutionStatus.OPENED
+                        else -> ExecutionStatus.FAILED
+                    }
                     SingleStepResult(
                         reply = res.replyText,
                         toolArg = "phone_call(contact=${resolvedContact.orEmpty()},number=${if (entities.phoneNumber != null) "<number>" else ""})",
@@ -716,6 +885,24 @@ object VoiceTaskExecutor {
                         didPlaceCall = res.didPlaceCall && remainingTasks.isEmpty(),
                         pausedForClarification = res.awaitingDisambiguation,
                         recordedContactName = resolvedContact,
+                        stepReport = VerifiedStepResult(
+                            actionId = "${task.intent.name}_${task.order}",
+                            requestedOperation = clause,
+                            selectedTool = "zara_call",
+                            status = callStatus,
+                            actualResult = res.replyText,
+                            verificationStatus = when (callStatus) {
+                                ExecutionStatus.COMPLETED -> "call_placed_via_action_call"
+                                ExecutionStatus.OPENED -> "dialer_opened_user_confirm_required"
+                                ExecutionStatus.WAITING_FOR_USER -> "contact_disambiguation_pending"
+                                ExecutionStatus.WAITING_FOR_PERMISSION -> "contacts_permission_missing"
+                                else -> "call_failed"
+                            },
+                            errorDetails = res.errorCode,
+                            userInteractionRequired = callStatus == ExecutionStatus.OPENED ||
+                                callStatus == ExecutionStatus.WAITING_FOR_USER ||
+                                callStatus == ExecutionStatus.WAITING_FOR_PERMISSION,
+                        ),
                     )
                 }
             }
@@ -726,25 +913,30 @@ object VoiceTaskExecutor {
                     val q = if (tamil) "யாரோட contact number பார்க்கணும்?" else "Which contact would you like me to look up?"
                     requestClarification(task, understanding, remainingTasks, q, "contact_lookup(missing_name)")
                 } else {
-                    val res = ZaraTamilCommandEngine.resolveContactLookup(context, name)
+                    val res = ZaraTamilCommandEngine.resolveMessagingRecipient(context, name, understanding.originalTranscript)
                     var lookupError: String? = null
                     var resolvedRecord: String? = null
+                    val lookupStatus: ExecutionStatus
                     val reply = when (res) {
                         is ZaraTamilCommandEngine.ContactLookupResult.ExactUnique -> {
                             resolvedRecord = res.displayName
+                            lookupStatus = ExecutionStatus.VERIFIED
                             if (tamil) "${res.displayName} contact கிடைச்சது: ${res.number}." else "Found ${res.displayName}: ${res.number}."
                         }
                         is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous -> {
                             resolvedRecord = name
+                            lookupStatus = ExecutionStatus.WAITING_FOR_USER
                             val names = res.candidates.take(4).joinToString(", ") { it.first }
                             if (tamil) "பல contacts கிடைச்சிருக்கு: $names." else "Multiple matching contacts found: $names."
                         }
                         ZaraTamilCommandEngine.ContactLookupResult.MissingPermission -> {
                             lookupError = "missing_contacts_permission"
+                            lookupStatus = ExecutionStatus.WAITING_FOR_PERMISSION
                             if (tamil) "Contacts access permission இல்ல. Contacts permission allow பண்ணுங்க." else "Contacts permission is needed to look up saved contacts."
                         }
                         ZaraTamilCommandEngine.ContactLookupResult.NotFound -> {
                             lookupError = "contact_not_found"
+                            lookupStatus = ExecutionStatus.FAILED
                             if (tamil) "'$name' பெயர்ல saved contact எதுவும் கிடைக்கல." else "No saved contact matched '$name'."
                         }
                     }
@@ -754,6 +946,17 @@ object VoiceTaskExecutor {
                         toolResult = reply,
                         error = lookupError,
                         recordedContactName = resolvedRecord,
+                        stepReport = VerifiedStepResult(
+                            actionId = "${task.intent.name}_${task.order}",
+                            requestedOperation = clause,
+                            selectedTool = "contact_resolver",
+                            status = lookupStatus,
+                            actualResult = reply,
+                            verificationStatus = "contact_lookup_${lookupStatus.name.lowercase(Locale.ROOT)}",
+                            errorDetails = lookupError,
+                            userInteractionRequired = lookupStatus == ExecutionStatus.WAITING_FOR_USER ||
+                                lookupStatus == ExecutionStatus.WAITING_FOR_PERMISSION,
+                        ),
                     )
                 }
             }
@@ -777,19 +980,34 @@ object VoiceTaskExecutor {
             )
 
             ZaraIntent.BLUETOOTH_CONTROL -> {
-                val res = ZaraTamilCommandEngine.openBluetoothSettings(context, tamil, entities.settingAction)
-                SingleStepResult(reply = res, toolArg = "bluetooth_settings(action=${entities.settingAction ?: "open"})", toolResult = res)
+                val res = ZaraTamilCommandEngine.executeBluetoothControl(context, entities.settingAction, tamil)
+                hardwareActionToStepResult(
+                    task = task,
+                    toolName = "zara_bluetooth",
+                    toolArg = "bluetooth_control(action=${entities.settingAction ?: "open"})",
+                    res = res,
+                )
             }
 
             ZaraIntent.WIFI_CONTROL -> {
-                val res = ZaraTamilCommandEngine.openWifiPanel(context, tamil, entities.settingAction)
-                SingleStepResult(reply = res, toolArg = "wifi_panel(action=${entities.settingAction ?: "open"})", toolResult = res)
+                val res = ZaraTamilCommandEngine.executeWifiControl(context, entities.settingAction, tamil)
+                hardwareActionToStepResult(
+                    task = task,
+                    toolName = "zara_wifi",
+                    toolArg = "wifi_control(action=${entities.settingAction ?: "open"})",
+                    res = res,
+                )
             }
 
             ZaraIntent.FLASHLIGHT_CONTROL -> {
                 val on = entities.settingAction != "off"
-                val res = ZaraTamilCommandEngine.toggleFlashlight(context, on, tamil)
-                SingleStepResult(reply = res, toolArg = "flashlight(on=$on)", toolResult = res)
+                val res = ZaraTamilCommandEngine.toggleFlashlightVerified(context, on, tamil)
+                hardwareActionToStepResult(
+                    task = task,
+                    toolName = "zara_flashlight",
+                    toolArg = "flashlight(on=$on)",
+                    res = res,
+                )
             }
 
             ZaraIntent.VOLUME_CONTROL -> {
@@ -1116,6 +1334,16 @@ object VoiceTaskExecutor {
                     toolArg = "$channelTag(no_contacts_permission)",
                     toolResult = "permission_required",
                     error = "missing_contacts_permission",
+                    stepReport = VerifiedStepResult(
+                        actionId = "${task.intent.name}_${task.order}",
+                        requestedOperation = task.rawClause,
+                        selectedTool = "zara_$channelTag",
+                        status = ExecutionStatus.WAITING_FOR_PERMISSION,
+                        actualResult = msg,
+                        verificationStatus = "contacts_permission_missing",
+                        errorDetails = "missing_contacts_permission",
+                        userInteractionRequired = true,
+                    ),
                 )
             }
             ZaraTamilCommandEngine.ContactLookupResult.NotFound -> {
@@ -1229,6 +1457,7 @@ object VoiceTaskExecutor {
                 tamil = tamil,
                 resolvedPhoneOverride = resolvedNumber,
             )
+            val waStatus = if (res.success) ExecutionStatus.PREFILLED else ExecutionStatus.FAILED
             SingleStepResult(
                 reply = res.replyText,
                 toolArg = "whatsapp(recipient=$resolvedName,message=<${body.length}c>)",
@@ -1236,6 +1465,20 @@ object VoiceTaskExecutor {
                 error = res.errorCode,
                 recordedContactName = resolvedName,
                 recordedOpenedApp = res.openedApp,
+                stepReport = VerifiedStepResult(
+                    actionId = "${task.intent.name}_${task.order}",
+                    requestedOperation = task.rawClause,
+                    selectedTool = "zara_whatsapp",
+                    status = waStatus,
+                    actualResult = res.replyText,
+                    verificationStatus = if (res.success) {
+                        "whatsapp_composer_prefilled_user_send_required"
+                    } else {
+                        "whatsapp_launch_failed"
+                    },
+                    errorDetails = res.errorCode,
+                    userInteractionRequired = res.success,
+                ),
             )
         } else {
             dispatchSmsPreFill(context, resolvedName, body, tamil, resolvedPhoneOverride = resolvedNumber)
@@ -1264,6 +1507,15 @@ object VoiceTaskExecutor {
             toolResult = "clarification_requested",
             pausedForClarification = true,
             recordedContactName = recordedContactName,
+            stepReport = VerifiedStepResult(
+                actionId = "${task.intent.name}_${task.order}",
+                requestedOperation = task.rawClause,
+                selectedTool = "clarification_prompt",
+                status = ExecutionStatus.WAITING_FOR_USER,
+                actualResult = question,
+                verificationStatus = "waiting_for_user_clarification",
+                userInteractionRequired = true,
+            ),
         )
     }
 
@@ -1283,7 +1535,15 @@ object VoiceTaskExecutor {
         val snapshot = VoiceSessionContext.shared.snapshot()
 
         val pTask = pending.task
-        val mergedTask: VoiceSubTask? = when (pTask.intent) {
+        val mergedTask: VoiceSubTask? = if (pTask.entities.otherEntities["deferred_ui_continuation"] == "true") {
+            pTask.copy(
+                clarificationRequired = false,
+                entities = pTask.entities.copy(
+                    otherEntities = pTask.entities.otherEntities - "deferred_ui_continuation",
+                ),
+            )
+        } else {
+            when (pTask.intent) {
             ZaraIntent.WHATSAPP_MESSAGE, ZaraIntent.SMS_MESSAGE -> {
                 val recipient = pTask.entities.contactName ?: pTask.entities.phoneNumber
                 if (recipient.isNullOrBlank()) {
@@ -1305,9 +1565,10 @@ object VoiceTaskExecutor {
                         ),
                     )
                 } else {
+                    val cleanedBody = stripTrailingQuoteParticle(cleanReply).ifBlank { cleanReply }
                     pTask.copy(
                         clarificationRequired = false,
-                        entities = pTask.entities.copy(messageContent = cleanReply),
+                        entities = pTask.entities.copy(messageContent = cleanedBody),
                     )
                 }
             }
@@ -1452,6 +1713,7 @@ object VoiceTaskExecutor {
 
             else -> null
         }
+        }
 
         if (mergedTask == null) {
             // Never dump unknown clarifications blindly to YouTube — run normal NLU/Agent pipeline cleanly.
@@ -1495,11 +1757,43 @@ object VoiceTaskExecutor {
                 is ZaraTamilCommandEngine.ContactLookupResult.Ambiguous -> {
                     val names = lookup.candidates.take(4).joinToString(", ") { it.first }
                     val msg = if (tamil) "பல contacts இருக்கு ($names). யாருக்கு SMS அனுப்பணும்?" else "Multiple contacts matched '$recipient': $names."
-                    return SingleStepResult(reply = msg, toolArg = "sms(recipient=$recipient)", toolResult = "ambiguous", error = "sms_recipient_ambiguous", recordedContactName = recipient)
+                    return SingleStepResult(
+                        reply = msg,
+                        toolArg = "sms(recipient=$recipient)",
+                        toolResult = "ambiguous",
+                        error = "sms_recipient_ambiguous",
+                        recordedContactName = recipient,
+                        stepReport = VerifiedStepResult(
+                            actionId = "SMS_MESSAGE",
+                            requestedOperation = "sms($recipient)",
+                            selectedTool = "zara_sms",
+                            status = ExecutionStatus.WAITING_FOR_USER,
+                            actualResult = msg,
+                            verificationStatus = "sms_recipient_ambiguous",
+                            errorDetails = "sms_recipient_ambiguous",
+                            userInteractionRequired = true,
+                        ),
+                    )
                 }
                 ZaraTamilCommandEngine.ContactLookupResult.MissingPermission -> {
                     val msg = if (tamil) "Contacts permission இல்ல, அதனால $recipient number எடுக்க முடியல." else "Contacts permission is needed to find $recipient's phone number."
-                    return SingleStepResult(reply = msg, toolArg = "sms(recipient=$recipient)", toolResult = "permission_required", error = "missing_contacts_permission", recordedContactName = recipient)
+                    return SingleStepResult(
+                        reply = msg,
+                        toolArg = "sms(recipient=$recipient)",
+                        toolResult = "permission_required",
+                        error = "missing_contacts_permission",
+                        recordedContactName = recipient,
+                        stepReport = VerifiedStepResult(
+                            actionId = "SMS_MESSAGE",
+                            requestedOperation = "sms($recipient)",
+                            selectedTool = "zara_sms",
+                            status = ExecutionStatus.WAITING_FOR_PERMISSION,
+                            actualResult = msg,
+                            verificationStatus = "contacts_permission_missing",
+                            errorDetails = "missing_contacts_permission",
+                            userInteractionRequired = true,
+                        ),
+                    )
                 }
                 ZaraTamilCommandEngine.ContactLookupResult.NotFound -> null
             }
@@ -1511,6 +1805,15 @@ object VoiceTaskExecutor {
                 toolResult = "contact_not_found",
                 error = "sms_recipient_not_found",
                 recordedContactName = recipient,
+                stepReport = VerifiedStepResult(
+                    actionId = "SMS_MESSAGE",
+                    requestedOperation = "sms($recipient)",
+                    selectedTool = "zara_sms",
+                    status = ExecutionStatus.FAILED,
+                    actualResult = errReply,
+                    verificationStatus = "sms_recipient_not_found",
+                    errorDetails = "sms_recipient_not_found",
+                ),
             )
         }
         val res = AppSystemIntentBridge(context).dispatch(SystemIntentSpec.ComposeSms(number, body))
@@ -1526,6 +1829,16 @@ object VoiceTaskExecutor {
             error = if (res.success) null else "sms_launch_failed",
             recordedContactName = recipient,
             recordedOpenedApp = if (res.success) "Messages" else null,
+            stepReport = VerifiedStepResult(
+                actionId = "SMS_MESSAGE",
+                requestedOperation = "sms($recipient)",
+                selectedTool = "zara_sms",
+                status = if (res.success) ExecutionStatus.PREFILLED else ExecutionStatus.FAILED,
+                actualResult = reply,
+                verificationStatus = if (res.success) "sms_composer_prefilled_user_send_required" else "sms_launch_failed",
+                errorDetails = if (res.success) null else "sms_launch_failed",
+                userInteractionRequired = res.success,
+            ),
         )
     }
 
@@ -1603,8 +1916,15 @@ object VoiceTaskExecutor {
     ): SingleStepResult {
         val isFailed = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.FAILED
         val isPlaying = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING
+        val isOpened = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.OPENED
         val verifiedTitle = result.videoTitle?.takeIf { it.isNotBlank() }
         val openedApp = if (!isFailed) (result.targetPackage ?: fallbackOpenedApp) else null
+        val stepStatus = when (result.status) {
+            ZaraVideoPlaybackEngine.PlaybackStatus.PLAYING -> ExecutionStatus.VERIFIED
+            ZaraVideoPlaybackEngine.PlaybackStatus.OPENED,
+            ZaraVideoPlaybackEngine.PlaybackStatus.SEARCH_ONLY -> ExecutionStatus.OPENED
+            ZaraVideoPlaybackEngine.PlaybackStatus.FAILED -> ExecutionStatus.FAILED
+        }
         return SingleStepResult(
             reply = result.replyText,
             toolArg = toolArg,
@@ -1618,6 +1938,16 @@ object VoiceTaskExecutor {
             producedSongTitle = if (markProducedSong && !isFailed) (verifiedTitle ?: result.query) else null,
             recordedMediaTitle = if (isPlaying) (verifiedTitle ?: result.query) else null,
             recordedMediaApp = if (isPlaying) openedApp else null,
+            stepReport = VerifiedStepResult(
+                actionId = "MEDIA_${result.status.name}",
+                requestedOperation = result.query ?: toolArg,
+                selectedTool = fallbackOpenedApp.lowercase(Locale.ROOT),
+                status = stepStatus,
+                actualResult = result.replyText,
+                verificationStatus = result.verificationEvidence,
+                errorDetails = if (isFailed) failErrorCode else null,
+                userInteractionRequired = result.status == ZaraVideoPlaybackEngine.PlaybackStatus.SEARCH_ONLY && !isOpened,
+            ),
         )
     }
 

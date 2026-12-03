@@ -79,19 +79,42 @@ class SavedSettingsModelProvider(context: Context) : ModelProvider {
     private val app = context.applicationContext
 
     override fun resolve(role: ModelRole): ResolvedModel? = when (role) {
-        ModelRole.MAIN -> runCatching { saved(ProviderKeyStore(app).getSelectedEndpointId(), sideJob = false) }.getOrNull()
-        ModelRole.FAST -> runCatching { saved(ProviderKeyStore(app).getSelectedEndpointId(), sideJob = true) }.getOrNull()
+        ModelRole.MAIN -> resolvePrimaryWithSideJob(sideJob = false)
+        ModelRole.FAST -> resolvePrimaryWithSideJob(sideJob = true)
         ModelRole.LOCAL -> null
         ModelRole.FALLBACK -> runCatching { fallback() }.getOrNull()
     }
 
-    /** The first other provider with a key and a model, at the user's saved settings for it. */
-    private fun fallback(): ResolvedModel? {
+    private fun orderedCandidateEndpointIds(): List<String> {
         val keys = ProviderKeyStore(app)
         val main = keys.getSelectedEndpointId()
-        val others = LlmEndpointCatalog.BUILTINS.map { it.id } +
-            CustomEndpointStore(EncryptedJsonStore(app, CustomEndpointStore.STORE_NAME)).allEndpoints().map { it.id }
-        return others.distinct().filter { it != main }.firstNotNullOfOrNull { id -> runCatching { saved(id, sideJob = false) }.getOrNull() }
+        val custom = CustomEndpointStore(EncryptedJsonStore(app, CustomEndpointStore.STORE_NAME)).allEndpoints().map { it.id }
+        val builtins = LlmEndpointCatalog.BUILTINS.map { it.id }
+        return buildList {
+            add(main)
+            if (main != LlmEndpointCatalog.GEMINI_ID) add(LlmEndpointCatalog.GEMINI_ID)
+            for (id in builtins + custom) {
+                if (id != main && id != LlmEndpointCatalog.GEMINI_ID) add(id)
+            }
+        }.distinct()
+    }
+
+    private fun resolvePrimaryWithSideJob(sideJob: Boolean): ResolvedModel? {
+        for (id in orderedCandidateEndpointIds()) {
+            val resolved = runCatching { saved(id, sideJob) }.getOrNull()
+            if (resolved != null) return resolved
+        }
+        return null
+    }
+
+    /** The first other provider (after whichever primary is active) with a key and model. */
+    private fun fallback(): ResolvedModel? {
+        val primaryId = orderedCandidateEndpointIds().firstOrNull { id ->
+            runCatching { saved(id, sideJob = false) }.getOrNull() != null
+        }
+        return orderedCandidateEndpointIds()
+            .filter { it != primaryId }
+            .firstNotNullOfOrNull { id -> runCatching { saved(id, sideJob = false) }.getOrNull() }
     }
 
     /**

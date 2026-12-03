@@ -543,6 +543,22 @@ class AgentCore private constructor(private val app: Context) {
         return ChatCard.Result(title, report.recent.map { "• $it" }, source = "Report · ${seconds}s · $steps")
     }
 
+    /**
+     * Keep typed [ChatUi] and overlay voice turns anchored to the same active Room conversation
+     * thread when the user switches between Chat UI and voice within [SURFACE_THREAD_IDLE_MS].
+     */
+    fun bindSurfaceThread(threadId: String) {
+        if (threadId.isNotBlank()) {
+            prefs.edit().putString(KEY_SURFACE_THREAD, threadId).apply()
+        }
+    }
+
+    suspend fun activeSurfaceThreadIdIfRecent(): String? {
+        return prefs.getString(KEY_SURFACE_THREAD, null)?.let { threads.thread(it) }
+            ?.takeIf { System.currentTimeMillis() - it.updatedAtMs < SURFACE_THREAD_IDLE_MS }
+            ?.id
+    }
+
     private suspend fun surfaceThread(): String {
         val recent = prefs.getString(KEY_SURFACE_THREAD, null)?.let { threads.thread(it) }
             ?.takeIf { System.currentTimeMillis() - it.updatedAtMs < SURFACE_THREAD_IDLE_MS }

@@ -245,11 +245,9 @@ class ContactResolver @Inject constructor(
             val translit = normalize(com.aura.aura_ui.zara.ZaraTamilCommandEngine.transliterateTamilToLatin(normalizedQuery))
             if (translit.length >= 2) variants += translit
         }
-        when (normalizedQuery) {
-            "அம்மா" -> variants.addAll(listOf("amma", "mom", "mother", "mummy"))
-            "அப்பா" -> variants.addAll(listOf("appa", "dad", "father", "daddy"))
-            "அண்ணா" -> variants.addAll(listOf("anna", "brother", "bro"))
-            "அக்கா" -> variants.addAll(listOf("akka", "sister", "sis"))
+        com.aura.aura_ui.zara.ZaraTamilCommandEngine.contactSearchAliases(normalizedQuery).forEach { alias ->
+            val normAlias = normalize(alias)
+            if (normAlias.length >= 2) variants += normAlias
         }
         return variants.toList()
     }
