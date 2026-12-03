@@ -634,19 +634,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     }
 
 
-    /** True once the user has configured a provider (key when required + selected model). */
-    private fun isAgentConfigured(): Boolean {
-        val id = providerKeyStore.getSelectedEndpointId()
-        val endpoint = com.aura.aura_ui.agent.llm.LlmEndpointCatalog.builtinById(id)
-            ?: com.aura.aura_ui.mcp.bridge.CustomEndpointStore(
-                com.aura.aura_ui.agent.memory.EncryptedJsonStore(
-                    applicationContext,
-                    com.aura.aura_ui.mcp.bridge.CustomEndpointStore.STORE_NAME,
-                ),
-            ).allEndpoints().firstOrNull { it.id == id }
-        val keyOk = endpoint?.requiresKey == false || providerKeyStore.getKey(id) != null
-        return keyOk && !providerKeyStore.getSelectedModel(id).isNullOrBlank()
-    }
+    /** True once any built-in or custom provider has usable credentials (or selected keyless). */
+    private fun isAgentConfigured(): Boolean =
+        com.aura.aura_ui.agent.conversation.BrainChat.isConfigured(applicationContext)
 
     /**
      * Route a typed command to the on-device [AuraAgent] instead of the legacy
@@ -758,12 +748,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         val tamilPrimary = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this@AuraOverlayService)
 
         val nluStartAt = System.currentTimeMillis()
-        val understanding = com.aura.aura_ui.zara.VoiceIntelligenceEngine.analyze(
-            originalTranscript = text,
-            finalTranscript = text,
+        val routeDecision = com.aura.aura_ui.zara.ZaraUnifiedRouter.planTurn(
+            rawInput = text,
             contextSnapshot = sessionSnapshot,
             tamilConfigured = tamilPrimary,
+            directCommandsEnabled = com.aura.aura_ui.zara.ZaraConfigStore.isDirectCommandsEnabled(this@AuraOverlayService),
+            hasBrainConfigured = isAgentConfigured(),
         )
+        val understanding = routeDecision.understanding
         val nluLatencyMs = System.currentTimeMillis() - nluStartAt
         val isActiveChat = conversationViewModel.messages.value.isNotEmpty() || !sessionSnapshot.isEmpty()
 
@@ -790,11 +782,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
             }
 
-            com.aura.aura_ui.zara.VoiceTaskExecutor.execute(
+            com.aura.aura_ui.zara.ZaraUnifiedRouter.executePlannedTurn(
                 context = this@AuraOverlayService,
-                understanding = understanding,
-                isActiveConversation = isActiveChat,
+                rawInput = text,
                 source = source,
+                isActiveConversation = isActiveChat,
+                decision = routeDecision,
                 onBeforeCall = { minimizeOverlay(showExecutingNotification = false) },
                 onStreamSentence = if (streamTts) {
                     { chunk, isFirst, fullSoFar ->
@@ -1024,6 +1017,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         conversationViewModel.addAssistantMessage(reply)
         com.aura.aura_ui.zara.VoiceSessionContext.shared.recordAssistantTurn(
             text = reply,
+            recommendedSong = com.aura.aura_ui.zara.VoiceSessionContext.extractRecommendedSongTitle(reply),
             actionSummary = executedTools.joinToString(",").ifBlank { "agent_core" },
         )
         com.aura.aura_ui.zara.ZaraDiagnosticTracer.record(

@@ -176,14 +176,63 @@ class ContactSyncService @Inject constructor(
             }
         }
 
+        // Query stored nicknames and relations so spoken relationship/nickname queries resolve deterministically
+        runCatching {
+            val dataProj = arrayOf(
+                ContactsContract.Data.CONTACT_ID,
+                ContactsContract.Data.MIMETYPE,
+                ContactsContract.Data.DATA1,
+                ContactsContract.Data.DATA2,
+            )
+            val selection = "${ContactsContract.Data.MIMETYPE} IN (?, ?)"
+            val selectionArgs = arrayOf(
+                ContactsContract.CommonDataKinds.Nickname.CONTENT_ITEM_TYPE,
+                ContactsContract.CommonDataKinds.Relation.CONTENT_ITEM_TYPE,
+            )
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                dataProj,
+                selection,
+                selectionArgs,
+                null,
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.Data.CONTACT_ID)
+                val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
+                val data1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1)
+                val data2Idx = cursor.getColumnIndex(ContactsContract.Data.DATA2)
+                while (cursor.moveToNext()) {
+                    val id = if (idIdx >= 0) cursor.getString(idIdx) else null
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                    val label = if (data1Idx >= 0) cursor.getString(data1Idx)?.trim() else null
+                    val type = if (data2Idx >= 0 && !cursor.isNull(data2Idx)) cursor.getInt(data2Idx) else -1
+                    val target = if (id != null) contactMap[id] else null
+                    if (target != null && !label.isNullOrBlank()) {
+                        target.storedAliases.add(label)
+                        if (mime == ContactsContract.CommonDataKinds.Relation.CONTENT_ITEM_TYPE) {
+                            when (type) {
+                                ContactsContract.CommonDataKinds.Relation.TYPE_MOTHER -> target.storedAliases.add("Amma")
+                                ContactsContract.CommonDataKinds.Relation.TYPE_FATHER -> target.storedAliases.add("Appa")
+                                ContactsContract.CommonDataKinds.Relation.TYPE_BROTHER -> target.storedAliases.add("Anna")
+                                ContactsContract.CommonDataKinds.Relation.TYPE_SISTER -> target.storedAliases.add("Akka")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Convert to Room entities with phonetic keys
         return contactMap.values.map { c ->
             val firstToken = c.displayName.trim().split(" ").firstOrNull() ?: c.displayName
             val phoneticKey = resolver.computePhoneticKey(firstToken)
             val phoneticKeyAlt = resolver.computePhoneticKeyAlt(firstToken)
 
-            // Preserve existing promoted STT aliases from DB if present
-            val existing = existingAliasesById[c.id]
+            // Preserve existing promoted STT aliases and merge stored device nicknames/relations safely
+            val existingList = parseJsonStringList(existingAliasesById[c.id])
+            val mergedAliases = (existingList + c.storedAliases)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(c.displayName.trim(), ignoreCase = true) }
+                .distinctBy { it.lowercase() }
 
             AuraContactEntity(
                 contactId = c.id,
@@ -193,7 +242,7 @@ class ContactSyncService @Inject constructor(
                 photoUri = c.photoUri,
                 phoneticKey = phoneticKey,
                 phoneticKeyAlt = phoneticKeyAlt,
-                aliases = existing ?: "[]",
+                aliases = mergedAliases.toJsonArray(),
                 lastSyncedAt = System.currentTimeMillis()
             )
         }
@@ -318,8 +367,17 @@ class ContactSyncService @Inject constructor(
         val displayName: String,
         val photoUri: String?,
         val phones: MutableList<String> = mutableListOf(),
-        val emails: MutableList<String> = mutableListOf()
+        val emails: MutableList<String> = mutableListOf(),
+        val storedAliases: MutableList<String> = mutableListOf(),
     )
+
+    private fun parseJsonStringList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i -> arr.optString(i)?.takeIf { it.isNotBlank() } }
+        }.getOrDefault(emptyList())
+    }
 
     private fun List<String>.toJsonArray(): String {
         val arr = JSONArray()

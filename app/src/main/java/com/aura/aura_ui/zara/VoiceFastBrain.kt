@@ -100,13 +100,13 @@ object VoiceFastBrain {
                 val extracted = VoiceSessionContext.extractRecommendedSongTitle(aiReply)
                 return@withContext SongSuggestion(
                     spokenReply = aiReply,
-                    songTitle = extracted ?: "Munbe Vaa AR Rahman",
+                    songTitle = extracted,
                     artist = null,
                     providerModel = "${brain.endpoint.id}/${brain.modelId}",
                 )
             }
         }
-        // Offline / keyless graceful suggestion
+        // Offline / keyless graceful suggestion (actually spoken aloud so Turn 2 matches)
         val fallbackReply = if (tamilMix) {
             "ஒரு நல்ல Tamil song suggest பண்றேன் — \"Munbe Vaa\" (AR Rahman, Sillunu Oru Kaadhal) கேட்டுப் பாருங்க!"
         } else {
@@ -122,7 +122,7 @@ object VoiceFastBrain {
 
     data class SongSuggestion(
         val spokenReply: String,
-        val songTitle: String,
+        val songTitle: String?,
         val artist: String?,
         val providerModel: String,
     )

@@ -41,18 +41,54 @@ object BrainChat {
     private const val TAG = "BrainChat"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-    /** Mirrors `AuraAgent.savedCredentials` — selected endpoint (built-in or custom), key, model. */
+    /** True when any built-in or custom provider has usable credentials (or is selected keyless). */
+    fun isConfigured(context: Context): Boolean = resolve(context) != null
+
+    /**
+     * Mirrors `AuraAgent.savedCredentials` while avoiding silent BYOK lockouts:
+     * resolves the selected endpoint first, and if it has no saved key/model, falls back to
+     * configured providers (preferring [LlmEndpointCatalog.GEMINI_ID] when present).
+     */
     fun resolve(context: Context): Brain? = runCatching {
         val store = ProviderKeyStore(context)
-        val id = store.getSelectedEndpointId()
-        val endpoint = LlmEndpointCatalog.builtinById(id)
-            ?: CustomEndpointStore(EncryptedJsonStore(context, CustomEndpointStore.STORE_NAME))
-                .allEndpoints().firstOrNull { it.id == id }
-            ?: return null
-        val apiKey = if (endpoint.requiresKey) store.getKey(id) ?: return null else ""
-        val modelId = store.getSelectedModel(id) ?: return null
-        Brain(endpoint, apiKey, modelId)
+        val selectedId = store.getSelectedEndpointId()
+        val endpoints = LlmEndpointCatalog.BUILTINS +
+            CustomEndpointStore(EncryptedJsonStore(context, CustomEndpointStore.STORE_NAME)).allEndpoints()
+        resolveEndpointSpec(
+            selectedId = selectedId,
+            endpoints = endpoints,
+            keyFor = { id -> store.getKey(id) },
+            modelFor = { id -> store.getSelectedModel(id) },
+        )
     }.getOrNull()
+
+    internal fun resolveEndpointSpec(
+        selectedId: String,
+        endpoints: List<LlmEndpoint>,
+        keyFor: (String) -> String?,
+        modelFor: (String) -> String?,
+    ): Brain? {
+        val orderedIds = buildList {
+            add(selectedId)
+            if (selectedId != LlmEndpointCatalog.GEMINI_ID) add(LlmEndpointCatalog.GEMINI_ID)
+            for (ep in endpoints) {
+                if (ep.id != selectedId && ep.id != LlmEndpointCatalog.GEMINI_ID) add(ep.id)
+            }
+        }
+        for (id in orderedIds) {
+            val endpoint = endpoints.firstOrNull { it.id == id } ?: continue
+            val savedModel = modelFor(id)?.trim()?.takeIf { it.isNotEmpty() }
+            if (!endpoint.requiresKey && id != selectedId && savedModel == null) continue
+            val apiKey = if (endpoint.requiresKey) {
+                keyFor(id)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            } else {
+                ""
+            }
+            val modelId = savedModel ?: endpoint.defaultModelId.trim().takeIf { it.isNotEmpty() } ?: continue
+            return Brain(endpoint, apiKey, modelId)
+        }
+        return null
+    }
 
     /** One chat/completions turn. Returns the assistant text, or null on any failure. */
     suspend fun complete(

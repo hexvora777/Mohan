@@ -4,15 +4,20 @@ import ai.koog.agents.core.tools.ToolDescriptor
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import android.Manifest
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.ContactsContract
@@ -20,6 +25,9 @@ import android.provider.Settings
 import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.aura.aura_ui.accessibility.AuraAccessibilityService
+import com.aura.aura_ui.accessibility.UIElementData
+import com.aura.aura_ui.accessibility.UITreeExtractor
 import com.aura.aura_ui.agentcore.NativeTool
 import com.aura.aura_ui.agentcore.SourceResult
 import com.aura.aura_ui.agentcore.ToolHub
@@ -30,9 +38,13 @@ import com.aura.aura_ui.agent.hitl.AskUserAnswer
 import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.mcp.AppRestrictedApps
 import com.aura.aura_ui.mcp.bridge.AppContactsBridge
+import com.aura.aura_ui.mcp.bridge.AppDeviceBridge
+import com.aura.aura_ui.mcp.bridge.AppSystemIntentBridge
 import com.aura.aura_ui.services.startActivityAsAura
+import com.aura.mcp.bridge.SystemIntentSpec
 import com.aura.mcp.server.SensitivePolicy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -76,6 +88,14 @@ object ZaraTamilCommandEngine {
         val replyText: String,
         val success: Boolean,
         val openedApp: String? = null,
+        val errorCode: String? = null,
+    )
+
+    internal data class HardwareActionResult(
+        val replyText: String,
+        val status: ExecutionStatus,
+        val verificationEvidence: String,
+        val userInteractionRequired: Boolean = false,
         val errorCode: String? = null,
     )
 
@@ -342,9 +362,11 @@ object ZaraTamilCommandEngine {
             ),
         ) { args, _ ->
             val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
-            val reply = toggleFlashlight(app, enabled, ZaraConfigStore.prefersTamil(app))
-            val failed = reply.contains("Could not", ignoreCase = true) || reply.contains("முடியல")
-            SourceResult(reply, isError = failed)
+            val res = toggleFlashlightVerified(app, enabled, ZaraConfigStore.prefersTamil(app))
+            SourceResult(
+                "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                isError = res.status == ExecutionStatus.FAILED,
+            )
         }
 
         val volumeTool = NativeTool(
@@ -474,13 +496,166 @@ object ZaraTamilCommandEngine {
             }
         }
 
-        return listOf(flashlightTool, volumeTool, deviceStatusTool, youtubeTool, whatsappTool, callTool)
+        val wifiTool = NativeTool(
+            spec(
+                ToolDescriptor(
+                    name = "zara_wifi",
+                    description = "Check Wi-Fi state, toggle via Accessibility when available, or open the system Wi-Fi panel cleanly (never pretends radio changed without verification).",
+                    requiredParameters = listOf(
+                        ToolParameterDescriptor("action", "on | off | open", ToolParameterType.String),
+                    ),
+                    optionalParameters = emptyList(),
+                ),
+            ),
+        ) { args, _ ->
+            val action = args.str("action").ifBlank { "open" }
+            val res = executeWifiControl(app, action, ZaraConfigStore.prefersTamil(app))
+            SourceResult(
+                "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                isError = res.status == ExecutionStatus.FAILED,
+            )
+        }
+
+        val bluetoothTool = NativeTool(
+            spec(
+                ToolDescriptor(
+                    name = "zara_bluetooth",
+                    description = "Check Bluetooth state, toggle via Accessibility when available, or open Bluetooth settings cleanly (never pretends radio changed without verification).",
+                    requiredParameters = listOf(
+                        ToolParameterDescriptor("action", "on | off | open", ToolParameterType.String),
+                    ),
+                    optionalParameters = emptyList(),
+                ),
+            ),
+        ) { args, _ ->
+            val action = args.str("action").ifBlank { "open" }
+            val res = executeBluetoothControl(app, action, ZaraConfigStore.prefersTamil(app))
+            SourceResult(
+                "status=${res.status.name}; ${res.replyText} [${res.verificationEvidence}]",
+                isError = res.status == ExecutionStatus.FAILED,
+            )
+        }
+
+        val smsTool = NativeTool(
+            spec(
+                ToolDescriptor(
+                    name = "zara_sms",
+                    description = "Resolve a contact/number and open the SMS composer pre-filled for user confirmation (never reports sent until user taps Send).",
+                    requiredParameters = listOf(
+                        ToolParameterDescriptor("recipient", "Contact name or phone number", ToolParameterType.String),
+                        ToolParameterDescriptor("message", "SMS message body to pre-fill", ToolParameterType.String),
+                    ),
+                    optionalParameters = emptyList(),
+                ),
+                risk = ToolRisk.COMMIT,
+            ),
+        ) { args, _ ->
+            val recipient = args.str("recipient")
+            val message = args.str("message")
+            val tamil = ZaraConfigStore.prefersTamil(app)
+            if (recipient.isBlank() || message.isBlank()) {
+                SourceResult("Both recipient and message are required for SMS.", isError = true)
+            } else {
+                when (val lookup = resolveMessagingRecipient(app, recipient)) {
+                    is ContactLookupResult.ExactUnique -> {
+                        val dispatched = AppSystemIntentBridge(app).dispatch(SystemIntentSpec.ComposeSms(lookup.number, message))
+                        val msg = if (dispatched.success) {
+                            "status=PREFILLED; Opened pre-filled SMS composer for ${lookup.displayName}. User tap required to send."
+                        } else {
+                            dispatched.error ?: if (tamil) "SMS app open பண்ண முடியல." else "Could not open SMS composer."
+                        }
+                        SourceResult(msg, isError = !dispatched.success)
+                    }
+                    is ContactLookupResult.MissingPermission -> SourceResult(
+                        "status=WAITING_FOR_PERMISSION; Contacts permission required.",
+                        isError = true,
+                    )
+                    is ContactLookupResult.Ambiguous -> SourceResult(
+                        "Multiple contacts matched '$recipient': ${lookup.candidates.take(4).joinToString(", ") { it.first }}",
+                        isError = true,
+                    )
+                    is ContactLookupResult.NotFound -> SourceResult(
+                        "Could not find a saved contact matching '$recipient'.",
+                        isError = true,
+                    )
+                }
+            }
+        }
+
+        return listOf(
+            flashlightTool, volumeTool, deviceStatusTool, youtubeTool,
+            whatsappTool, smsTool, callTool, wifiTool, bluetoothTool,
+        )
+    }
+
+    internal suspend fun toggleFlashlightVerified(context: Context, on: Boolean, tamil: Boolean): HardwareActionResult {
+        val cm = runCatching { context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager }.getOrNull()
+            ?: return HardwareActionResult(
+                replyText = if (tamil) "Flashlight service கிடைக்கல." else "Flashlight service unavailable.",
+                status = ExecutionStatus.FAILED,
+                verificationEvidence = "no_camera_manager",
+                errorCode = "no_camera_manager",
+            )
+        var observedState: Boolean? = null
+        val cb = object : CameraManager.TorchCallback() {
+            override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                observedState = enabled
+            }
+        }
+        var registered = false
+        return try {
+            val ids = cm.cameraIdList
+            val flashCameraId = ids.firstOrNull { id ->
+                runCatching {
+                    cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }.getOrDefault(false)
+            } ?: ids.firstOrNull() ?: "0"
+
+            registered = runCatching {
+                cm.registerTorchCallback(cb, Handler(Looper.getMainLooper()))
+                true
+            }.getOrDefault(false)
+
+            cm.setTorchMode(flashCameraId, on)
+            for (i in 0 until 4) {
+                if (observedState == on) break
+                delay(35L)
+            }
+            val verified = observedState == on
+            val status = if (verified) ExecutionStatus.VERIFIED else ExecutionStatus.COMPLETED
+            val reply = if (tamil) {
+                if (on) "Flashlight on பண்ணிட்டேன்." else "Flashlight off பண்ணிட்டேன்."
+            } else {
+                if (on) "Flashlight turned on." else "Flashlight turned off."
+            }
+            HardwareActionResult(
+                replyText = reply,
+                status = status,
+                verificationEvidence = if (verified) "torch_callback_verified:$on" else "torch_api_applied:$on",
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Flashlight verified toggle error: ${e.message}")
+            HardwareActionResult(
+                replyText = if (tamil) "Flashlight ${if (on) "on" else "off"} பண்ண முடியல." else "Could not turn flashlight ${if (on) "on" else "off"}.",
+                status = ExecutionStatus.FAILED,
+                verificationEvidence = "torch_exception:${e.message ?: "error"}",
+                errorCode = "flashlight_toggle_failed",
+            )
+        } finally {
+            if (registered) {
+                runCatching { cm.unregisterTorchCallback(cb) }
+            }
+        }
     }
 
     internal fun toggleFlashlight(context: Context, on: Boolean, tamil: Boolean): String {
         return try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val cameraId = cm.cameraIdList.firstOrNull() ?: "0"
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                runCatching {
+                    cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }.getOrDefault(false)
+            } ?: cm.cameraIdList.firstOrNull() ?: "0"
             cm.setTorchMode(cameraId, on)
             if (tamil) {
                 if (on) "Flashlight on பண்ணிட்டேன்." else "Flashlight off பண்ணிட்டேன்."
@@ -551,6 +726,259 @@ object ZaraTamilCommandEngine {
             isDeltaDown -> setVolumePercent(context, (currentPct - 20).coerceAtLeast(0), tamil)
             else -> null
         }
+    }
+
+    internal fun readWifiEnabled(context: Context): Boolean? = runCatching {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_WIFI_STATE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return@runCatching null
+        }
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        wm?.isWifiEnabled
+    }.getOrNull()
+
+    internal fun readBluetoothEnabled(context: Context): Boolean? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return@runCatching null
+        }
+        val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        bm?.adapter?.isEnabled
+    }.getOrNull()
+
+    /**
+     * Pure-JVM toggle switch selector for Android Settings panels / Bluetooth Settings UI trees.
+     * Supports both self-labelled Switch nodes and split AndroidX `TwoTargetPreference` rows where
+     * the text label sits horizontally left of an unlabeled `isCheckable` switch widget.
+     */
+    internal fun selectSettingsToggleNode(
+        elements: List<UIElementData>,
+        keywords: List<String>,
+        targetEnabled: Boolean,
+    ): UIElementData? {
+        if (elements.isEmpty()) return null
+        val lowerKeywords = keywords.map { it.lowercase(Locale.ROOT) }
+        val checkables = elements.filter { it.isEnabled && it.isCheckable }
+        if (checkables.isEmpty()) return null
+
+        // 1. Direct label + checkable match on the same node
+        val directMatch = checkables.firstOrNull { node ->
+            val combined = "${node.text.orEmpty()} ${node.contentDescription.orEmpty()} ${node.viewId.orEmpty()}"
+                .lowercase(Locale.ROOT)
+            lowerKeywords.any { combined.contains(it) }
+        }
+        if (directMatch != null) return directMatch
+
+        // 2. Vertically aligned label row ("Wi-Fi" / "Use Bluetooth") paired with a checkable switch
+        val labelNodes = elements.filter { el ->
+            val combined = "${el.text.orEmpty()} ${el.contentDescription.orEmpty()}".trim().lowercase(Locale.ROOT)
+            combined.isNotEmpty() && lowerKeywords.any { combined.contains(it) }
+        }
+        for (label in labelNodes) {
+            val aligned = checkables.minByOrNull { sw -> kotlin.math.abs(sw.bounds.centerY - label.bounds.centerY) }
+            if (aligned != null && kotlin.math.abs(aligned.bounds.centerY - label.bounds.centerY) <= 110) {
+                return aligned
+            }
+        }
+
+        // 3. Single toggle switch inside a focused connectivity panel
+        if (checkables.size == 1 && checkables[0].isChecked != targetEnabled) {
+            return checkables[0]
+        }
+        return null
+    }
+
+    private suspend fun attemptAccessibilityRadioToggle(
+        context: Context,
+        keywords: List<String>,
+        targetEnabled: Boolean,
+        readRadioState: () -> Boolean?,
+    ): Boolean? {
+        val svc = AuraAccessibilityService.instance ?: return null
+        val deviceBridge = AppDeviceBridge(context)
+        var switchNode: UIElementData? = null
+        for (attempt in 0 until 5) {
+            delay(if (attempt == 0) 450L else 280L)
+            val fg = deviceBridge.foregroundPackage()?.lowercase(Locale.ROOT).orEmpty()
+            if (fg.contains("settings") || fg.contains("systemui") || fg.contains("android")) {
+                val elements = runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList())
+                switchNode = selectSettingsToggleNode(elements, keywords, targetEnabled)
+                if (switchNode != null) break
+            }
+        }
+        val targetNode = switchNode ?: return null
+        if (targetNode.isChecked == targetEnabled) {
+            return readRadioState() ?: true
+        }
+        val tapped = runCatching { svc.tapAwait(targetNode.bounds.centerX, targetNode.bounds.centerY) }.getOrDefault(false)
+        if (!tapped) return null
+        delay(450L)
+        val radioAfter = readRadioState()
+        if (radioAfter != null) return radioAfter == targetEnabled
+        val updatedElements = runCatching { UITreeExtractor(svc).getUIElements() }.getOrDefault(emptyList())
+        val updatedSwitch = selectSettingsToggleNode(updatedElements, keywords, targetEnabled)
+        return updatedSwitch?.isChecked == targetEnabled
+    }
+
+    internal suspend fun executeWifiControl(
+        context: Context,
+        requestedAction: String?,
+        tamil: Boolean,
+    ): HardwareActionResult {
+        val normAction = requestedAction?.trim()?.lowercase(Locale.ROOT) ?: "open"
+        val currentState = readWifiEnabled(context)
+        if (normAction == "off" && currentState == false) {
+            return HardwareActionResult(
+                replyText = if (tamil) "Wi-Fi ஏற்கனவே off-ல தான் இருக்கு." else "Wi-Fi is already off.",
+                status = ExecutionStatus.VERIFIED,
+                verificationEvidence = "wifi_already_off",
+                userInteractionRequired = false,
+            )
+        }
+        if (normAction == "on" && currentState == true) {
+            return HardwareActionResult(
+                replyText = if (tamil) "Wi-Fi ஏற்கனவே on-ல தான் இருக்கு." else "Wi-Fi is already on.",
+                status = ExecutionStatus.VERIFIED,
+                verificationEvidence = "wifi_already_on",
+                userInteractionRequired = false,
+            )
+        }
+
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = runCatching { context.startActivityAsAura(intent) }.isSuccess
+        if (!launched) {
+            return HardwareActionResult(
+                replyText = if (tamil) "Wi-Fi settings open பண்ண முடியல." else "Could not open Wi-Fi settings.",
+                status = ExecutionStatus.FAILED,
+                verificationEvidence = "wifi_panel_launch_failed",
+                errorCode = "wifi_panel_launch_failed",
+            )
+        }
+
+        if (normAction == "on" || normAction == "off") {
+            val targetEnabled = normAction == "on"
+            val toggledVerified = attemptAccessibilityRadioToggle(
+                context = context,
+                keywords = listOf("wi-fi", "wifi", "wlan", "internet"),
+                targetEnabled = targetEnabled,
+                readRadioState = { readWifiEnabled(context) },
+            )
+            if (toggledVerified == true) {
+                val msg = if (tamil) {
+                    if (targetEnabled) "Wi-Fi on பண்ணிட்டேன் (verified)." else "Wi-Fi off பண்ணிட்டேன் (verified)."
+                } else {
+                    if (targetEnabled) "Turned Wi-Fi on (verified)." else "Turned Wi-Fi off (verified)."
+                }
+                return HardwareActionResult(
+                    replyText = msg,
+                    status = ExecutionStatus.VERIFIED,
+                    verificationEvidence = "wifi_verified_$normAction",
+                    userInteractionRequired = false,
+                )
+            }
+            val waitMsg = if (tamil) {
+                "Android restriction காரணமா Wi-Fi-ஐ நேரடியா $normAction பண்ண முடியல — Wi-Fi panel open பண்ணிட்டேன், அங்க toggle பண்ணுங்க."
+            } else {
+                "Android restricts direct Wi-Fi changes; I opened the Wi-Fi panel for you to toggle Wi-Fi $normAction."
+            }
+            return HardwareActionResult(
+                replyText = waitMsg,
+                status = ExecutionStatus.WAITING_FOR_USER,
+                verificationEvidence = "wifi_panel_waiting_for_user",
+                userInteractionRequired = true,
+            )
+        }
+
+        return HardwareActionResult(
+            replyText = if (tamil) "Wi-Fi settings open பண்ணிட்டேன்." else "Opened Wi-Fi settings.",
+            status = ExecutionStatus.OPENED,
+            verificationEvidence = "wifi_panel_opened",
+            userInteractionRequired = true,
+        )
+    }
+
+    internal suspend fun executeBluetoothControl(
+        context: Context,
+        requestedAction: String?,
+        tamil: Boolean,
+    ): HardwareActionResult {
+        val normAction = requestedAction?.trim()?.lowercase(Locale.ROOT) ?: "open"
+        val currentState = readBluetoothEnabled(context)
+        if (normAction == "off" && currentState == false) {
+            return HardwareActionResult(
+                replyText = if (tamil) "Bluetooth ஏற்கனவே off-ல தான் இருக்கு." else "Bluetooth is already off.",
+                status = ExecutionStatus.VERIFIED,
+                verificationEvidence = "bluetooth_already_off",
+                userInteractionRequired = false,
+            )
+        }
+        if (normAction == "on" && currentState == true) {
+            return HardwareActionResult(
+                replyText = if (tamil) "Bluetooth ஏற்கனவே on-ல தான் இருக்கு." else "Bluetooth is already on.",
+                status = ExecutionStatus.VERIFIED,
+                verificationEvidence = "bluetooth_already_on",
+                userInteractionRequired = false,
+            )
+        }
+
+        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = runCatching { context.startActivityAsAura(intent) }.isSuccess
+        if (!launched) {
+            return HardwareActionResult(
+                replyText = if (tamil) "Bluetooth settings open பண்ண முடியல." else "Could not open Bluetooth settings.",
+                status = ExecutionStatus.FAILED,
+                verificationEvidence = "bluetooth_settings_launch_failed",
+                errorCode = "bluetooth_settings_launch_failed",
+            )
+        }
+
+        if (normAction == "on" || normAction == "off") {
+            val targetEnabled = normAction == "on"
+            val toggledVerified = attemptAccessibilityRadioToggle(
+                context = context,
+                keywords = listOf("use bluetooth", "bluetooth"),
+                targetEnabled = targetEnabled,
+                readRadioState = { readBluetoothEnabled(context) },
+            )
+            if (toggledVerified == true) {
+                val msg = if (tamil) {
+                    if (targetEnabled) "Bluetooth on பண்ணிட்டேன் (verified)." else "Bluetooth off பண்ணிட்டேன் (verified)."
+                } else {
+                    if (targetEnabled) "Turned Bluetooth on (verified)." else "Turned Bluetooth off (verified)."
+                }
+                return HardwareActionResult(
+                    replyText = msg,
+                    status = ExecutionStatus.VERIFIED,
+                    verificationEvidence = "bluetooth_verified_$normAction",
+                    userInteractionRequired = false,
+                )
+            }
+            val waitMsg = if (tamil) {
+                "Android restriction காரணமா Bluetooth-ஐ நேரடியா $normAction பண்ண முடியல — Bluetooth settings open பண்ணிட்டேன், அங்க toggle பண்ணுங்க."
+            } else {
+                "Android doesn't allow direct Bluetooth changes; I opened Bluetooth settings for you to turn it $normAction."
+            }
+            return HardwareActionResult(
+                replyText = waitMsg,
+                status = ExecutionStatus.WAITING_FOR_USER,
+                verificationEvidence = "bluetooth_settings_waiting_for_user",
+                userInteractionRequired = true,
+            )
+        }
+
+        return HardwareActionResult(
+            replyText = if (tamil) "Bluetooth settings open பண்ணிட்டேன்." else "Opened Bluetooth settings.",
+            status = ExecutionStatus.OPENED,
+            verificationEvidence = "bluetooth_settings_opened",
+            userInteractionRequired = true,
+        )
     }
 
     internal fun openWifiPanel(context: Context, tamil: Boolean, requestedAction: String? = null): String {
@@ -804,9 +1232,8 @@ object ZaraTamilCommandEngine {
                         ),
                     )
                     ContactLookupResult.NotFound -> {
-                        // Also try learned STT aliases from Room ContactResolver before failing
-                        val aliasHit = resolveViaBridgeAlias(context, variants.last())
-                        when (aliasHit) {
+                        // Also try learned STT aliases, nicknames & relations from Room ContactResolver before failing
+                        when (val aliasHit = resolveViaBridgeVariants(context, listOf(cleanName) + variants)) {
                             is ContactLookupResult.ExactUnique ->
                                 PreparedCallStep.Done(placePhoneCall(context, aliasHit.displayName, aliasHit.displayName to aliasHit.number, tamil, onBeforeCall))
                             is ContactLookupResult.Ambiguous ->
@@ -1045,10 +1472,19 @@ object ZaraTamilCommandEngine {
         }.getOrDefault(ContactLookupResult.NotFound)
     }
 
+    private suspend fun resolveViaBridgeVariants(context: Context, queries: List<String>): ContactLookupResult {
+        for (q in queries.map { it.trim() }.filter { it.length >= 2 }.distinct()) {
+            val hit = resolveViaBridgeAlias(context, q)
+            if (hit !is ContactLookupResult.NotFound) return hit
+        }
+        return ContactLookupResult.NotFound
+    }
+
     /**
      * Unified contact lookup for messaging (WhatsApp / SMS) and calling:
      * preserves exact matches, strips relation honorifics (`"Monisha sis"` -> `"Monisha"`),
-     * scans whole sentences if needed, checks learned STT aliases, and distinguishes MissingPermission / Ambiguous.
+     * scans whole sentences if needed, checks Room `ContactResolver` (nicknames, relations & STT aliases),
+     * and distinguishes MissingPermission / Ambiguous.
      */
     internal suspend fun resolveMessagingRecipient(
         context: Context,
@@ -1064,7 +1500,7 @@ object ZaraTamilCommandEngine {
         if (direct is ContactLookupResult.ExactUnique || direct is ContactLookupResult.Ambiguous) {
             return direct
         }
-        return resolveViaBridgeAlias(context, variants.last())
+        return resolveViaBridgeVariants(context, listOf(rawRecipient) + variants)
     }
 
     internal fun normalizeDialableNumber(raw: String): String {
@@ -1734,6 +2170,19 @@ object ZaraTamilCommandEngine {
         }
         if (curr.length > best.length) best = curr.toString()
         return best.takeIf { it.length in minBound..15 }
+    }
+
+    internal fun contactSearchAliases(query: String): List<String> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return emptyList()
+        val aliases = linkedSetOf<String>()
+        TAMIL_CONTACT_ALIASES[clean.lowercase(Locale.ROOT)]?.let { aliases += it }
+        val stripped = clean.replace(RELATION_HONORIFIC_TOKENS, " ").replace(Regex("\\s+"), " ").trim()
+        if (stripped.isNotBlank() && !stripped.equals(clean, ignoreCase = true)) {
+            aliases += stripped
+            TAMIL_CONTACT_ALIASES[stripped.lowercase(Locale.ROOT)]?.let { aliases += it }
+        }
+        return aliases.toList()
     }
 
     private val TAMIL_CONTACT_ALIASES = mapOf(

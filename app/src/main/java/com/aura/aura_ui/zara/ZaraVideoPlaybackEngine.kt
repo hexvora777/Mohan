@@ -59,6 +59,7 @@ object ZaraVideoPlaybackEngine {
 
     enum class PlaybackStatus {
         PLAYING,
+        OPENED,
         SEARCH_ONLY,
         FAILED,
     }
@@ -81,9 +82,11 @@ object ZaraVideoPlaybackEngine {
         uiPlayerActive: Boolean,
         foregroundMatchesPlayer: Boolean,
         searchOrUiOpened: Boolean,
+        videoOpened: Boolean = false,
     ): PlaybackStatus = when {
         playbackStatePlaying -> PlaybackStatus.PLAYING
         uiPlayerActive && foregroundMatchesPlayer && isMusicActive -> PlaybackStatus.PLAYING
+        videoOpened -> PlaybackStatus.OPENED
         searchOrUiOpened -> PlaybackStatus.SEARCH_ONLY
         else -> PlaybackStatus.FAILED
     }
@@ -313,10 +316,10 @@ object ZaraVideoPlaybackEngine {
         }
 
         // Poll observable playback evidence up to ~2.2 seconds after tapping.
-        var verified = VerificationSnapshot(PlaybackStatus.SEARCH_ONLY, null, YOUTUBE_PACKAGE, "unverified")
+        var verified = VerificationSnapshot(PlaybackStatus.OPENED, null, YOUTUBE_PACKAGE, "unverified_after_tap")
         for (poll in 0 until 6) {
             delay(360L)
-            verified = verifyPlaybackState(context, expectedPackage = YOUTUBE_PACKAGE, searchOpened = true)
+            verified = verifyPlaybackState(context, expectedPackage = YOUTUBE_PACKAGE, searchOpened = true, videoOpened = true)
             if (verified.status == PlaybackStatus.PLAYING) break
         }
 
@@ -339,10 +342,10 @@ object ZaraVideoPlaybackEngine {
             )
         } else {
             PlaybackResult(
-                status = PlaybackStatus.SEARCH_ONLY,
+                status = PlaybackStatus.OPENED,
                 query = clean,
                 videoTitle = chosenLabel,
-                targetPackage = YOUTUBE_PACKAGE,
+                targetPackage = verified.activePackage ?: YOUTUBE_PACKAGE,
                 targetUrl = searchUrlFor(clean),
                 replyText = if (tamil) {
                     "YouTube-ல '$chosenLabel' open பண்ணிருக்கேன், ஆனா playback start ஆச்சான்னு confirm ஆகல (ad அல்லது user tap தேவைப்படலாம்)."
@@ -391,7 +394,7 @@ object ZaraVideoPlaybackEngine {
                 }
                 if (candidate != null && runCatching { svc.tapAwait(candidate.bounds.centerX, candidate.bounds.centerY) }.getOrDefault(false)) {
                     delay(900L)
-                    val ver = verifyPlaybackState(context, expectedPackage = fg, searchOpened = true)
+                    val ver = verifyPlaybackState(context, expectedPackage = fg, searchOpened = true, videoOpened = true)
                     val label = ver.activeTitle ?: candidate.text?.takeIf { it.isNotBlank() } ?: "video"
                     return PlaybackResult(
                         status = ver.status,
@@ -579,7 +582,7 @@ object ZaraVideoPlaybackEngine {
         }
 
         delay(800L)
-        val snap = verifyPlaybackState(context, expectedPackage = pkg, searchOpened = true)
+        val snap = verifyPlaybackState(context, expectedPackage = pkg, searchOpened = true, videoOpened = true)
         return PlaybackResult(
             status = snap.status,
             query = query,
@@ -605,6 +608,7 @@ object ZaraVideoPlaybackEngine {
         context: Context,
         expectedPackage: String?,
         searchOpened: Boolean,
+        videoOpened: Boolean = false,
     ): VerificationSnapshot {
         val svc = AuraAccessibilityService.instance
         val fgPkg = if (svc != null) AppDeviceBridge(context).foregroundPackage() else null
@@ -642,6 +646,7 @@ object ZaraVideoPlaybackEngine {
             uiPlayerActive = uiPlayerActive,
             foregroundMatchesPlayer = fgMatches,
             searchOrUiOpened = searchOpened,
+            videoOpened = videoOpened,
         )
         val evidence = "sessionPlaying=$sessionPlaying,isMusicActive=$isMusicActive,uiPlayer=$uiPlayerActive,fg=${fgPkg ?: "unknown"}"
         Log.i(TAG, "verifyPlayback -> status=$status ($evidence)")

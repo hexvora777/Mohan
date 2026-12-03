@@ -298,7 +298,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
+    private var explicitNewChat: Boolean = false
+
     fun open(id: String?) {
+        explicitNewChat = (id == null)
         threadId.value = id
         plan.value = null
     }
@@ -369,7 +372,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun startLocked(text: String, files: List<Attachment>) {
         val app = getApplication<Application>()
-        val id = threadId.value ?: core.threads.create().id.also { threadId.value = it }
+        val id = threadId.value
+            ?: (if (!explicitNewChat) core.activeSurfaceThreadIdIfRecent() else null)?.also { threadId.value = it }
+            ?: core.threads.create().id.also { threadId.value = it }
+        explicitNewChat = false
+        core.bindSurfaceThread(id)
         // Before steering: a side question must not reach the running task.
         Btw.questionIn(text)?.let { core.btw(id, it); return }
         if (running.value && core.engine.steer(id, text)) return
@@ -383,18 +390,20 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             core.forgetInterrupted()
         }
 
-        var contextNote: String? = null
+        val preSnapshot = com.aura.aura_ui.zara.VoiceSessionContext.shared.snapshot()
+        var contextNote: String? = com.aura.aura_ui.zara.VoiceTaskExecutor
+            .buildContextSummaryForPrompt(preSnapshot)
+            .takeIf { it.isNotBlank() }
         val canTryZara = files.isEmpty() &&
             !text.trimStart().startsWith("/") &&
             Goals.goalIn(text) == null &&
             com.aura.aura_ui.zara.ZaraConfigStore.isDirectCommandsEnabled(app)
         if (canTryZara) {
-            val snapshot = com.aura.aura_ui.zara.VoiceSessionContext.shared.snapshot()
             val hasPending = com.aura.aura_ui.zara.VoiceSessionContext.shared.peekPendingClarification() != null ||
                 com.aura.aura_ui.zara.ZaraTamilCommandEngine.hasPendingCall()
             val understanding = com.aura.aura_ui.zara.VoiceIntelligenceEngine.analyze(
                 originalTranscript = text,
-                contextSnapshot = snapshot,
+                contextSnapshot = preSnapshot,
                 tamilConfigured = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(app),
             )
             val isExplicitZaraAction = understanding.subTasks.any {
@@ -426,6 +435,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     ).joinToString(" | ").ifBlank { null }
                 }
             }
+        }
+
+        if (files.isEmpty() && !text.trimStart().startsWith("/")) {
+            com.aura.aura_ui.zara.VoiceSessionContext.shared.recordUserTurn(text, "CHAT_UI")
         }
 
         running.value = true
@@ -466,6 +479,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         is AgentEvent.TurnEnded -> {
                             status.value = null
                             live.value = null
+                            if (event.end != TurnEnd.HANDED_OFF && !event.message.isNullOrBlank()) {
+                                val extractedSong = com.aura.aura_ui.zara.VoiceSessionContext
+                                    .extractRecommendedSongTitle(event.message)
+                                com.aura.aura_ui.zara.VoiceSessionContext.shared.recordAssistantTurn(
+                                    text = event.message,
+                                    recommendedSong = extractedSong,
+                                    actionSummary = "chat_ui_agent",
+                                )
+                            }
                             when (event.end) {
                                 TurnEnd.HANDED_OFF -> core.handOff(id, text)
                                 TurnEnd.LIMIT -> outOfTime.value = true
@@ -487,6 +509,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         val ZARA_DIRECT_CHAT_INTENTS = setOf(
+            com.aura.aura_ui.zara.ZaraIntent.RECOMMEND_MUSIC,
             com.aura.aura_ui.zara.ZaraIntent.WHATSAPP_MESSAGE,
             com.aura.aura_ui.zara.ZaraIntent.SMS_MESSAGE,
             com.aura.aura_ui.zara.ZaraIntent.PHONE_CALL,

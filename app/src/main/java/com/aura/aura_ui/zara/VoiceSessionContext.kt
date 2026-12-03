@@ -299,24 +299,56 @@ class VoiceSessionContext(
         }
 
         /**
-         * Best-effort extraction of a clean "Title - Artist" / song name from a ZARA song
-         * recommendation reply so follow-ups like `"Athaye YouTube-la play pannu"` resolve cleanly.
+         * Best-effort extraction of a clean song title from a ZARA song recommendation reply so
+         * follow-ups like `"Athaye YouTube-la play pannu"` resolve cleanly to the actual suggested
+         * song (never returning apostrophe contractions or falling back to a random hardcoded title).
          */
         fun extractRecommendedSongTitle(reply: String): String? {
             val clean = reply.replace(Regex("[*#`~]+"), " ").replace(Regex("\\s+"), " ").trim()
             if (clean.isEmpty()) return null
-            // Look for quoted title first: "Munbe Vaa", 'Why This Kolaveri Di'
-            val quoted = Regex("[\"“'‘]([^\"”'’]{2,60})[\"”'’]").find(clean)?.groupValues?.getOrNull(1)?.trim()
-            if (!quoted.isNullOrBlank()) return quoted
-            // Look for "Song - Artist" / "Song by Artist" pattern inside the first sentence
-            val byArtist = Regex("([A-Za-z0-9][A-Za-z0-9\\s'&-]{1,42})\\s+(?:by|from)\\s+([A-Za-z0-9][A-Za-z0-9\\s.&-]{1,30})", RegexOption.IGNORE_CASE)
+            // 1. Double-quoted title first: "Munbe Vaa"
+            val doubleQuoted = Regex("[\"“]([^\"”]{2,60})[\"”]")
+                .find(clean)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { !isGenericSongWord(it) }
+            if (!doubleQuoted.isNullOrBlank()) return doubleQuoted
+            // 2. Standalone single-quoted title (avoid catching apostrophe contractions like "It's ... you'll")
+            val singleQuoted = Regex("(?:^|[\\s:(—-])['‘]([^'’]{2,60})['’](?=[\\s.,)!?]|$)")
+                .find(clean)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { !isGenericSongWord(it) }
+            if (!singleQuoted.isNullOrBlank()) return singleQuoted
+            // 3. "Song - Artist" / "Song by Artist" pattern
+            val byArtist = Regex("([A-Za-z0-9][A-Za-z0-9\\s&-]{1,56})\\s+(?:by|from)\\s+([A-Za-z0-9][A-Za-z0-9\\s.&-]{1,30})", RegexOption.IGNORE_CASE)
                 .find(clean)
             if (byArtist != null) {
                 val song = byArtist.groupValues[1].trim()
-                val tailWords = song.split(' ').takeLast(4).joinToString(" ")
-                return "$tailWords ${byArtist.groupValues[2].trim()}".trim()
+                    .replace(
+                        Regex(
+                            "(?i)^(?:.*\\b(?:try|suggest(?:ing)?|recommend(?:ing)?|listen(?:ing)?\\s+to|listen|play(?:ing)?|check\\s+out|how\\s+about)\\s+)+",
+                        ),
+                        "",
+                    )
+                    .trim()
+                val tailWords = song.split(' ').filter { it.isNotBlank() }.takeLast(4).joinToString(" ")
+                val artist = byArtist.groupValues[2].trim().trimEnd('.', ',', '!', '?')
+                val combined = "$tailWords $artist".trim()
+                if (tailWords.isNotBlank() && !isGenericSongWord(tailWords)) return combined
             }
+            // 4. Dash/colon suggestion: "... suggest பண்றேன் — Title (Artist)" or "Try Title - Artist"
+            val dashOrColon = Regex("(?:—|:|\\s-\\s)\\s*([A-Za-z\\u0B80-\\u0BFF][A-Za-z0-9\\u0B80-\\u0BFF\\s&-]{1,44}?)(?:\\s*[-–]\\s*[A-Za-z0-9.\\s]{2,28}|\\s*\\([^)]{2,40}\\))")
+                .find(clean)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { !isGenericSongWord(it) }
+            if (!dashOrColon.isNullOrBlank()) return dashOrColon
+            // 5. Unquoted Tanglish/Tamil song noun framing: "Try Vaseegara song" / "Vaseegara பாடல்"
+            val unquotedSong = Regex("(?:try|listen\\s+to|பண்றேன்|கேளுங்க|பாருங்க)[:\\s—-]*([A-Za-z\\u0B80-\\u0BFF][A-Za-z0-9\\u0B80-\\u0BFF\\s&-]{1,40}?)\\s+(?:song|paattu|பாடல்|பாட்டு)\\b", RegexOption.IGNORE_CASE)
+                .find(clean)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { !isGenericSongWord(it) }
+            if (!unquotedSong.isNullOrBlank()) return unquotedSong
             return null
+        }
+
+        private fun isGenericSongWord(text: String): Boolean {
+            val low = text.lowercase(Locale.ROOT).trim()
+            return low in setOf("song", "songs", "tamil", "tamil song", "nalla", "good", "good song", "nalla tamil song", "தமிழ்", "பாட்டு", "பாடல்", "music")
         }
     }
 }

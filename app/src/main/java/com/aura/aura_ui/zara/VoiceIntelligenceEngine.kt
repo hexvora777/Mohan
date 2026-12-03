@@ -413,12 +413,18 @@ object VoiceIntelligenceEngine {
             .map { restore(it).trim(' ', ',', '.', ';', '!', '?') }
             .filter { it.isNotBlank() }
 
-        // Merge back accidental splits when a trailing fragment is just a bare noun ("song", "video", "m")
+        // Merge back accidental splits:
+        // 1) bare trailing nouns ("song", "video", "nu", "endru")
+        // 2) cross-sentence reported message bodies after an incomplete messaging clause
+        //    ("WhatsApp open panni Monisha sis-ku message anuppu. Happy birthday nu.")
         val mergedStage1 = mutableListOf<String>()
         for (chunk in stage1) {
             val low = chunk.lowercase(Locale.ROOT)
-            if (mergedStage1.isNotEmpty() && low in setOf("song", "songs", "video", "videos", "nu", "endru")) {
-                mergedStage1[mergedStage1.lastIndex] = "${mergedStage1.last()} and then $chunk"
+            val prev = mergedStage1.lastOrNull()
+            if (prev != null && low in setOf("song", "songs", "video", "videos", "nu", "endru")) {
+                mergedStage1[mergedStage1.lastIndex] = "$prev and then $chunk"
+            } else if (prev != null && shouldMergeTrailingMessageQuote(prev, chunk)) {
+                mergedStage1[mergedStage1.lastIndex] = "$prev $chunk"
             } else {
                 mergedStage1 += chunk
             }
@@ -464,6 +470,39 @@ object VoiceIntelligenceEngine {
             }
         }
         return out.filter { it.isNotBlank() }
+    }
+
+    private fun shouldMergeTrailingMessageQuote(prevChunk: String, nextChunk: String): Boolean {
+        val prevLower = prevChunk.lowercase(Locale.ROOT)
+        val hasMsgCue = containsAny(
+            prevLower,
+            "whatsapp", "watsapp", "sms", "message", "msg", "text", "anuppu", "anuppunga", "send",
+            "வாட்ஸ்அப்", "மெசேஜ்", "அனுப்பு",
+        )
+        if (!hasMsgCue) return false
+
+        val nextTrim = nextChunk.trim()
+        val nextLower = nextTrim.lowercase(Locale.ROOT)
+        val isQuotedOrReported = Regex("(?i)(?:\\s+(?:nu|endru|என்று)|(?:^|\\s)(?:னு|என்று)|\\u0BCD\\u0BA9\\u0BC1)[.!?]*$").containsMatchIn(nextLower) ||
+            Regex("(?i)^(?:saying|that)\\s+\\S+").containsMatchIn(nextLower) ||
+            (nextTrim.startsWith("\"") && nextTrim.endsWith("\""))
+        if (!isQuotedOrReported) return false
+
+        // Do not swallow genuine follow-on device/app commands or another recipient
+        val startsWithSequentialOrAppCommand = Regex(
+            "^(?:apram|appram|appuram|piragu|pinbu|then|next|athukku|adhukku|youtube|youtubela|whatsapp|bluetooth|wifi|wi-fi|torch|flashlight|alarm|timer|settings|அப்புறம்|பிறகு|அடுத்து|யூடியூப்)\\b",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(nextTrim)
+        val looksLikeNewCommandWithRecipient = hasRecipientCaseMarker(nextLower) && (
+            !isQuotedOrReported ||
+                containsAny(nextLower, "call", "dial", "message", "msg", "sms", "whatsapp", "anuppu", "send", "கால்", "அழை", "மெசேஜ்", "அனுப்பு")
+            )
+        if (startsWithSequentialOrAppCommand || looksLikeNewCommandWithRecipient) return false
+        if (!isQuotedOrReported && isIndependentClause(nextChunk)) return false
+
+        val channel = if (containsAny(prevLower, "whatsapp", "watsapp", "வாட்ஸ்அப்")) "whatsapp" else "sms"
+        val (_, existingBody) = extractMessageEntities(prevChunk, channel)
+        return existingBody.isNullOrBlank()
     }
 
     private fun shouldSplitParticiple(left: String, right: String): Boolean {
@@ -1262,11 +1301,11 @@ object VoiceIntelligenceEngine {
             .replace(Regex("(?i)\\b(song|songs|video|videos|paattu|pattu|music)-(?:va|aa|a|ya)\\b"), "$1")
             // Strip Tanglish/Tamil discourse verbs & particles (never strip interior English stopwords or "zara" inside titles!)
             .replace(
-                Regex("(?i)\\b(?:panni|pannittu|pannitu|panna|pannu|pannunga|panra|panren|podu|podunga|paadu|paru|paaru|paarunga|kelu|kattu|kaattu|kaatu|sollu|nu|oru|ethavathu|konjam|ippo|ipo|right\\s+now|please|pls)\\b"),
+                Regex("(?i)\\b(?:panni|pannittu|pannitu|panna|pannu|pannunga|panra|panren|podu|podunga|paadu|paru|paaru|paarunga|kelu|kattu|kaattu|kaatu|sollu|nu|oru|ethavathu|konjam|ippo|ipo|marupadiyum|thodaru|right\\s+now|please|pls)\\b"),
                 " ",
             )
             .replace(
-                Regex("(?:^|\\s)(?:ஓபன்|திறந்து|திற|பண்ணிட்டு|பண்ணி|பண்ணுங்க|பண்ணு|பண்ண|போடுங்க|போடு|தேடி|தேடு|கேளு|பாரு|பாருங்க|ப்ளே|பிளே|இந்த|அந்த|இது|அது|அதையே|அதை|ஒரு|ஏதாவது|கொஞ்சம்|இப்போ|எனக்கு|இல்|ல)(?=\\s|$|[,.!?-])"),
+                Regex("(?:^|\\s)(?:ஓபன்|திறந்து|திற|பண்ணிட்டு|பண்ணி|பண்ணுங்க|பண்ணு|பண்ண|போடுங்க|போடு|தேடி|தேடு|கேளு|பாரு|பாருங்க|ப்ளே|பிளே|இந்த|அந்த|இது|அது|அதையே|அதை|ஒரு|ஏதாவது|கொஞ்சம்|இப்போ|மீண்டும்|மறுபடியும்|தொடரு|எனக்கு|இல்|ல)(?=\\s|$|[,.!?-])"),
                 " ",
             )
             .replace(Regex("\\s*[,.:;!?-]+\\s*"), " ")
@@ -1283,7 +1322,7 @@ object VoiceIntelligenceEngine {
             .replace(Regex("^(?:the\\s+(?:song|video)|this|that|intha|indha|antha|andha|ithu|athu|atha|athaye|enakku|ennakku|ennaku|local|downloaded|vlc|mx\\s+player|gallery|for)\\b\\s*", RegexOption.IGNORE_CASE), "")
             .trim()
 
-        val trailingFramingRegex = Regex("\\s*\\b(?:open|launch|search|find|play|watch|hear|listen|la|-la|il|in|on|this|that|intha|indha|antha|andha|for\\s+me|bro|machan)$", RegexOption.IGNORE_CASE)
+        val trailingFramingRegex = Regex("\\s*\\b(?:open|launch|search|find|play|watch|hear|listen|la|-la|il|in|on|this|that|intha|indha|antha|andha|again|marupadiyum|for\\s+me|bro|machan)$", RegexOption.IGNORE_CASE)
         var prev: String
         do {
             prev = s
@@ -1315,7 +1354,7 @@ object VoiceIntelligenceEngine {
         if (lower in setOf(
                 "song", "songs", "music", "paattu", "pattu", "paatu", "video", "videos", "track", "audio",
                 "பாட்டு", "பாடல்", "மியூசிக்", "வீடியோ", "வீடியோஸ்",
-                "it", "that", "this", "athu", "ithu", "atha", "athaye", "next", "previous",
+                "it", "that", "this", "athu", "ithu", "atha", "athaye", "next", "previous", "again", "marupadiyum", "மீண்டும்", "மறுபடியும்",
             )
         ) {
             return null
@@ -1432,15 +1471,15 @@ object VoiceIntelligenceEngine {
         } else {
             ""
         }
-        val nuBody = Regex("(?i)^(.+?)\\s+(?:nu|endru|என்று|னு)\\s*(?:$channel|whatsapp|message|msg|sms|text|anuppu|send|podu|pannu|மெசேஜ்|அனுப்பு)?")
-            .find(afterRecipient)?.groupValues?.getOrNull(1)?.trim()
+        val nuBody = Regex("(?i)^(.+?)\\s+(?:nu|endru|என்று|னு)\\s*(?:$channel|whatsapp|message|msg|sms|text|anuppu|anuppunga|send|podu|pannu|pannunga|மெசேஜ்|அனுப்பு|பண்ணு|போடு)?")
+            .find(afterRecipient)?.groupValues?.getOrNull(1)?.let(::stripLeadingMessageCommandPrefixes)
             ?.takeIf { it.isNotBlank() && !isPureMessageCommandWord(it) }
         val englishSayingBody = Regex("(?i)^(?:(?:on|via)\\s+(?:whatsapp|sms|messages)\\s+)?(?:saying|that)\\s+(.+?)\$")
             .find(afterRecipient)?.groupValues?.getOrNull(1)?.trim()
             ?.takeIf { it.isNotBlank() && !isPureMessageCommandWord(it) }
         val trailingDirectBody = if (nuBody == null && englishSayingBody == null && afterRecipient.isNotBlank()) {
-            afterRecipient
-                .replace(Regex("(?i)^(?:(?:on|via)\\s+(?:whatsapp|sms|messages)|message|msg|sms|text|send|anuppu)\\b\\s*"), "")
+            stripLeadingMessageCommandPrefixes(afterRecipient)
+                .replace(Regex("(?i)(?:\\s+(?:nu|endru|என்று|னு)|(?<=\\u0BCD)\\u0BA9\\u0BC1)[.!?]*$"), "")
                 .trim()
                 .takeIf { it.isNotBlank() && !isPureMessageCommandWord(it) }
         } else {
@@ -1448,6 +1487,29 @@ object VoiceIntelligenceEngine {
         }
 
         return recipient to (nuBody ?: englishSayingBody ?: trailingDirectBody)
+    }
+
+    /**
+     * Repeatedly strips leading channel/command tokens and separator punctuation (`"SMS anuppu: hi"` -> `"hi"`,
+     * `"message anuppu Happy birthday"` -> `"Happy birthday"`), stopping immediately once an explicit colon
+     * or real body text is reached so words inside the actual message body remain intact.
+     */
+    private fun stripLeadingMessageCommandPrefixes(raw: String): String {
+        var cur = raw.trim()
+        val channelOrVerbPrefix = Regex(
+            "(?i)^(?:(?:on|via|in)\\s+(?:whatsapp|watsapp|sms|messages)|whatsapp(?:-?(?:la|il))?|watsapp|messages?|msg|sms|text|send|anuppu|anuppunga|podu|pannu|pannunga|sollu|sollunga|saying|that|oru|indha|intha|எஸ்எம்எஸ்|வாட்ஸ்அப்|மெசேஜ்|அனுப்பு|சொல்லு|பண்ணு|போடு)(?=\\s|$|[:,;\\-])\\s*",
+        )
+        var consumedExplicitColon = false
+        while (cur.isNotEmpty() && !consumedExplicitColon) {
+            val m = channelOrVerbPrefix.find(cur) ?: break
+            var rest = cur.substring(m.range.last + 1).trimStart()
+            if (rest.startsWith(':') || rest.startsWith('—') || rest.startsWith(" - ")) {
+                rest = rest.trimStart(':', '-', '—', ' ')
+                consumedExplicitColon = true
+            }
+            cur = rest
+        }
+        return cur.trim()
     }
 
     private fun isPureMessageCommandWord(s: String): Boolean {
