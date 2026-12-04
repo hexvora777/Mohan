@@ -863,10 +863,11 @@ class VoiceLoop(
         val base = listOf(
             "Zara", "Zara AI", "Mohanraj", "Hexvora", "ஜாரா",
             "WhatsApp", "YouTube", "youtubela", "Camera", "Settings", "Chrome", "Phone", "Bluetooth", "Spotify",
-            "pannu", "panni", "podu", "thira", "kaattu", "sollu", "anuppu", "paru", "kelu",
+            "pannu", "panni", "podu", "thira", "kaattu", "sollu", "anuppu", "anuppunga", "paru", "kelu",
+            "allow", "approve", "send", "edit", "cancel", "maathu", "vendam",
             "athaye", "indha", "oru", "apram", "nalaikku", "innikku", "video", "song", "comedy",
             "previous", "continue", "Anirudh", "AR Rahman", "Vadivelu", "standby",
-            "நன்றி", "வணக்கம்", "புரியல", "விளக்கு", "ஆமா", "இல்ல", "சரி",
+            "நன்றி", "வணக்கம்", "புரியல", "விளக்கு", "ஆமா", "இல்ல", "சரி", "அனுப்பு", "மாத்து",
         )
         val contacts = runCatching { com.aura.aura_ui.zara.AudioTranscriber.safeContactNameHints(context) }
             .getOrDefault(emptyList())

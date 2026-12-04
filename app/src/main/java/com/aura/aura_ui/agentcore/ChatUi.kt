@@ -540,6 +540,7 @@ fun AgentChatScreen(
     val current by vm.current.collectAsState()
     val items by vm.items.collectAsState()
     val prompts by vm.prompts.collectAsState()
+    val sharedPrompt by com.aura.aura_ui.agent.hitl.AskUserBroker.shared.pending.collectAsState()
     val running by vm.running.collectAsState()
     val status by vm.status.collectAsState()
     val plan by vm.plan.collectAsState()
@@ -646,12 +647,29 @@ fun AgentChatScreen(
                 ) { AccessChip() }
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding().onSizeChanged { bottomPx = it.height }) {
                     AnimatedVisibility(plan != null && running) { plan?.let { PlanCard(it) } }
-                    AnimatedVisibility(prompts.isNotEmpty()) {
-                        prompts.firstOrNull()?.let { prompt ->
-                            PromptCard(prompt, vm::answer, onEdit = {
+                    AnimatedVisibility(prompts.isNotEmpty() || sharedPrompt != null) {
+                        val activePrompt = prompts.firstOrNull()
+                        val shared = sharedPrompt
+                        if (activePrompt != null) {
+                            PromptCard(activePrompt, vm::answer, onEdit = {
                                 draft = "Change it: "
                                 runCatching { composerFocus.requestFocus() }
                             })
+                        } else if (shared != null) {
+                            PromptCard(
+                                UserBroker.Pending(shared.id, shared.question, shared.options),
+                                onAnswer = { id, ans ->
+                                    if (ans == null) {
+                                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.dismiss(id)
+                                    } else {
+                                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.answer(id, ans)
+                                    }
+                                },
+                                onEdit = {
+                                    draft = "Change it: "
+                                    runCatching { composerFocus.requestFocus() }
+                                },
+                            )
                         }
                     }
                     AnimatedVisibility(running) { StatusLine(status.orEmpty()) }

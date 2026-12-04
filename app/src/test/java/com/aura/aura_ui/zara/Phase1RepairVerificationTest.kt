@@ -307,5 +307,78 @@ class Phase1RepairVerificationTest {
             "Missing unified Gemini tools: ${requiredUnified - registeredNames}",
             registeredNames.containsAll(requiredUnified),
         )
+
+        // Default approvalMode allows direct owner-dictated sends without extra confirmation.
+        assertEquals(
+            com.aura.aura_ui.agentcore.ApprovalMode.HANDS_FREE,
+            com.aura.aura_ui.agentcore.AgentCore.get(app).approvalMode,
+        )
+
+        // SystemPrompt & WhatsApp skill prioritize zara_whatsapp_send end-to-end and reserve propose_action for AI-suggested replies.
+        val systemPrompt = com.aura.aura_ui.agentcore.SystemPrompt.build(profile = null, toolsetMenu = "")
+        assertTrue(systemPrompt.contains("zara_whatsapp_send"))
+        assertTrue(systemPrompt.contains("suggested_by_ai=true"))
+        val waSkill = app.assets.open("skills/whatsapp-message.md").bufferedReader().use { it.readText() }
+        assertTrue(waSkill.contains("zara_whatsapp_send"))
+
+        // Localized Tamil "அனுப்பு" WhatsApp Send button and SMS Send button are detected cleanly.
+        val waMatch = ZaraTamilCommandEngine.evaluateWhatsAppSendUi(
+            elements = listOf(
+                com.aura.aura_ui.accessibility.UIElementData(
+                    text = null,
+                    contentDescription = "அனுப்பு",
+                    bounds = com.aura.aura_ui.accessibility.BoundsData(950, 1800, 1060, 1910, 1005, 1855, 110, 110),
+                    className = "android.widget.ImageButton",
+                    isClickable = true,
+                    isScrollable = false,
+                    isEditable = false,
+                    isEnabled = true,
+                    isFocused = false,
+                    actions = listOf("click"),
+                    packageName = "com.whatsapp",
+                    viewId = null,
+                ),
+            ),
+            expectedRecipient = "Amma",
+            expectedPhoneDigits = "9876543210",
+            screenHeightPx = 2400,
+        )
+        assertNotNull(waMatch.sendButton)
+
+        val smsSend = ZaraTamilCommandEngine.evaluateSmsSendUi(
+            elements = listOf(
+                com.aura.aura_ui.accessibility.UIElementData(
+                    text = null,
+                    contentDescription = "Attach",
+                    bounds = com.aura.aura_ui.accessibility.BoundsData(40, 1800, 140, 1900, 90, 1850, 100, 100),
+                    className = "android.widget.ImageButton",
+                    isClickable = true,
+                    isScrollable = false,
+                    isEditable = false,
+                    isEnabled = true,
+                    isFocused = false,
+                    actions = listOf("click"),
+                    packageName = "com.google.android.apps.messaging",
+                    viewId = "com.google.android.apps.messaging:id/attach",
+                ),
+                com.aura.aura_ui.accessibility.UIElementData(
+                    text = "SMS",
+                    contentDescription = "Send SMS",
+                    bounds = com.aura.aura_ui.accessibility.BoundsData(940, 1800, 1060, 1900, 1000, 1850, 120, 100),
+                    className = "android.widget.ImageButton",
+                    isClickable = true,
+                    isScrollable = false,
+                    isEditable = false,
+                    isEnabled = true,
+                    isFocused = false,
+                    actions = listOf("click"),
+                    packageName = "com.google.android.apps.messaging",
+                    viewId = "com.google.android.apps.messaging:id/send_message_button_icon",
+                ),
+            ),
+            screenHeightPx = 2400,
+        )
+        assertNotNull(smsSend)
+        assertEquals("Send SMS", smsSend?.contentDescription)
     }
 }

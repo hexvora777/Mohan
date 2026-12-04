@@ -4,6 +4,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -87,5 +88,61 @@ class AskUserBrokerTest {
         kotlinx.coroutines.yield()
         broker.cancelAll()
         assertEquals(AskUserAnswer.Dismissed, job.await())
+    }
+
+    @Test fun `QuestionSpeechFormatter speaks one send confirmation question without enumerating button options`() {
+        val pending = PendingQuestion(
+            id = "q1",
+            question = "To Amma in WhatsApp:\n\n“I'll reach in 10 mins”\n\nSend it?",
+            options = listOf("Send", "Edit", "Cancel"),
+        )
+        val tamilSpeech = QuestionSpeechFormatter.format(pending, prefersTamil = true)
+        assertTrue(tamilSpeech, tamilSpeech.endsWith("இந்த மெசேஜை அனுப்பவா?"))
+        assertFalse(tamilSpeech, tamilSpeech.contains("Edit"))
+        assertFalse(tamilSpeech, tamilSpeech.contains("Cancel"))
+        assertFalse(tamilSpeech, tamilSpeech.contains("சொல்லுங்கள்"))
+
+        val englishSpeech = QuestionSpeechFormatter.format(pending, prefersTamil = false)
+        assertTrue(englishSpeech, englishSpeech.endsWith("Should I send this message?"))
+        assertFalse(englishSpeech, englishSpeech.contains("Edit"))
+        assertFalse(englishSpeech, englishSpeech.contains("Cancel"))
+        assertFalse(englishSpeech, englishSpeech.contains("You can say"))
+
+        val choice = PendingQuestion("q2", "Which Amma?", listOf("Amma Mobile", "Amma Home"))
+        val choiceSpeech = QuestionSpeechFormatter.format(choice, prefersTamil = false)
+        assertTrue(choiceSpeech, "Amma Mobile" in choiceSpeech && "Amma Home" in choiceSpeech)
+    }
+
+    @Test fun `pending action lifecycle tracks confirm, execute, verify, complete and blocks duplicate or expired confirms`() {
+        val record = broker.beginAction(
+            threadId = "t1",
+            actionType = "SEND_MESSAGE",
+            recipient = "Monisha sis",
+            targetApp = "WhatsApp",
+            messageContent = "Happy birthday",
+            selectedTool = "zara_whatsapp_send",
+            ttlMs = 10_000L,
+        )
+        assertEquals(PendingActionStatus.PENDING_CONFIRMATION, broker.actionState.value?.status)
+        assertNotNull(broker.markActionConfirmed(record.requestId))
+        assertEquals(PendingActionStatus.CONFIRMED, broker.actionState.value?.status)
+        // Duplicate confirm cannot re-fire already confirmed action
+        assertNull(broker.markActionConfirmed(record.requestId))
+        assertNotNull(broker.markActionExecuting(record.requestId))
+        assertEquals(PendingActionStatus.EXECUTING, broker.actionState.value?.status)
+        broker.markActionVerifying(record.requestId)
+        assertEquals(PendingActionStatus.VERIFYING, broker.actionState.value?.status)
+        broker.markActionCompleted("whatsapp_send_verified_ui", record.requestId)
+        assertEquals(PendingActionStatus.COMPLETED, broker.actionState.value?.status)
+        assertEquals("whatsapp_send_verified_ui", broker.actionState.value?.verificationResult)
+
+        // Expired and denied paths
+        val expired = broker.beginAction("t2", "SEND_MESSAGE", "Amma", "WhatsApp", "Hi", "zara_whatsapp_send", ttlMs = -1L)
+        assertNull(broker.markActionConfirmed(expired.requestId))
+        assertEquals(PendingActionStatus.EXPIRED, broker.actionState.value?.status)
+
+        val denied = broker.beginAction("t3", "SEND_MESSAGE", "Amma", "WhatsApp", "Hi", "zara_whatsapp_send", ttlMs = 10_000L)
+        broker.markActionDenied(denied.requestId)
+        assertEquals(PendingActionStatus.DENIED, broker.actionState.value?.status)
     }
 }

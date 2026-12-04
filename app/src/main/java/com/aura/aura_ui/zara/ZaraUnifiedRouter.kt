@@ -21,6 +21,10 @@ object ZaraUnifiedRouter {
         GEMINI_AGENT_GATEWAY,
         /** Pure conversational voice streaming directly over Gemini SSE (no tools/actions needed). */
         GEMINI_CONVERSATION_STREAM,
+        /** Offline predefined deterministic device/hardware/saved-note execution (no substitute LLM). */
+        OFFLINE_DETERMINISTIC_LOCAL,
+        /** Device is offline and request requires internet + Gemini reasoning. */
+        OFFLINE_REQUIRES_INTERNET,
         /** Gemini API key missing or Gemini unreachable: refuses offline/non-Gemini bypass cleanly. */
         GEMINI_UNAVAILABLE,
     }
@@ -59,6 +63,7 @@ object ZaraUnifiedRouter {
         tamilConfigured: Boolean,
         directCommandsEnabled: Boolean,
         hasBrainConfigured: Boolean,
+        isDeviceOnline: Boolean = true,
     ): RoutingDecision {
         val stripped = ZaraTamilCommandEngine.stripLeadingWakePhrase(rawInput).ifBlank { rawInput.trim() }
         val understanding = VoiceIntelligenceEngine.analyze(
@@ -79,6 +84,28 @@ object ZaraUnifiedRouter {
             contextSnapshot.pendingClarification != null ||
             REALTIME_OR_FACT_HINTS.any { lower.contains(it) } ||
             VoiceIntelligenceEngine.containsMediaPronoun(stripped)
+
+        if (!isDeviceOnline) {
+            return if (VoiceTaskExecutor.canExecuteOffline(stripped, understanding)) {
+                RoutingDecision(
+                    originalInput = rawInput,
+                    normalizedCommand = stripped,
+                    understanding = understanding,
+                    lane = RouteLane.OFFLINE_DETERMINISTIC_LOCAL,
+                    reason = "offline_deterministic_local",
+                    requiresToolsOrReasoning = false,
+                )
+            } else {
+                RoutingDecision(
+                    originalInput = rawInput,
+                    normalizedCommand = stripped,
+                    understanding = understanding,
+                    lane = RouteLane.OFFLINE_REQUIRES_INTERNET,
+                    reason = "offline_internet_required",
+                    requiresToolsOrReasoning = true,
+                )
+            }
+        }
 
         if (!hasBrainConfigured) {
             return RoutingDecision(
@@ -186,6 +213,7 @@ object ZaraUnifiedRouter {
             tamilConfigured = ZaraConfigStore.prefersTamil(context),
             directCommandsEnabled = ZaraConfigStore.isDirectCommandsEnabled(context),
             hasBrainConfigured = BrainChat.isConfigured(context),
+            isDeviceOnline = AudioTranscriber.hasNetwork(context),
         ),
         onBeforeCall: (() -> Unit)? = null,
         onStreamSentence: (suspend (chunk: String, isFirst: Boolean, fullSoFar: String) -> Unit)? = null,
@@ -210,6 +238,15 @@ object ZaraUnifiedRouter {
         }
 
         return when (decision.lane) {
+            RouteLane.OFFLINE_DETERMINISTIC_LOCAL,
+            RouteLane.OFFLINE_REQUIRES_INTERNET,
+            -> VoiceTaskExecutor.executeOfflineDeterministic(
+                context = context,
+                rawText = safeInput,
+                understanding = decision.understanding,
+                tamil = tamil,
+            )
+
             RouteLane.GEMINI_UNAVAILABLE -> {
                 val msg = BrainChat.userFacingFailureMessage(BrainChat.FailureKind.NOT_CONFIGURED, tamil)
                 VoiceTaskExecutor.ExecutionOutcome(

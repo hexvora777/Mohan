@@ -320,7 +320,62 @@ class UserBroker(
     companion object {
         const val ALLOW = "Allow"
         const val DENY = "Deny"
-        internal val YES = Regex("(?i)(allow|yes|yeah|yep|ok|okay|sure|confirm|go ahead|do it|send it|looks good)[.! ]*")
+        private val NEGATIVE_PREFIX = Regex(
+            "(?i)(?:^|\\s)(no|not|don'?t|never|cancel|deny|stop|skip|abort|decline|reject|illa|illai|illanga|vendam|venda|இல்ல|இல்லை|வேண்டாம்|நிறுத்து)(?:\\s|$)",
+        )
+        private val EDIT_TOKENS = setOf(
+            "edit", "change", "changes", "modify", "revise", "reword", "replace",
+            "maathu", "maathunga", "vera", "மாத்து", "மாத்துங்க", "வேறு",
+        )
+        private val DECLINE_TOKENS = setOf(
+            "cancel", "deny", "no", "nope", "not", "never", "don't", "dont",
+            "stop", "skip", "abort", "decline", "reject",
+            "illa", "illai", "illanga", "vendam", "venda", "anuppadha", "anuppadhe", "venam",
+            "இல்ல", "இல்லை", "இல்லங்க", "வேண்டாம்", "வேணாம்", "நிறுத்து", "ரத்து", "அனுப்பாத",
+        )
+        private val APPROVAL_PHRASES = setOf(
+            "allow", "approve", "approved", "send", "send it", "send now",
+            "yes", "yeah", "yep", "ok", "okay", "sure", "confirm",
+            "go ahead", "do it", "proceed", "looks good", "fine",
+            "anuppu", "anuppunga", "anuppidunga", "seri", "sari", "seringa", "aama", "aamam", "aamanga", "pannu", "pannunga", "podu",
+            "அனுப்பு", "அனுப்புங்க", "சரி", "சரிங்க", "ஆமா", "ஆமாம்", "ஆமாங்க", "ஆம்", "பண்ணு", "பண்ணுங்க",
+        )
+        private val FILLER_TOKENS = setOf("please", "pls", "zara", "ai", "now", "ippo", "da", "pa", "ma", "it")
+
+        internal val YES = Regex(
+            "(?i)(allow|approve|approved|send|send it|send now|yes|yeah|yep|ok|okay|sure|confirm|go ahead|do it|proceed|looks good|fine|anuppu|anuppunga|anuppidunga|seri|sari|seringa|aama|aamam|aamanga|pannu|pannunga|podu|அனுப்பு|அனுப்புங்க|சரி|சரிங்க|ஆமா|ஆமாம்|ஆமாங்க|ஆம்|பண்ணு|பண்ணுங்க)(?:\\s+(?:please|zara|now|ippo|pannu|pannunga))*[.!?, ]*",
+        )
+
+        fun isApproval(text: String?): Boolean {
+            val cleaned = cleanAnswer(text) ?: return false
+            if (isDecline(cleaned) || isEdit(cleaned) || NEGATIVE_PREFIX.containsMatchIn(cleaned)) return false
+            if (cleaned in APPROVAL_PHRASES || YES.matches(cleaned)) return true
+            val words = cleaned.split(' ').filter { it.isNotEmpty() && it !in FILLER_TOKENS }
+            return words.isNotEmpty() && words.joinToString(" ") in APPROVAL_PHRASES
+        }
+
+        fun isDecline(text: String?): Boolean {
+            val cleaned = cleanAnswer(text) ?: return false
+            if (cleaned in DECLINE_TOKENS || cleaned.startsWith("don't ") || cleaned.startsWith("dont ") || cleaned.startsWith("do not ")) {
+                return true
+            }
+            val words = cleaned.split(' ').filter { it.isNotEmpty() }
+            return words.size <= 4 && words.any { it in DECLINE_TOKENS }
+        }
+
+        fun isEdit(text: String?): Boolean {
+            val cleaned = cleanAnswer(text) ?: return false
+            if (isDecline(cleaned)) return false
+            val words = cleaned.split(' ').filter { it.isNotEmpty() }
+            return words.isNotEmpty() && words.first() in EDIT_TOKENS
+        }
+
+        private fun cleanAnswer(text: String?): String? = text
+            ?.lowercase()
+            ?.replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s']+"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
     }
 }
 
@@ -666,6 +721,11 @@ class ToolHub(
                 optionalParameters = listOf(
                     ToolParameterDescriptor("subject", "For an email: the exact subject.", ToolParameterType.String),
                     ToolParameterDescriptor("summary", "One line, optional.", ToolParameterType.String),
+                    ToolParameterDescriptor(
+                        "suggested_by_ai",
+                        "Set true when ZARA suggested, drafted, or composed the reply rather than the user dictating the exact text.",
+                        ToolParameterType.Boolean,
+                    ),
                 ),
             ),
             risk = ToolRisk.READ,
@@ -678,6 +738,7 @@ class ToolHub(
         val to = args["to"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
         val message = args["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val subject = args["subject"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val suggestedByAi = args["suggested_by_ai"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
         if (app.isEmpty() || to.isEmpty() || message.isBlank()) {
             return@NativeTool SourceResult("Give app, to and the exact message.", isError = true)
         }
@@ -690,32 +751,65 @@ class ToolHub(
         if (SecretPatterns.containsSecret(message) || subject?.let(SecretPatterns::containsSecret) == true) {
             return@NativeTool SourceResult("policy_blocked: the message contains a password, key, card number or code.", isError = true)
         }
-        val approved = "Approved. Send exactly this text to $to in $app; the steps that match it will not ask again."
+        val approved = "Approved. Send this exact text to $to in $app; the steps that match it will not ask again."
         val expires = System.currentTimeMillis() + GRANT_MS
-        if (s.mode == ApprovalMode.HANDS_FREE && !turn.taint.tainted) {
+        if (!suggestedByAi && s.mode == ApprovalMode.HANDS_FREE && !turn.taint.tainted) {
             grant(turn.threadId, Grant(app, to, message, expires, subject = subject))
             return@NativeTool SourceResult(approved)
         }
-        val options = listOfNotNull(SEND, SEND_IN_CHAT.takeIf { !turn.taint.tainted }, CANCEL)
+        val options = listOf(SEND, EDIT, CANCEL)
         val card = "To $to in $app:\n\n" + subject?.let { "Subject: $it\n" }.orEmpty() + "\u201C$message\u201D\n\nSend it?"
+        val actionRecord = com.aura.aura_ui.agent.hitl.AskUserBroker.shared.beginAction(
+            threadId = turn.threadId,
+            actionType = "SEND_MESSAGE",
+            recipient = to,
+            targetApp = app,
+            messageContent = message,
+            selectedTool = SafetyGate.PROPOSE_ACTION,
+        )
         journal?.ask(turn.runId, card)
         val answer = broker.ask(turn, card, options)?.trim()
-        journal?.note(turn.runId, "You answered the send card: ${answer ?: "no answer"}", ok = answer != null && answer != CANCEL)
+        val declined = answer == null || UserBroker.isDecline(answer)
+        journal?.note(turn.runId, "You answered the send card: ${answer ?: "no answer"}", ok = !declined)
         when {
-            answer == null -> SourceResult("The user did not answer. Do not send.", isError = true)
-            answer == CANCEL || answer.equals(UserBroker.DENY, true) -> SourceResult(SafetyGate.DECLINED, isError = true)
-            answer == SEND_IN_CHAT -> {
-                grant(turn.threadId, Grant(app, to, message, expires, subject = subject), Grant(app, to, null, Long.MAX_VALUE))
-                SourceResult("$approved The user will not be asked again in this chat for messages to $to in $app.")
+            answer == null -> {
+                com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionFailed("timeout_or_no_answer", cancelled = true, requestId = actionRecord.requestId)
+                SourceResult("The user did not answer. Do not send.", isError = true)
             }
-            answer == SEND || UserBroker.YES.matches(answer) -> {
+            UserBroker.isDecline(answer) -> {
+                com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionDenied(actionRecord.requestId)
+                SourceResult(SafetyGate.DECLINED, isError = true)
+            }
+            UserBroker.isApproval(answer) -> {
+                com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionConfirmed(actionRecord.requestId)
                 grant(turn.threadId, Grant(app, to, message, expires, subject = subject))
                 SourceResult(approved)
             }
-            else -> SourceResult(
-                "The user typed this instead of approving: \u201C$answer\u201D. Nothing was sent. If it is new wording for the " +
-                    "message, call propose_action again with that text. If it is a question or a different request, answer it first.",
-            )
+            UserBroker.isEdit(answer) -> {
+                val revised = broker.ask(turn, "What message would you like to send instead?", emptyList())?.trim()
+                when {
+                    revised == null || UserBroker.isDecline(revised) -> {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionDenied(actionRecord.requestId)
+                        SourceResult(SafetyGate.DECLINED, isError = true)
+                    }
+                    SecretPatterns.containsSecret(revised) -> {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionFailed("secret_blocked", requestId = actionRecord.requestId)
+                        SourceResult("policy_blocked: the message contains a password, key, card number or code.", isError = true)
+                    }
+                    else -> {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionConfirmed(actionRecord.requestId)
+                        grant(turn.threadId, Grant(app, to, revised, expires, subject = subject))
+                        SourceResult("The user edited the message to: \u201C$revised\u201D. Send this exact edited text to $to in $app now.")
+                    }
+                }
+            }
+            else -> {
+                com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionFailed("user_alternative_text", requestId = actionRecord.requestId)
+                SourceResult(
+                    "The user typed this instead of approving: \u201C$answer\u201D. Nothing was sent. If it is new wording for the " +
+                        "message, call propose_action again with that text. If it is a question or a different request, answer it first.",
+                )
+            }
         }
     }
 
@@ -803,15 +897,21 @@ class ToolHub(
                 turn.handedOff = true
                 return ToolOutcome("Handing this task to the overlay.")
             }
-            val label = if (spec.risk == ToolRisk.ACT) targetLabel(spec.name, args) else null
+            val directApp = DIRECT_SEND_APPS[spec.name]
+            val label = when {
+                directApp != null -> "Send"
+                spec.risk == ToolRisk.ACT -> targetLabel(spec.name, args)
+                else -> null
+            }
             val traceLabel = label ?: (args["som_id"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.let(elementLabel)
             val argsText = args.toString()
             val request = ToolCallRequest(
                 spec.name, spec.riskFor?.invoke(args) ?: spec.risk, spec.origin, argsText, sendOut(spec.egress, argsText, turn.request, turn.contactNumbers.toSet(), appFor), label,
-                appLabel = if ((label != null && CommitLabels.isCommit(label)) || (spec.risk != ToolRisk.READ && settings().deniedApps.isNotEmpty())) {
-                    runCatching { appLabel() }.getOrNull()
-                } else {
-                    null
+                appLabel = when {
+                    directApp != null -> directApp
+                    (label != null && CommitLabels.isCommit(label)) || (spec.risk != ToolRisk.READ && settings().deniedApps.isNotEmpty()) ->
+                        runCatching { appLabel() }.getOrNull()
+                    else -> null
                 },
                 screenTitle = if (label != null && CommitLabels.isCommit(label)) turn.screens.latestCaption() else null,
                 typed = turn.lastTyped,
@@ -827,6 +927,22 @@ class ToolHub(
             val verdict = SafetyGate.evaluate(request, turn.mode, turn.taint, settings())
             val chatKey = (verdict as? Verdict.Ask)?.takeIf { !it.unlocksEgress }?.let { SafetyGate.chatKey(request, turn.taint) }
             if (verdict !is Verdict.Allow) journal?.note(turn.runId, gateTitle(verdict), gateDetail(request, verdict, turn.taint.origins), ok = verdict !is Verdict.Deny)
+            suspend fun trackedDispatch(): ToolOutcome {
+                val track = directApp != null || SafetyGate.effectiveRisk(request) == ToolRisk.COMMIT
+                if (track) {
+                    com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionExecuting()
+                    com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionVerifying()
+                }
+                val result = dispatch(args)
+                if (track) {
+                    if (result.isError) {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionFailed(result.text.take(120))
+                    } else {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionCompleted(result.text.take(120))
+                    }
+                }
+                return result
+            }
             val outcome = when (verdict) {
                 is Verdict.Deny -> ToolOutcome(verdict.modelMessage, isError = true)
                 is Verdict.Ask -> SafetyGate.covered(
@@ -837,22 +953,30 @@ class ToolHub(
                     grants.computeIfPresent(turn.threadId) { _, list -> SafetyGate.used(list, used, request) }
                     // The box now holds the link's text; anything typed after must match it again.
                     if (SafetyGate.effectiveRisk(request) != ToolRisk.COMMIT) turn.lastTyped = null
-                    dispatch(args)
+                    trackedDispatch()
                 } ?: chatKey?.takeIf { it in chatAllowed[turn.threadId].orEmpty() }?.let {
                     journal?.note(turn.runId, "Allowed earlier in this chat: ${spec.name}", ok = true)
-                    dispatch(args)
+                    trackedDispatch()
                 } ?: run {
                     // The card: the gate's title ("Send in WhatsApp?"), then the model's own line
                     // saying who it goes to and what, which the system prompt tells it to write.
                     val said = turn.saying.takeIf { it.isNotBlank() && !verdict.unlocksEgress }
                         ?.let { "\n\n" + SecretPatterns.redact(it).take(MAX_SAID_IN_QUESTION) }.orEmpty()
                     val card = verdict.question + said
+                    val gateAction = com.aura.aura_ui.agent.hitl.AskUserBroker.shared.beginAction(
+                        threadId = turn.threadId,
+                        actionType = spec.name.uppercase(),
+                        recipient = args["recipient"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        targetApp = request.appLabel ?: "Phone",
+                        messageContent = args["message"]?.jsonPrimitive?.contentOrNull ?: card,
+                        selectedTool = spec.name,
+                    )
                     journal?.ask(turn.runId, card)
                     val options = listOfNotNull(UserBroker.ALLOW, ALLOW_IN_CHAT.takeIf { chatKey != null }, UserBroker.DENY)
                     // Null is silence (timeout, cancel), not a no: the model must not take it as a decline.
                     val answer = broker.ask(turn, card, options)?.trim()
                     if (answer == ALLOW_IN_CHAT && chatKey != null) chatAllowed.merge(turn.threadId, setOf(chatKey)) { a, b -> a + b }
-                    val allowed = answer == ALLOW_IN_CHAT || answer?.let(UserBroker.YES::matches) == true
+                    val allowed = answer == ALLOW_IN_CHAT || UserBroker.isApproval(answer)
                     val note = when {
                         allowed -> "You allowed ${spec.name}"
                         answer == null -> "You did not answer within 2 minutes"
@@ -860,13 +984,15 @@ class ToolHub(
                     }
                     journal?.note(turn.runId, note, ok = allowed)
                     if (!allowed) {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionDenied(gateAction.requestId)
                         ToolOutcome(if (answer == null) SafetyGate.NO_ANSWER else SafetyGate.DECLINED, isError = true)
                     } else {
+                        com.aura.aura_ui.agent.hitl.AskUserBroker.shared.markActionConfirmed(gateAction.requestId)
                         if (verdict.unlocksEgress) turn.taint.allowEgress()
-                        dispatch(args)
+                        trackedDispatch()
                     }
                 }
-                Verdict.Allow -> dispatch(args)
+                Verdict.Allow -> trackedDispatch()
             }
             if (!outcome.isError) {
                 if (SafetyGate.effectiveRisk(request) != ToolRisk.READ) turn.changed = true
@@ -1072,10 +1198,14 @@ class ToolHub(
         internal val PHONE_IN_TEXT = Regex("\\+?\\d[\\d\\s-]{8,}\\d")
         private const val GRANT_MS = 10 * 60_000L
         private const val SEND = "Send"
-        private const val SEND_IN_CHAT = "Send, don't ask again in this chat"
+        private const val EDIT = "Edit"
         private const val CANCEL = "Cancel"
         private const val ALLOW_IN_CHAT = "Allow in this chat"
-        private const val PROPOSE_DESCRIPTION = """Ask the user to approve a message or email before it goes out, by screen or connected service. Call once, when app, recipient and final text are settled. app: e.g. "WhatsApp", "Gmail". to: the exact address or number you will send to; the name only if you have neither. message: the exact final text. subject: an email's exact subject. Result: approved, cancelled, or edited with the user's new text. The send must then carry exactly the approved recipient, subject and text, with no cc or bcc, or the user is asked again."""
+        private val DIRECT_SEND_APPS = mapOf(
+            "zara_whatsapp_send" to "WhatsApp",
+            "zara_sms" to "Messages",
+        )
+        private const val PROPOSE_DESCRIPTION = """Show the 3-option confirmation card (Send / Edit / Cancel) before sending a ZARA-suggested or drafted message/email, or when confirmation is required. app: e.g. "WhatsApp", "Gmail". to: exact address or number when available, else name. message: exact final text. subject: email subject if applicable. suggested_by_ai: true if ZARA suggested/drafted this reply. Do NOT call when the user already explicitly dictated the exact send unless policy/taint asks."""
         private val RECIPIENT_NAMES = setOf("phone", "to")
 
         /** Schemes whose first path part is a phone number by definition. */

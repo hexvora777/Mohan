@@ -1,26 +1,16 @@
 ---
 name: Send WhatsApp Message
-description: Send a WhatsApp message to a contact — deterministic wa.me route first, UI fallback second
+description: Send a WhatsApp message end-to-end — direct zara_whatsapp_send auto-tap first, Accessibility UI Send fallback second
 whenToUse: when the user asks to WhatsApp, message, or text someone on WhatsApp
 ---
-1. The user gave a NAME? Call resolve_contact first to get the phone number.
-   - status "auto": use its phone_number directly.
-   - status "disambiguate": ask_user which contact — never guess between people.
-   - status "none" or "permission_denied": fall back to the UI route (step 3), searching
-     the name inside WhatsApp instead.
+1. DIRECT AUTO-SEND (preferred): Call `zara_whatsapp_send(recipient, message)` directly.
+   - It resolves contacts cleanly, opens the verified chat, taps Send via Accessibility, and confirms delivery automatically.
+   - If the user dictated what to send ("send X to Amma on WhatsApp"), call `zara_whatsapp_send` directly — do NOT open a pre-filled draft and tell the user to tap Send.
+   - If YOU suggested/composed a reply ("what should I reply?"), call `propose_action(app="WhatsApp", to=<recipient>, message=<reply>, suggested_by_ai=true)` first so the user gets the `Send / Edit / Cancel` card, and immediately call `zara_whatsapp_send` once approved.
 
-2. DETERMINISTIC ROUTE (preferred when you have a number): open_deeplink with
-   `https://wa.me/<number>?text=<message>` (number in international digits, no + or
-   spaces; message URL-encoded). This lands directly in the right chat with the message
-   pre-filled — verify via the observation, then tap the Send button. One perceive, one tap.
+2. VERIFICATION & FALLBACK: If `zara_whatsapp_send` returns `status=PREFILLED` because the Send button needed a UI retry (and Accessibility is active), call `read_screen` and tap the Send button directly yourself instead of leaving it pre-filled for the user. If Accessibility is disabled or multiple contacts matched, handle disambiguation cleanly.
 
-3. UI FALLBACK (no number, or deep link failed): launch_app WhatsApp → tap the search
-   icon → type_text the contact/group name → tap the matching result from the list
-   (like email recipients, you must TAP the result — typing alone selects nothing) →
-   tap the message field → type_text the message → tap Send.
+3. UI FALLBACK (only when no phone number is found in contacts):
+   Open WhatsApp, search the contact/group name, tap the matching chat result, type the message, and tap Send.
 
-4. Verify the message actually left: the sent bubble appears in the chat with a clock
-   or tick status. If the bubble is missing, the send did not happen — do not claim it did.
-
-5. Sending to the WRONG person is the worst failure mode here. If the chat title shown
-   on screen does not match the person the user named, stop and ask_user before sending.
+4. Sending to the WRONG person is the worst failure mode here. If the chat title shown on screen does not match the person the user named, stop and ask_user before sending.

@@ -1738,7 +1738,7 @@ object VoiceTaskExecutor {
         )
     }
 
-    private fun dispatchSmsPreFill(
+    private suspend fun dispatchSmsPreFill(
         context: Context,
         recipient: String,
         body: String,
@@ -1811,28 +1811,23 @@ object VoiceTaskExecutor {
                 ),
             )
         }
-        val res = AppSystemIntentBridge(context).dispatch(SystemIntentSpec.ComposeSms(number, body))
-        val reply = if (res.success) {
-            if (tamil) "$recipient-க்கு SMS message pre-fill பண்ணி open பண்ணிட்டேன். Send tap பண்ணுங்க." else "Opened SMS composer pre-filled for $recipient. Tap Send to confirm."
-        } else {
-            res.error ?: if (tamil) "SMS app open பண்ண முடியல." else "Could not open SMS composer."
-        }
+        val res = ZaraTamilCommandEngine.sendSmsVerified(context, recipient, body, tamil)
         return SingleStepResult(
-            reply = reply,
+            reply = res.replyText,
             toolArg = "sms(recipient=$recipient,message=<${body.length}c>)",
-            toolResult = reply,
-            error = if (res.success) null else "sms_launch_failed",
-            recordedContactName = recipient,
-            recordedOpenedApp = if (res.success) "Messages" else null,
+            toolResult = res.verificationEvidence.ifBlank { res.replyText },
+            error = res.errorCode,
+            recordedContactName = res.resolvedRecipient ?: recipient,
+            recordedOpenedApp = res.openedApp,
             stepReport = VerifiedStepResult(
                 actionId = "SMS_MESSAGE",
                 requestedOperation = "sms($recipient)",
                 selectedTool = "zara_sms",
-                status = if (res.success) ExecutionStatus.PREFILLED else ExecutionStatus.FAILED,
-                actualResult = reply,
-                verificationStatus = if (res.success) "sms_composer_prefilled_user_send_required" else "sms_launch_failed",
-                errorDetails = if (res.success) null else "sms_launch_failed",
-                userInteractionRequired = res.success,
+                status = res.status,
+                actualResult = res.replyText,
+                verificationStatus = res.verificationEvidence.ifBlank { res.status.name.lowercase(Locale.ROOT) },
+                errorDetails = res.errorCode,
+                userInteractionRequired = res.status == ExecutionStatus.PREFILLED || res.status == ExecutionStatus.WAITING_FOR_USER,
             ),
         )
     }
@@ -1953,4 +1948,147 @@ object VoiceTaskExecutor {
         val b = BrainChat.resolve(context)
         if (b != null) "${b.endpoint.id}/${b.modelId}" else "no_brain_configured"
     }.getOrDefault("unknown")
+
+    private val OFFLINE_SUPPORTED_INTENTS = setOf(
+        ZaraIntent.FLASHLIGHT_CONTROL,
+        ZaraIntent.VOLUME_CONTROL,
+        ZaraIntent.DEVICE_STATUS,
+        ZaraIntent.WIFI_CONTROL,
+        ZaraIntent.BLUETOOTH_CONTROL,
+        ZaraIntent.OPEN_APPLICATION,
+        ZaraIntent.DEVICE_SETTINGS,
+        ZaraIntent.MEDIA_CONTROL,
+        ZaraIntent.MUSIC_PLAYBACK,
+        ZaraIntent.SHOW_ALARMS,
+        ZaraIntent.SET_ALARM,
+        ZaraIntent.SET_TIMER,
+        ZaraIntent.PHONE_CALL,
+        ZaraIntent.SMS_MESSAGE,
+        ZaraIntent.TIME_DATE,
+        ZaraIntent.GREETING_THANKS,
+        ZaraIntent.CREATOR_IDENTITY,
+    )
+
+    internal fun isOfflineNoteCommand(rawText: String): Boolean {
+        val lower = rawText.lowercase(Locale.ROOT)
+        return listOf("note", "notes", "குறிப்பு").any { lower.contains(it) } &&
+            listOf("save", "add", "remember", "find", "search", "get", "read", "show", "list", "eduthu", "kudu", "edutha", "எடு", "சேமி")
+                .any { lower.contains(it) }
+    }
+
+    internal fun canExecuteOffline(rawText: String, understanding: VoiceUnderstanding): Boolean {
+        if (isOfflineNoteCommand(rawText)) return true
+        val tasks = understanding.subTasks
+        if (tasks.isEmpty()) return false
+        return tasks.all { it.intent in OFFLINE_SUPPORTED_INTENTS }
+    }
+
+    /**
+     * Executes strictly deterministic local hardware, device-state, alarm, SMS, or saved-note actions
+     * when offline (Feature 07). Never uses a substitute LLM or claims Gemini answered online.
+     */
+    suspend fun executeOfflineDeterministic(
+        context: Context,
+        rawText: String,
+        understanding: VoiceUnderstanding,
+        tamil: Boolean,
+    ): ExecutionOutcome {
+        if (isOfflineNoteCommand(rawText)) {
+            return handleOfflineNote(context, rawText, tamil)
+        }
+        if (!canExecuteOffline(rawText, understanding)) {
+            return ExecutionOutcome(
+                handled = true,
+                replyText = if (tamil) {
+                    "இப்போ internet connection இல்லாததால இந்த online தகவலை Gemini மூலம் பார்க்க முடியல. Torch, volume, alarm, apps, saved notes போன்ற offline commands மட்டும் இப்போ வேலை செய்யும்."
+                } else {
+                    "You're offline right now, so I need internet access for Gemini to answer that. Local commands like flashlight, volume, alarms, media controls, opening apps, and saved notes still work offline."
+                },
+                summaryTitle = "Offline",
+                providerModel = "offline_requires_internet",
+                responseStatus = "offline_requires_internet",
+                errors = listOf("offline_requires_internet"),
+                aiInputSummary = rawText.take(140),
+                executionStatus = ExecutionStatus.FAILED,
+            )
+        }
+        val res = execute(context, understanding, isActiveConversation = false, source = "offline")
+        if (res.shouldDelegateToAgentCore || !res.handled) {
+            return ExecutionOutcome(
+                handled = true,
+                replyText = if (tamil) {
+                    "Internet connection இல்லாததால இந்த செயலை இப்போ இயக்க முடியல."
+                } else {
+                    "You're offline right now, so that multi-step action needs internet connectivity."
+                },
+                summaryTitle = "Offline",
+                providerModel = "offline_requires_internet",
+                responseStatus = "offline_requires_internet",
+                errors = listOf("offline_requires_internet"),
+                aiInputSummary = rawText.take(140),
+                executionStatus = ExecutionStatus.FAILED,
+            )
+        }
+        return res.copy(
+            providerModel = "offline_deterministic_local",
+            responseStatus = if (res.errors.isEmpty()) "offline_ok" else res.responseStatus,
+        )
+    }
+
+    private fun handleOfflineNote(context: Context, rawText: String, tamil: Boolean): ExecutionOutcome {
+        val store = ZaraKnowledgeStore.get(context)
+        val lower = rawText.lowercase(Locale.ROOT)
+        val isSave = listOf("save", "store", "add", "remember", "சேமி").any { lower.contains(it) } &&
+            !listOf("eduthu", "kudu", "find", "search", "show", "read", "எடு").any { lower.contains(it) }
+        return if (isSave) {
+            val cleanContent = rawText
+                .replace(Regex("(?i)\\b(indha|intha|this|information|info|note[- ]?la|notes[- ]?la|save|pannu|panna|please|zara)\\b"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .ifBlank { rawText.trim() }
+            when (val outcome = store.saveNote(title = cleanContent.take(40), content = cleanContent, category = "offline")) {
+                is ZaraKnowledgeStore.SaveOutcome.Created,
+                is ZaraKnowledgeStore.SaveOutcome.Updated,
+                -> ExecutionOutcome(
+                    handled = true,
+                    replyText = if (tamil) "சரி, இதை உங்கள் offline notes-ல save பண்ணிட்டேன்." else "Saved that to your offline notes.",
+                    summaryTitle = "Offline Note",
+                    providerModel = "offline_deterministic_local",
+                    executionStatus = ExecutionStatus.VERIFIED,
+                )
+                is ZaraKnowledgeStore.SaveOutcome.Duplicate -> ExecutionOutcome(
+                    handled = true,
+                    replyText = if (tamil) "இந்த தகவல் ஏற்கனவே saved notes-ல இருக்கு." else "That note is already saved.",
+                    summaryTitle = "Offline Note",
+                    providerModel = "offline_deterministic_local",
+                    executionStatus = ExecutionStatus.VERIFIED,
+                )
+                is ZaraKnowledgeStore.SaveOutcome.Rejected -> ExecutionOutcome(
+                    handled = true,
+                    replyText = outcome.reason,
+                    summaryTitle = "Note Blocked",
+                    providerModel = "offline_deterministic_local",
+                    executionStatus = ExecutionStatus.FAILED,
+                )
+            }
+        } else {
+            val cleanedQuery = rawText
+                .replace(Regex("(?i)\\b(zara|naan|save|panna|notes?|eduthu|kudu|find|search|show|get|read|my|indha)\\b"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val hits = store.search(cleanedQuery, limit = 3)
+            val reply = if (hits.isEmpty()) {
+                if (tamil) "'$cleanedQuery' தொடர்பான saved notes எதுவும் கிடைக்கல." else "I didn't find any saved notes matching '$cleanedQuery'."
+            } else {
+                hits.joinToString("\n\n") { h -> "${h.title} (${h.category}): ${h.content.take(240)}" }
+            }
+            ExecutionOutcome(
+                handled = true,
+                replyText = reply,
+                summaryTitle = "Offline Notes",
+                providerModel = "offline_deterministic_local",
+                executionStatus = if (hits.isEmpty()) ExecutionStatus.FAILED else ExecutionStatus.VERIFIED,
+            )
+        }
+    }
 }

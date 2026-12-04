@@ -63,8 +63,25 @@ class AttachmentReader(private val app: Context) {
     /** [WINDOW] characters of the attachment's text from [offset], or null when it has no text AURA can read. */
     suspend fun text(file: Attachment, offset: Int = 0): DocChunk? = withContext(Dispatchers.IO) {
         val start = offset.coerceAtLeast(0)
-        if (file.mimeType == PDF) return@withContext pdf(file, start)
-        val whole = texts.get(file.uri) ?: readWhole(file)?.also { texts.put(file.uri, it) } ?: return@withContext null
+        if (file.mimeType == PDF) {
+            return@withContext pdf(file, start)?.also { chunk ->
+                if (start == 0 && chunk.text.isNotBlank()) {
+                    runCatching {
+                        com.aura.aura_ui.zara.ZaraKnowledgeStore.get(app)
+                            .indexDocument(file.displayName, chunk.text, file.uri)
+                    }
+                }
+            }
+        }
+        val whole = texts.get(file.uri) ?: readWhole(file)?.also {
+            texts.put(file.uri, it)
+            if (it.isNotBlank()) {
+                runCatching {
+                    com.aura.aura_ui.zara.ZaraKnowledgeStore.get(app)
+                        .indexDocument(file.displayName, it, file.uri)
+                }
+            }
+        } ?: return@withContext null
         DocChunk(whole.drop(start).take(WINDOW), start.coerceAtMost(whole.length), whole.length)
     }
 

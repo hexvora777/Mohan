@@ -2093,6 +2093,70 @@ class AuraAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Directly find and trigger `ACTION_CLICK` (climbing to nearest clickable ancestor via
+     * [SemanticClicker]) on an enabled, visible action button in [targetPackages].
+     */
+    fun clickActionButton(
+        targetPackages: Set<String>,
+        viewIdSuffixes: List<String>,
+        labels: List<String>,
+        excludedTerms: List<String> = listOf("voice message", "record", "attach", "camera"),
+    ): Boolean {
+        val ownPkg = packageName
+        val roots = buildList {
+            val allWindows = runCatching { windows }.getOrNull().orEmpty()
+                .filter { it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                .sortedByDescending { it.layer }
+            allWindows.forEach { w ->
+                runCatching { w.root }.getOrNull()?.let { root ->
+                    val pkg = root.packageName?.toString()
+                    if (pkg != ownPkg && (targetPackages.isEmpty() || pkg in targetPackages)) add(root)
+                }
+            }
+            if (isEmpty()) {
+                runCatching { rootInActiveWindow }.getOrNull()?.let { root ->
+                    val pkg = root.packageName?.toString()
+                    if (pkg != ownPkg && (targetPackages.isEmpty() || pkg in targetPackages)) add(root)
+                }
+            }
+        }
+        if (roots.isEmpty()) return false
+
+        val normalizedLabels = labels.map { it.trim().lowercase() }.toSet()
+        val normalizedExcluded = excludedTerms.map { it.trim().lowercase() }
+
+        fun matches(node: AccessibilityNodeInfo): Boolean {
+            if (!node.isEnabled || !node.isVisibleToUser) return false
+            val vid = node.viewIdResourceName?.lowercase().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+            if (normalizedExcluded.any { ex -> desc.contains(ex) || txt.contains(ex) }) return false
+            val idMatch = viewIdSuffixes.any { suffix ->
+                val s = suffix.lowercase()
+                vid.endsWith(s) || vid.contains(s)
+            }
+            val labelMatch = (desc.isNotEmpty() && desc in normalizedLabels) || (txt.isNotEmpty() && txt in normalizedLabels)
+            return idMatch || labelMatch
+        }
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int = 0): AccessibilityNodeInfo? {
+            if (depth > 30) return null
+            if (matches(node)) return node
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child, depth + 1)?.let { return it }
+            }
+            return null
+        }
+
+        val target = roots.firstNotNullOfOrNull { walk(it) } ?: return false
+        ControlLockStore.shared.noteDispatch(SelfActionWindow.ActionKind.TAP)
+        val clicked = SemanticClicker.click(target)
+        if (clicked) ControlLockStore.shared.noteDispatch(SelfActionWindow.ActionKind.TAP)
+        return clicked
+    }
+
     private fun cleanup() {
         gestureInjector.cancelAll()
         // Always restore keyboard show-mode before tearing down — dismissKeyboard()

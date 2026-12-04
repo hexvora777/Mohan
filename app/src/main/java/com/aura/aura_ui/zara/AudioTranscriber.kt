@@ -124,7 +124,7 @@ object AudioTranscriber {
         return rms >= MIN_SPEECH_RMS
     }
 
-    private fun hasNetwork(context: Context): Boolean = runCatching {
+    internal fun hasNetwork(context: Context): Boolean = runCatching {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false

@@ -98,11 +98,199 @@ class AskUserBroker {
 
     /** Run teardown: resolve anything still waiting so the agent never hangs. */
     fun cancelAll() {
-        synchronized(this) { deferred?.complete(AskUserAnswer.Dismissed) }
+        synchronized(this) {
+            deferred?.complete(AskUserAnswer.Dismissed)
+            _actionState.value = _actionState.value?.let {
+                if (it.status == PendingActionStatus.PENDING_CONFIRMATION) {
+                    it.copy(status = PendingActionStatus.CANCELLED)
+                } else {
+                    it
+                }
+            }
+        }
+    }
+
+    private val _actionState = MutableStateFlow<PendingActionRecord?>(null)
+    val actionState: StateFlow<PendingActionRecord?> = _actionState.asStateFlow()
+
+    @Synchronized
+    fun beginAction(
+        threadId: String,
+        actionType: String,
+        recipient: String,
+        targetApp: String,
+        messageContent: String,
+        selectedTool: String,
+        ttlMs: Long = 120_000L,
+    ): PendingActionRecord {
+        val now = System.currentTimeMillis()
+        val record = PendingActionRecord(
+            requestId = "act_${seq.incrementAndGet()}",
+            conversationId = threadId,
+            actionType = actionType,
+            recipient = recipient,
+            targetApp = targetApp,
+            messageContent = messageContent,
+            selectedTool = selectedTool,
+            createdAtMs = now,
+            expiresAtMs = now + ttlMs,
+            status = PendingActionStatus.PENDING_CONFIRMATION,
+        )
+        _actionState.value = record
+        return record
+    }
+
+    @Synchronized
+    fun markActionConfirmed(requestId: String? = null): PendingActionRecord? {
+        val current = _actionState.value ?: return null
+        if (requestId != null && current.requestId != requestId) return null
+        val now = System.currentTimeMillis()
+        if (now > current.expiresAtMs) {
+            _actionState.value = current.copy(status = PendingActionStatus.EXPIRED)
+            return null
+        }
+        if (current.status != PendingActionStatus.PENDING_CONFIRMATION) return null
+        return current.copy(status = PendingActionStatus.CONFIRMED).also { _actionState.value = it }
+    }
+
+    @Synchronized
+    fun markActionDenied(requestId: String? = null) {
+        val current = _actionState.value ?: return
+        if (requestId != null && current.requestId != requestId) return
+        _actionState.value = current.copy(status = PendingActionStatus.DENIED)
+    }
+
+    @Synchronized
+    fun markActionExecuting(requestId: String? = null): PendingActionRecord? {
+        val current = _actionState.value ?: return null
+        if (requestId != null && current.requestId != requestId) return null
+        if (current.status == PendingActionStatus.COMPLETED || current.status == PendingActionStatus.DENIED) return null
+        return current.copy(status = PendingActionStatus.EXECUTING).also { _actionState.value = it }
+    }
+
+    @Synchronized
+    fun markActionVerifying(requestId: String? = null) {
+        val current = _actionState.value ?: return
+        if (requestId != null && current.requestId != requestId) return
+        _actionState.value = current.copy(status = PendingActionStatus.VERIFYING)
+    }
+
+    @Synchronized
+    fun markActionCompleted(evidence: String, requestId: String? = null) {
+        val current = _actionState.value ?: return
+        if (requestId != null && current.requestId != requestId) return
+        _actionState.value = current.copy(
+            status = PendingActionStatus.COMPLETED,
+            verificationResult = evidence,
+        )
+    }
+
+    @Synchronized
+    fun markActionFailed(reason: String, cancelled: Boolean = false, requestId: String? = null) {
+        val current = _actionState.value ?: return
+        if (requestId != null && current.requestId != requestId) return
+        _actionState.value = current.copy(
+            status = if (cancelled) PendingActionStatus.CANCELLED else PendingActionStatus.FAILED,
+            verificationResult = reason,
+        )
     }
 
     companion object {
         /** Process-wide instance shared by the agent loop, overlay UI, and Live plane. */
         val shared = AskUserBroker()
+    }
+}
+
+enum class PendingActionStatus {
+    PENDING_CONFIRMATION,
+    CONFIRMED,
+    DENIED,
+    EXECUTING,
+    VERIFYING,
+    COMPLETED,
+    CANCELLED,
+    FAILED,
+    EXPIRED,
+}
+
+data class PendingActionRecord(
+    val requestId: String,
+    val conversationId: String,
+    val actionType: String,
+    val recipient: String,
+    val targetApp: String,
+    val messageContent: String,
+    val selectedTool: String,
+    val createdAtMs: Long,
+    val expiresAtMs: Long,
+    val status: PendingActionStatus,
+    val verificationResult: String? = null,
+)
+
+/**
+ * Formats pending HITL questions for TTS voice prompts.
+ *
+ * - For send/action confirmation cards (`Send / Edit / Cancel` or `Allow / Deny`), never reads all
+ *   button labels aloud — asks one concise question (`Should I send this message?` /
+ *   `இந்த மெசேஜை அனுப்பவா?`), while leaving all buttons visible on the card and voice-selectable.
+ */
+object QuestionSpeechFormatter {
+
+    private val ACTION_CARD_OPTIONS = setOf("send", "approve", "allow", "edit", "cancel", "deny")
+
+    fun format(pending: PendingQuestion, prefersTamil: Boolean): String {
+        val q = pending.question.trim()
+        val isActionCard = pending.options.isNotEmpty() &&
+            pending.options.any { it.trim().lowercase() in ACTION_CARD_OPTIONS } &&
+            pending.options.all {
+                val lower = it.trim().lowercase()
+                lower in ACTION_CARD_OPTIONS || lower.startsWith("allow in") || lower.startsWith("send, don't ask")
+            }
+
+        if (isActionCard) {
+            if (q.endsWith("Send it?", ignoreCase = true)) {
+                val summary = q.dropLast("Send it?".length)
+                    .trim()
+                    .replace(Regex("\\s+"), " ")
+                return if (prefersTamil) {
+                    if (summary.isNotEmpty()) "$summary — இந்த மெசேஜை அனுப்பவா?" else "இந்த மெசேஜை அனுப்பவா?"
+                } else {
+                    if (summary.isNotEmpty()) "$summary Should I send this message?" else "Should I send this message?"
+                }
+            }
+            return if (prefersTamil && q.equals("Send?", ignoreCase = true)) {
+                "இந்த மெசேஜை அனுப்பவா?"
+            } else {
+                q
+            }
+        }
+
+        if (pending.options.isEmpty()) {
+            if (prefersTamil && q == "What message would you like to send instead?") {
+                return "அதற்கு பதிலாக என்ன மெசேஜ் அனுப்பணும்?"
+            }
+            return q
+        }
+
+        return buildString {
+            append(q)
+            if (prefersTamil) {
+                append(" — ")
+                append(
+                    pending.options.mapIndexed { i, opt ->
+                        if (i == pending.options.lastIndex && pending.options.size > 1) "அல்லது $opt" else opt
+                    }.joinToString(", "),
+                )
+                append(" சொல்லுங்கள்.")
+            } else {
+                append(" You can say ")
+                append(
+                    pending.options.mapIndexed { i, opt ->
+                        if (i == pending.options.lastIndex && pending.options.size > 1) "or $opt" else opt
+                    }.joinToString(", "),
+                )
+                append(".")
+            }
+        }
     }
 }

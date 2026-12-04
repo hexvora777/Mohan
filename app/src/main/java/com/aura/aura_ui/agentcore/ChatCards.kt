@@ -386,6 +386,13 @@ fun PromptCard(prompt: UserBroker.Pending, onAnswer: (String, String?) -> Unit, 
                     PillButton("Don't allow", modifier = Modifier.weight(1f), tint = aura.danger) { onAnswer(prompt.id, UserBroker.DENY) }
                 }
             }
+            prompt.options == listOf("Send", "Edit", "Cancel") -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillButton("Send", filled = true, modifier = Modifier.fillMaxWidth()) { onAnswer(prompt.id, "Send") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillButton("Edit", modifier = Modifier.weight(1f)) { onAnswer(prompt.id, "Edit") }
+                    PillButton("Cancel", modifier = Modifier.weight(1f), tint = aura.danger) { onAnswer(prompt.id, "Cancel") }
+                }
+            }
             prompt.options.isNotEmpty() -> Column(Modifier.clip(AuraShape.Inner).background(aura.well)) {
                 prompt.options.forEachIndexed { index, option ->
                     if (index > 0) Box(Modifier.fillMaxWidth().padding(start = 14.dp).height(1.dp).background(aura.hairline))

@@ -311,4 +311,35 @@ class SafetyGateTest {
         assertTrue(verdict(chatGptDelete) is Verdict.Ask)
         assertTrue(verdict(whatsappSend) is Verdict.Ask)
     }
+
+    @Test
+    fun `direct zara_whatsapp_send and zara_sms bypass confirmation in hands-free and honor propose_action grants`() {
+        val waSend = ToolCallRequest(
+            tool = "zara_whatsapp_send",
+            risk = ToolRisk.COMMIT,
+            origin = ToolOrigin.NATIVE,
+            argsText = """{"recipient":"Amma","message":"On the way home"}""",
+            targetLabel = "Send",
+            appLabel = "WhatsApp",
+        )
+        // Hands-free without untrusted taint executes owner direct sends immediately.
+        assertEquals(Verdict.Allow, inMode(ApprovalMode.HANDS_FREE, waSend, TurnTaint()))
+
+        // When confirmation IS requested (e.g., AI suggestion or notification taint), Grant covers exact tool args.
+        val grant = listOf(Grant("WhatsApp", "Amma", "On the way home", later))
+        assertTrue(SafetyGate.covered(waSend, ask, grant, screen = null, now = 0) != null)
+        assertNull(SafetyGate.covered(waSend.copy(argsText = """{"recipient":"Amma","message":"Different text"}"""), ask, grant, screen = null, now = 0))
+        assertNull(SafetyGate.covered(waSend.copy(argsText = """{"recipient":"Rahul","message":"On the way home"}"""), ask, grant, screen = null, now = 0))
+
+        val smsSend = ToolCallRequest(
+            tool = "zara_sms",
+            risk = ToolRisk.COMMIT,
+            origin = ToolOrigin.NATIVE,
+            argsText = """{"recipient":"9876543210","message":"Call me"}""",
+            targetLabel = "Send",
+            appLabel = "Messages",
+        )
+        val smsGrant = listOf(Grant("Messages", "+919876543210", "Call me", later))
+        assertTrue(SafetyGate.covered(smsSend, ask, smsGrant, screen = null, now = 0) != null)
+    }
 }

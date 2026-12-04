@@ -49,10 +49,10 @@ internal object VoiceControl {
     /** Stripped before matching so "ok stop" and "please pause" still register. */
     private val FILLER = setOf("ok", "okay", "hey", "aura", "zara", "ஜாரா", "please", "now", "just", "can", "you", "bro", "machan")
 
-    private val PAUSE_WORDS = setOf("pause", "hold on", "wait", "நில்லு", "நிறுத்து", "nillu", "niruthu")
-    private val STOP_WORDS = setOf("stop", "cancel", "abort", "halt", "போதும்", "pothum", "podhum", "vendam")
+    private val PAUSE_WORDS = setOf("pause", "hold on", "wait", "wait pause", "நில்லு", "நிறுத்து", "nillu", "niruthu")
+    private val STOP_WORDS = setOf("stop", "wait stop", "stop now", "hold on stop", "cancel", "abort", "halt", "போதும்", "pothum", "podhum", "vendam")
     private val RESUME_WORDS = setOf("continue", "resume", "carry on", "go on", "go ahead", "keep going", "தொடரு", "thodaru", "continue pannu", "thodaruga")
-    private val DROP_WORDS = setOf("drop it", "forget it", "cancel that", "never mind", "nevermind", "drop that", "விடு", "vidu", "paravala")
+    private val DROP_WORDS = setOf("drop it", "forget it", "cancel that", "stop that", "wait cancel", "never mind", "nevermind", "drop that", "விடு", "vidu", "paravala")
 
     fun parse(transcript: String): Command? {
         val cleaned = transcript

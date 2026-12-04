@@ -166,7 +166,11 @@ private fun QuestionCard(question: PendingQuestion, onType: () -> Unit, onSpeak:
             Text(question.question, color = Ui.textPrimary, fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.Medium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 question.options.forEach { option ->
-                    Chip(option, filled = true) { broker.answer(question.id, option) }
+                    val isPrimary = option.equals("Send", ignoreCase = true) ||
+                        option.equals("Allow", ignoreCase = true) ||
+                        option.equals("Approve", ignoreCase = true) ||
+                        question.options.none { it.equals("Send", ignoreCase = true) || it.equals("Allow", ignoreCase = true) }
+                    Chip(option, filled = isPrimary) { broker.answer(question.id, option) }
                 }
                 Chip("Type", filled = false, onClick = onType)
                 Chip("Speak", filled = false, onClick = onSpeak)

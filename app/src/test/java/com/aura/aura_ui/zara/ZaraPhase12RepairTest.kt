@@ -400,6 +400,27 @@ class ZaraPhase12RepairTest {
         assertEquals(ZaraUnifiedRouter.RouteLane.GEMINI_AGENT_GATEWAY, geminiAlarm.lane)
         assertEquals(ZaraIntent.SET_ALARM, geminiAlarm.understanding.intent)
         assertEquals(7, geminiAlarm.understanding.subTasks.first().entities.alarmHour)
+
+        // Feature 07 Offline: disconnected internet allows predefined deterministic local commands while refusing online news cleanly
+        val offlineTorch = ZaraUnifiedRouter.planTurn(
+            rawInput = "Hey Zara, torch on pannu",
+            contextSnapshot = snapshot,
+            tamilConfigured = true,
+            directCommandsEnabled = true,
+            hasBrainConfigured = true,
+            isDeviceOnline = false,
+        )
+        assertEquals(ZaraUnifiedRouter.RouteLane.OFFLINE_DETERMINISTIC_LOCAL, offlineTorch.lane)
+
+        val offlineNews = ZaraUnifiedRouter.planTurn(
+            rawInput = "Latest news sollu",
+            contextSnapshot = snapshot,
+            tamilConfigured = true,
+            directCommandsEnabled = true,
+            hasBrainConfigured = true,
+            isDeviceOnline = false,
+        )
+        assertEquals(ZaraUnifiedRouter.RouteLane.OFFLINE_REQUIRES_INTERNET, offlineNews.lane)
     }
 
     // ─── Scenario H: Wake-word consistency (standby strict vs active strip) ─

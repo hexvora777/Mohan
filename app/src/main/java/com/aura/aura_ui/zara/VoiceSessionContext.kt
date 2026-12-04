@@ -254,10 +254,13 @@ class VoiceSessionContext(
 
         private val PROTECTED_SHORT_ANSWERS = setOf(
             "yes", "no", "ok", "okay", "yeah", "yep", "nope", "sure",
+            "allow", "approve", "approved", "send", "send it", "edit", "change", "changes", "deny",
             "continue", "resume", "cancel", "stop", "call", "play", "open",
-            "seri", "seringa", "aama", "aamam", "aamanga", "illa", "illai", "illanga",
-            "podu", "pannu", "vidu", "pothum", "niruthu",
-            "ஆமா", "ஆமாம்", "ஆமாங்க", "இல்ல", "இல்லை", "இல்லங்க", "சரி", "போதும்", "நிறுத்து",
+            "seri", "seringa", "sari", "aama", "aamam", "aamanga", "illa", "illai", "illanga",
+            "anuppu", "anuppunga", "maathu", "maathunga", "vendam",
+            "podu", "pannu", "pannunga", "vidu", "pothum", "niruthu",
+            "ஆமா", "ஆமாம்", "ஆமாங்க", "இல்ல", "இல்லை", "இல்லங்க", "சரி", "சரிங்க",
+            "போதும்", "நிறுத்து", "அனுப்பு", "அனுப்புங்க", "மாத்து", "மாத்துங்க", "வேண்டாம்",
         )
 
         /** Shared singleton backing active voice sessions across AuraOverlayService & Engine helpers. */

@@ -247,6 +247,19 @@ object SafetyGate {
             }
         }
         if (effectiveRisk(call) == ToolRisk.COMMIT) {
+            if (call.tool in DIRECT_SEND_TOOLS) {
+                val expectedApps = DIRECT_SEND_APPS[call.tool].orEmpty()
+                val recipient = arg(call, "recipient") ?: return null
+                val msg = arg(call, "message")
+                return live.firstOrNull { g ->
+                    expectedApps.any { sameApp(g.app, it) } &&
+                        recipientMatches(recipient, g.to) &&
+                        when (val m = g.message) {
+                            null -> !ask.unlocksEgress
+                            else -> msg != null && normal(msg) == normal(m)
+                        }
+                }
+            }
             if (CommitLabels.kind(call.targetLabel) !in GRANTABLE) return null
             val app = call.appLabel ?: return null
             if (screen == null) return null
@@ -348,6 +361,17 @@ object SafetyGate {
     private fun sameApp(a: String, b: String): Boolean = a.trim().equals(b.trim(), ignoreCase = true)
 
     private fun normal(text: String) = text.lowercase().replace(Regex("\\s+"), " ").trim()
+
+    private fun recipientMatches(callRecipient: String, grantedTo: String): Boolean {
+        val cDigits = callRecipient.filter(Char::isDigit).takeLast(PHONE_TAIL)
+        val gDigits = grantedTo.filter(Char::isDigit).takeLast(PHONE_TAIL)
+        if (cDigits.length >= MIN_DENY_DIGITS && gDigits.length >= MIN_DENY_DIGITS) {
+            return cDigits == gDigits
+        }
+        return normal(callRecipient) == normal(grantedTo) ||
+            mentions(callRecipient, grantedTo) ||
+            mentions(grantedTo, callRecipient)
+    }
 
     /** The link hosts and schemes each messaging app opens a chat with; a link elsewhere is not covered. */
     private val APP_LINKS = mapOf(
@@ -515,6 +539,11 @@ object SafetyGate {
     /** Phone actions that open something; ASK_OFTEN asks before each. */
     const val PROPOSE_ACTION = "propose_action"
     private val GRANTABLE = setOf(CommitKind.SEND, CommitKind.POST)
+    private val DIRECT_SEND_TOOLS = setOf("zara_whatsapp_send", "zara_sms")
+    private val DIRECT_SEND_APPS = mapOf(
+        "zara_whatsapp_send" to setOf("whatsapp", "whatsapp business"),
+        "zara_sms" to setOf("messages", "sms"),
+    )
     private const val PHONE_TAIL = 10
     private const val MIN_DENY_DIGITS = 6
 

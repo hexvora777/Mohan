@@ -217,10 +217,10 @@ class AgentCore private constructor(private val app: Context) {
         get() = prefs.getStringSet(KEY_DENIED_CONTACTS, null).orEmpty()
         set(value) = prefs.edit().putStringSet(KEY_DENIED_CONTACTS, value.map(String::trim).filter(String::isNotEmpty).toSet()).apply()
 
-    /** How often AURA stops to check with the user; see [ApprovalMode]. */
+    /** How often Zara AI stops to check with the user; defaults to Hands-free for direct owner commands. See [ApprovalMode]. */
     var approvalMode: ApprovalMode
         get() = prefs.getString(KEY_APPROVAL_MODE, null)?.let { runCatching { ApprovalMode.valueOf(it) }.getOrNull() }
-            ?: ApprovalMode.CONFIRM_SENDS
+            ?: ApprovalMode.HANDS_FREE
         set(value) = prefs.edit().putString(KEY_APPROVAL_MODE, value.name).apply()
 
     /** How AURA talks; see [TalkStyle]. */

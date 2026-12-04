@@ -680,28 +680,42 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      * @return true when the text was consumed as an answer and must NOT start a run.
      */
     private fun answerPendingQuestion(text: String): Boolean {
-        val pendingQ = AskUserBroker.shared.pending.value ?: return false
         if (text.isBlank()) return false
-        if (AskUserBroker.shared.isLocked()) {
+        val sharedBroker = AskUserBroker.shared
+        val pendingQ = sharedBroker.pending.value
+        if (pendingQ != null) {
+            if (sharedBroker.isLocked()) {
+                val unlockMsg = "Please unlock your phone to answer that question."
+                conversationViewModel.addAssistantMessage(unlockMsg)
+                speak(unlockMsg, com.aura.aura_ui.voice.VoiceLoop.After.ANSWER)
+                return true
+            }
+            val accepted = sharedBroker.answer(pendingQ.id, text.trim())
+            if (accepted) {
+                Log.i(TAG, "ask_user answered: \"${text.trim()}\"")
+                conversationViewModel.addUserMessage(text.trim())
+                if (voiceOn) {
+                    val localActive = agentRunJob?.isActive == true
+                    val remoteActive = com.aura.aura_ui.services.RemoteRun.shared.active.value
+                    voiceLoop.setExternalRunActive(localActive || remoteActive)
+                    if (!localActive && !remoteActive) {
+                        voiceLoop.listen(reason = "hitl_answered")
+                    }
+                }
+            }
+            return accepted
+        }
+
+        val corePrompt = com.aura.aura_ui.agentcore.AgentCore.get(this).broker.pending.value.firstOrNull() ?: return false
+        if (sharedBroker.isLocked()) {
             val unlockMsg = "Please unlock your phone to answer that question."
             conversationViewModel.addAssistantMessage(unlockMsg)
             speak(unlockMsg, com.aura.aura_ui.voice.VoiceLoop.After.ANSWER)
             return true
         }
-        val accepted = AskUserBroker.shared.answer(pendingQ.id, text.trim())
-        if (accepted) {
-            Log.i(TAG, "ask_user answered: \"${text.trim()}\"")
-            conversationViewModel.addUserMessage(text.trim())
-            if (voiceOn) {
-                val localActive = agentRunJob?.isActive == true
-                val remoteActive = com.aura.aura_ui.services.RemoteRun.shared.active.value
-                voiceLoop.setExternalRunActive(localActive || remoteActive)
-                if (!localActive && !remoteActive) {
-                    voiceLoop.listen(reason = "hitl_answered")
-                }
-            }
-        }
-        return accepted
+        com.aura.aura_ui.agentcore.AgentCore.get(this).broker.answer(corePrompt.id, text.trim())
+        conversationViewModel.addUserMessage(text.trim())
+        return true
     }
 
     /** @param source `text`, `voice` or `external`, for the `agent_task` analytics event */
@@ -1380,7 +1394,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             val taken = withContext(Dispatchers.IO) {
                 com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService).steerRunning(effectiveText)
             }
-            val ack = if (taken) "Okay, I'll take that into account." else "I'm still finishing the last task. Say stop to drop it."
+            val tamil = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this@AuraOverlayService)
+            val ack = if (taken) {
+                if (tamil) "சரி, அதையும் சேர்த்துக்கிறேன்." else "Okay, I'll take that into account."
+            } else {
+                if (tamil) "முந்தைய வேலை இன்னும் நடக்குது. நிறுத்த 'stop' சொல்லுங்க." else "I'm still finishing the last task. Say stop to drop it."
+            }
             conversationViewModel.addAssistantMessage(ack)
             if (voiceOn) voiceLoop.reply(ack, com.aura.aura_ui.voice.VoiceLoop.After.FOLLOW_UP)
         }
@@ -2771,28 +2790,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private fun speakQuestion(pending: PendingQuestion) {
         val prefersTamil = pending.question.any { it in '\u0B80'..'\u0BFF' } ||
             com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this)
-        val spoken = buildString {
-            append(pending.question)
-            if (pending.options.isNotEmpty()) {
-                if (prefersTamil) {
-                    append(" — ")
-                    append(
-                        pending.options.mapIndexed { i, opt ->
-                            if (i == pending.options.lastIndex && pending.options.size > 1) "அல்லது $opt" else opt
-                        }.joinToString(", "),
-                    )
-                    append(" சொல்லுங்கள்.")
-                } else {
-                    append(" You can say ")
-                    append(
-                        pending.options.mapIndexed { i, opt ->
-                            if (i == pending.options.lastIndex && pending.options.size > 1) "or $opt" else opt
-                        }.joinToString(", "),
-                    )
-                    append(", or just tell me something else.")
-                }
-            }
-        }
+        val spoken = com.aura.aura_ui.agent.hitl.QuestionSpeechFormatter.format(pending, prefersTamil)
         // Only in a voice conversation; a typed task's question waits on screen, silently.
         if (!voiceOn) return
         Log.i(TAG, "ask_user speaking: \"$spoken\"")
