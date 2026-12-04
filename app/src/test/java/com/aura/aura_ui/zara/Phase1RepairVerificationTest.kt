@@ -318,7 +318,11 @@ class Phase1RepairVerificationTest {
         val systemPrompt = com.aura.aura_ui.agentcore.SystemPrompt.build(profile = null, toolsetMenu = "")
         assertTrue(systemPrompt.contains("zara_whatsapp_send"))
         assertTrue(systemPrompt.contains("suggested_by_ai=true"))
-        val waSkill = app.assets.open("skills/whatsapp-message.md").bufferedReader().use { it.readText() }
+        val waSkillFile = listOf(
+            java.io.File("src/main/assets/skills/whatsapp-message.md"),
+            java.io.File("app/src/main/assets/skills/whatsapp-message.md"),
+        ).first { it.isFile }
+        val waSkill = waSkillFile.readText()
         assertTrue(waSkill.contains("zara_whatsapp_send"))
 
         // Localized Tamil "அனுப்பு" WhatsApp Send button and SMS Send button are detected cleanly.
