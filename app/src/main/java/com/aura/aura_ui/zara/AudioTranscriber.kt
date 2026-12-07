@@ -282,45 +282,6 @@ object AudioTranscriber {
     }
 
     /**
-     * Adaptive multilingual Gemini STT for live AI Call Assistant turns (preserves Tamil,
-     * Tanglish, English, Hindi, Malayalam, Kannada, and Telugu word-for-word without script stripping).
-     */
-    suspend fun transcribeMultilingualCallSpeech(
-        context: Context,
-        pcm16: ByteArray,
-        contactHints: List<String> = emptyList(),
-    ): String? = withContext(Dispatchers.IO) {
-        if (pcm16.size < MicStream.RATE / 4 || !hasAudibleSpeechEnergy(pcm16)) return@withContext null
-        val providers = orderedProviders(context)
-        if (providers.isEmpty() || !hasNetwork(context)) return@withContext null
-        val durationMs = (pcm16.size.toLong() * 1000L) / (MicStream.RATE * 2L)
-        val wavBytes = pcm16ToWav(pcm16, MicStream.RATE)
-        val hintsLine = (contactHints + listOf("Zara", "Mohan", "callback", "delivery", "meeting")).distinct().take(60).joinToString(", ")
-        for (provider in providers) {
-            if (isCooledDown(provider)) continue
-            if (provider is AudioProvider.Gemini) {
-                val prompt = buildString {
-                    appendLine("Transcribe this live phone caller's speech accurately word-for-word in the exact language spoken.")
-                    appendLine("The caller may speak Tamil, Tanglish (Tamil-English code-mixing), English, Hindi, Malayalam, Kannada, or Telugu.")
-                    appendLine("Preserve person names, dates, times, and phone numbers clearly. Keep Hindi/Tamil/Malayalam/Kannada/Telugu in natural script or Tanglish in Latin script as appropriate.")
-                    appendLine("Contact hints: $hintsLine")
-                    append("Return empty text if there is only silence or background noise.")
-                }
-                val raw = callGeminiAudio(provider.apiKey, provider.modelId, wavBytes, prompt, maxTokens = 320)
-                val cleaned = raw?.trim()
-                    ?.replace(Regex("(?i)\\[(?:inaudible|silence|music|noise)\\]|\\((?:inaudible|silence|music|noise)\\)"), " ")
-                    ?.replace(Regex("\\s+"), " ")
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-                if (cleaned != null && !(durationMs < 1_800L && cleaned.lowercase(Locale.ROOT).trimEnd('.', '!', '?') in SILENCE_HALLUCINATIONS)) {
-                    return@withContext cleaned
-                }
-            }
-        }
-        null
-    }
-
-    /**
      * Checks a short VAD-gated standby clip strictly for **"Hey Zara"** (or Tamil `ஹே ஜாரா`),
      * optionally returning any trailing command spoken in the same breath.
      */

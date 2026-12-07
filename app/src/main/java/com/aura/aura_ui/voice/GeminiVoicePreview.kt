@@ -63,68 +63,22 @@ object GeminiVoicePreview {
         return true
     }
 
-    /**
-     * Synthesize uncached 24 kHz mono 16-bit PCM using the user's selected Gemini Native Voice
-     * via the dynamically inspected `generateContent` TTS model (never Android default TTS).
-     */
-    suspend fun synthesizePcm(
-        context: Context,
-        apiKey: String,
-        voice: String,
-        text: String,
-    ): ByteArray? = withContext(Dispatchers.IO) {
-        val clean = text.trim()
-        if (clean.isEmpty() || apiKey.isBlank()) return@withContext null
-        val safeVoice = GeminiVoiceCatalog.normalize(voice)
-        fetchPcm(apiKey, safeVoice, clean)?.takeIf { it.size >= 2 }
-    }
-
-    /** Stream 24 kHz PCM bytes into [player] in small slices so barge-in / Take Over cuts immediately. */
-    suspend fun playPcmInterruptible(
-        player: com.aura.aura_ui.audio.PcmStreamPlayer,
-        pcm: ByteArray,
-        shouldContinue: () -> Boolean,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (!player.start()) return@withContext false
-        val chunkBytes = 1920 // ~40 ms @ 24 kHz mono 16-bit
-        var offset = 0
-        try {
-            while (offset < pcm.size && shouldContinue()) {
-                val end = minOf(offset + chunkBytes, pcm.size)
-                val slice = pcm.copyOfRange(offset, end)
-                if (!player.writeChunk(slice)) return@withContext false
-                offset = end
-            }
-            if (!shouldContinue()) {
-                player.interrupt()
-                return@withContext false
-            }
-            val deadline = System.currentTimeMillis() + player.remainingPlaybackMs().coerceIn(0L, 4_000L) + 120L
-            while (shouldContinue() && System.currentTimeMillis() < deadline && player.remainingPlaybackMs() > 20L) {
-                delay(25L)
-            }
-            shouldContinue()
-        } finally {
-            if (shouldContinue()) player.stop() else player.interrupt()
-        }
-    }
-
     private suspend fun load(context: Context, apiKey: String, voice: String): ByteArray? =
         withContext(Dispatchers.IO) {
             val file = File(context.cacheDir, "gemini_voice_preview/$voice.pcm")
             if (file.exists() && file.length() > 0) return@withContext file.readBytes()
-            val pcm = fetchPcm(apiKey, voice, PREVIEW_TEXT) ?: return@withContext null
+            val pcm = fetch(apiKey, voice) ?: return@withContext null
             runCatching { file.parentFile?.mkdirs(); file.writeBytes(pcm) }
             pcm
         }
 
-    private suspend fun fetchPcm(apiKey: String, voice: String, textToSpeak: String): ByteArray? {
+    private suspend fun fetch(apiKey: String, voice: String): ByteArray? {
         val model = ttsModel
-            ?: (LiveModelResolver.pickTtsModel(LiveModelResolver.listModels(apiKey, "generateContent", client)) ?: FALLBACK_TTS_MODEL)
+            ?: (pickTtsModel(LiveModelResolver.listModels(apiKey, "generateContent", client)) ?: FALLBACK_TTS_MODEL)
                 .also { ttsModel = it }
         val body = buildJsonObject {
             putJsonArray("contents") {
-                add(buildJsonObject { putJsonArray("parts") { add(buildJsonObject { put("text", textToSpeak) }) } })
+                add(buildJsonObject { putJsonArray("parts") { add(buildJsonObject { put("text", PREVIEW_TEXT) }) } })
             }
             putJsonObject("generationConfig") {
                 putJsonArray("responseModalities") { add(JsonPrimitive("AUDIO")) }

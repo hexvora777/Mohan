@@ -89,7 +89,6 @@ import com.aura.aura_ui.presentation.screens.legal.TermsScreen
 import com.aura.aura_ui.presentation.screens.settings.MonoSettingsScreen
 import com.aura.aura_ui.presentation.screens.settings.ApiKeysScreen
 import com.aura.aura_ui.presentation.screens.settings.AppearanceScreen
-import com.aura.aura_ui.presentation.screens.settings.CallAssistantSettingsScreen
 import com.aura.aura_ui.presentation.screens.settings.PermissionsHealthScreen
 import com.aura.aura_ui.ui.theme.Mono
 import com.aura.aura_ui.ui.theme.LocalAura
@@ -153,7 +152,6 @@ object AuraRoutes {
     const val SETTINGS_MCP_CENTER = "settings/mcp_center"
     const val SETTINGS_TRUSTED_DEVICES = "settings/trusted_devices"
     const val SETTINGS_RESTRICTED_APPS = "settings/restricted_apps"
-    const val SETTINGS_CALL_ASSISTANT = "settings/call_assistant"
     const val SETTINGS_PERMISSIONS = "settings/permissions"
     const val SETTINGS_PRIVACY = "settings/privacy"
     const val SETTINGS_TERMS = "settings/terms"
@@ -343,9 +341,6 @@ fun AuraAppShell(
             }
             composable(AuraRoutes.SETTINGS_RESTRICTED_APPS) {
                 RestrictedAppsScreen(onNavigateBack = { navController.navigateUp() })
-            }
-            composable(AuraRoutes.SETTINGS_CALL_ASSISTANT) {
-                CallAssistantSettingsScreen()
             }
 
             // ── Activity sub-screens ──────────────────────────────────

@@ -246,29 +246,6 @@ object ZaraUnifiedRouter {
             )
         }
 
-        // Instant Human Takeover via ZARA voice/chat command while AI Call Assistant is active
-        val activeCall = com.aura.aura_ui.zara.call.ZaraCallSessionManager.session.value
-        if (activeCall.aiActiveForCall &&
-            !activeCall.humanTakeover &&
-            com.aura.aura_ui.zara.call.ZaraCallPolicyLogic.isOwnerTakeoverPhrase(safeInput)
-        ) {
-            com.aura.aura_ui.zara.call.ZaraCallSessionManager.takeOverCall(context, triggerSource = "zara_voice_router")
-            val msg = if (tamil) {
-                "சரி, ZARA AI-ஐ நிறுத்திவிட்டேன் — இப்போது நீங்கள் நேரடியாகப் பேசலாம்."
-            } else {
-                "Human takeover active — ZARA AI has paused so you can speak directly on the call."
-            }
-            return VoiceTaskExecutor.ExecutionOutcome(
-                handled = true,
-                replyText = msg,
-                summaryTitle = "Human Takeover",
-                providerModel = "zara_call_takeover",
-                responseStatus = "ok",
-                aiInputSummary = safeInput.take(120),
-                executionStatus = ExecutionStatus.COMPLETED,
-            )
-        }
-
         return when (decision.lane) {
             RouteLane.OFFLINE_DETERMINISTIC_LOCAL,
             RouteLane.OFFLINE_REQUIRES_INTERNET,
