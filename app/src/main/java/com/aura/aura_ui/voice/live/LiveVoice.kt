@@ -47,6 +47,13 @@ class LiveVoice(
     private val vocabulary: () -> List<String>,
     private val scope: CoroutineScope,
     private val listener: VoiceIo.Listener,
+    private val modelName: String = LiveWire.MODEL,
+    private val systemInstruction: String? = null,
+    private val directConversation: Boolean = false,
+    private val manageCommAudio: Boolean = true,
+    private val micAudioSource: Int = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+    private val audioUsageOverride: Int? = null,
+    private val onMicCaptureBlocked: ((reason: String) -> Unit)? = null,
 ) : VoiceIo {
 
     private var ws: WebSocket? = null
@@ -73,13 +80,16 @@ class LiveVoice(
             minSpeechMs = 96,
             silenceEndMs = 980,
         ),
+        audioSource = micAudioSource,
     )
     @Volatile override var listening = false
         private set
     @Volatile private var sentAudio = false
+    @Volatile private var receivedAnyMicChunk = false
+    private var micHealthJob: Job? = null
 
     // ── mouth ──
-    private val player = PcmStreamPlayer()
+    private val player = PcmStreamPlayer(audioUsageOverride = audioUsageOverride)
     private val queue = ConcurrentLinkedQueue<ByteArray>()
     private val drainLock = Any()
     private var drainJob: Job? = null
@@ -116,7 +126,7 @@ class LiveVoice(
     @Volatile private var speechEnded = false
 
     override suspend fun open(): Boolean {
-        CommAudio.enter(context)
+        if (manageCommAudio) CommAudio.enter(context)
         if (connectAndAwait()) return true
         if (fullSetup && !closed) {
             Log.w(TAG, "setup refused with optional fields; retrying the minimal setup")
@@ -141,7 +151,18 @@ class LiveVoice(
         ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val vocab = if (fullSetup) runCatching(vocabulary).getOrDefault(emptyList()) else emptyList()
-                webSocket.send(LiveWire.setup(LiveWire.Setup(voiceName, vocab, resumeHandle, fullSetup)))
+                webSocket.send(
+                    LiveWire.setup(
+                        LiveWire.Setup(
+                            voice = voiceName,
+                            vocabulary = vocab,
+                            resumeHandle = resumeHandle,
+                            full = fullSetup,
+                            systemInstruction = systemInstruction,
+                            model = modelName,
+                        ),
+                    ),
+                )
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) = frame(gen, text)
@@ -175,11 +196,16 @@ class LiveVoice(
                 setup.complete(true)
                 listener.onReconnected()
             }
-            is LiveEvent.Audio -> if (answering) {
-                replyAudioReceived = true
-                queue.add(event.pcm24k)
-                listener.onSpeakingProgress()
-                ensureDrain()
+            is LiveEvent.Audio -> {
+                if (directConversation && !answering) {
+                    beginDirectSpeakingTurn()
+                }
+                if (answering) {
+                    replyAudioReceived = true
+                    queue.add(event.pcm24k)
+                    listener.onSpeakingProgress()
+                    ensureDrain()
+                }
             }
             is LiveEvent.HeardPartial -> if ((listening || speechEnded) && (!answering || bargeInConfirmedInTurn)) {
                 partial = event.text
@@ -196,7 +222,7 @@ class LiveVoice(
                 listener.onHearing(full)
                 if (speechEnded) armSettle()
             }
-            is LiveEvent.Spoken -> if (answering) {
+            is LiveEvent.Spoken -> if (answering || directConversation) {
                 replyAudioReceived = true
                 spokenWords.append(event.text)
                 listener.onSpeaking(spokenWords.toString().trim())
@@ -254,6 +280,7 @@ class LiveVoice(
     // ── ears ──
 
     private fun onMic(pcm: ByteArray, events: List<SpeechEvent>, level: Float) {
+        receivedAnyMicChunk = true
         if (!answering) listener.onLevel(level)
 
         // While Zara is speaking, NEVER cut playback or forward mic audio to Gemini Live on raw
@@ -400,19 +427,31 @@ class LiveVoice(
         listening = on
         if (on) {
             settleJob?.cancel()
+            micHealthJob?.cancel()
+            receivedAnyMicChunk = false
             synchronized(heard) { heard.setLength(0) }
             partial = ""
             speechActive = false
             speechEnded = false
             synchronized(preRoll) { preRoll.clear() }
-            CommAudio.enter(context)
+            if (manageCommAudio) CommAudio.enter(context)
             if (!mic.start()) {
                 listening = false
+                onMicCaptureBlocked?.invoke("AudioRecord refused microphone initialization")
                 listener.onTrouble("Microphone permission or audio capture is unavailable.")
                 return
             }
+            if (onMicCaptureBlocked != null) {
+                micHealthJob = scope.launch {
+                    delay(4_000L)
+                    if (listening && !closed && !receivedAnyMicChunk) {
+                        onMicCaptureBlocked.invoke("Zero audio frames captured from mic during call")
+                    }
+                }
+            }
             armNoiseIdle()
         } else {
+            micHealthJob?.cancel()
             noiseIdleJob?.cancel()
             maxSpeechJob?.cancel()
             speechActive = false
@@ -429,6 +468,39 @@ class LiveVoice(
     }
 
     // ── mouth ──
+
+    /** Send a direct non-prefixed turn to Gemini Live (used in direct conversational call mode). */
+    fun sendConversationTurn(promptText: String) {
+        if (closed || promptText.isBlank()) return
+        scope.launch {
+            if (!setupCompleted) {
+                val ready = withTimeoutOrNull(SETUP_TIMEOUT_MS) { setup.await() } == true
+                if (!ready || closed) return@launch
+            }
+            ws?.send(LiveWire.promptTurn(promptText))
+        }
+    }
+
+    private fun beginDirectSpeakingTurn() {
+        val tok = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.GEMINI_LIVE,
+        ) {
+            if (answering) cutReply(notify = false, reason = "preempted_by_arbiter")
+        }
+        arbiterToken = tok
+        replyGen.incrementAndGet()
+        synchronized(drainLock) { queue.clear() }
+        replyAudioReceived = false
+        replyGenerated = false
+        bargeInConfirmedInTurn = false
+        lastSpeakerRms = 0f
+        playbackStartedAtMs = 0L
+        sayStartedAtMs = System.currentTimeMillis()
+        spokenWords.setLength(0)
+        answering = true
+        sayStreamCompleted = true
+        sayWatchdog?.cancel()
+    }
 
     override fun say(text: String) {
         if (closed || text.isBlank()) return
@@ -700,6 +772,7 @@ class LiveVoice(
         closed = true
         generation.incrementAndGet()
         listening = false
+        micHealthJob?.cancel()
         mic.stop()
         noiseIdleJob?.cancel()
         maxSpeechJob?.cancel()
@@ -708,7 +781,7 @@ class LiveVoice(
         if (answering) cutReply(notify = false)
         ws?.close(1000, "bye")
         ws = null
-        CommAudio.leave(context)
+        if (manageCommAudio) CommAudio.leave(context)
     }
 
     private companion object {

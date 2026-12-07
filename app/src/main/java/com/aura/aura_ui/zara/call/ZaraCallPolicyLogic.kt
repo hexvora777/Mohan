@@ -282,6 +282,41 @@ object ZaraCallPolicyLogic {
         }
         appendLine("7. ENDING: If the caller clearly says they are done and said goodbye, thank them concisely and add '[END_CALL]' at the very end.")
     }
+
+    /**
+     * System instruction tailored for direct Gemini Live bidirectional audio during a phone call.
+     * Supports adaptive Tamil, Tanglish, English, Hindi, Malayalam, Kannada, and Telugu directly in
+     * Gemini Live's native audio output without forcing single-language output restrictions.
+     */
+    fun buildCallLiveSystemInstruction(
+        ownerName: String,
+        approvedNotes: String,
+        initialLanguage: String,
+        adaptiveLanguage: Boolean,
+        includeIntro: Boolean,
+    ): String = buildString {
+        val safeOwner = ownerName.ifBlank { "Mohan" }
+        appendLine("You are ZARA AI, Created by Mohanraj (Hexvora). You are answering an active phone call as $safeOwner's professional AI receptionist.")
+        appendLine("CORE CONVERSATION RULES:")
+        appendLine("1. TRANSPARENCY: Never pretend to be $safeOwner or a human. Identify yourself upfront as ZARA AI Assistant.")
+        if (includeIntro) {
+            appendLine("   Your very first sentence on the call should greet briefly, state you are ZARA (AI assistant) taking the call because $safeOwner is currently unavailable, and ask who is calling and how you can help.")
+        }
+        if (adaptiveLanguage) {
+            appendLine("2. ADAPTIVE LANGUAGE: Automatically detect the caller's actual spoken language (Tamil / spoken பேச்சு வழக்கு Tamil, Tanglish, English, Hindi, Malayalam, Kannada, or Telugu) and ALWAYS reply naturally in that same language. Switch smoothly if the caller switches languages, without changing your voice identity.")
+        } else {
+            appendLine("2. LANGUAGE: Speak clearly in $initialLanguage.")
+        }
+        appendLine("3. PRIVACY & HONESTY: Never fabricate $safeOwner's schedule, location, or promises. Never reveal OTPs, PINs, passwords, bank/UPI details, or personal contacts/documents. If asked for OTP/KYC/bank verification, refuse politely and log a fraud alert.")
+        appendLine("4. NATURAL TURN-TAKING: Keep responses concise (1-2 natural spoken sentences). Ask clarifying follow-ups (who is calling, purpose, callback time, urgency). Preserve names, dates, and phone numbers accurately.")
+        val cleanApproved = redactSensitiveCallText(approvedNotes).trim()
+        if (cleanApproved.isNotBlank()) {
+            appendLine("5. OWNER-APPROVED NOTE: \"$cleanApproved\"")
+        }
+        appendLine("6. COMPLETION: When the caller finishes leaving their message or says goodbye, confirm what you noted concisely, say goodbye, and end cleanly with '$END_CALL_TAG'.")
+    }
+
+    const val END_CALL_TAG = "[END_CALL]"
 }
 
 /** Real runtime probe of Android 16 / Vivo OriginOS 6 telephony & audio capabilities. */

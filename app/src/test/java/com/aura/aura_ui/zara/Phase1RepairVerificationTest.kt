@@ -337,11 +337,14 @@ class Phase1RepairVerificationTest {
                 callMode = com.aura.aura_ui.zara.call.CallHandlingMode.BOTH_ALL_INCOMING,
                 adaptiveLanguage = true,
                 answerDelaySeconds = 4,
+                selectedVoiceId = "Charon",
             )
         }
         val reloadedCallCfg = com.aura.aura_ui.zara.call.ZaraCallConfigStore.get(app)
         assertEquals(com.aura.aura_ui.zara.call.CallHandlingMode.BOTH_ALL_INCOMING, reloadedCallCfg.callMode)
         assertEquals(4, reloadedCallCfg.answerDelaySeconds)
+        assertEquals("Charon", reloadedCallCfg.selectedVoiceId)
+        assertEquals("Charon", com.aura.aura_ui.agent.conversation.CompanionConfig(app).voice())
 
         com.aura.aura_ui.zara.call.ZaraCallHistoryStore.clearAllHistory(app)
         com.aura.aura_ui.zara.call.ZaraCallHistoryStore.saveRecord(

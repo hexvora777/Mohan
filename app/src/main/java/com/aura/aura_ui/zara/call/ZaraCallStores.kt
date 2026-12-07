@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.aura.aura_ui.agent.memory.UserProfileStore
+import com.aura.aura_ui.voice.GeminiVoiceCatalog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,7 +23,7 @@ object ZaraCallConfigStore {
     private const val PREFS = "zara_call_assistant_prefs"
     private const val VOICE_PREFS = "aura_voice_settings"
     private const val KEY_GEMINI_LIVE_VOICE = "gemini_live_voice"
-    private const val DEFAULT_VOICE = "Achird"
+    private const val DEFAULT_VOICE = GeminiVoiceCatalog.DEFAULT_VOICE
 
     private const val K_ENABLED = "call_ai_enabled"
     private const val K_TEMP_DISABLED = "call_ai_temp_disabled"
@@ -48,7 +49,9 @@ object ZaraCallConfigStore {
         val app = context.applicationContext
         val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val vp = app.getSharedPreferences(VOICE_PREFS, Context.MODE_PRIVATE)
-        val sharedVoice = vp.getString(KEY_GEMINI_LIVE_VOICE, DEFAULT_VOICE) ?: DEFAULT_VOICE
+        val sharedVoice = GeminiVoiceCatalog.normalize(vp.getString(KEY_GEMINI_LIVE_VOICE, DEFAULT_VOICE))
+        val rawCallVoice = p.getString(K_VOICE_ID, null)?.takeIf { GeminiVoiceCatalog.isSupported(it) }
+        val effectiveVoice = rawCallVoice?.let(GeminiVoiceCatalog::normalize) ?: sharedVoice
         val profileName = runCatching { UserProfileStore(app).load().name?.trim() }.getOrNull().orEmpty()
         val loaded = ZaraCallConfig(
             enabled = p.getBoolean(K_ENABLED, true),
@@ -57,7 +60,7 @@ object ZaraCallConfigStore {
                 CallHandlingMode.valueOf(p.getString(K_MODE, CallHandlingMode.BOTH_ALL_INCOMING.name)!!)
             }.getOrDefault(CallHandlingMode.BOTH_ALL_INCOMING),
             adaptiveLanguage = p.getBoolean(K_ADAPTIVE_LANG, true),
-            selectedVoiceId = p.getString(K_VOICE_ID, null)?.takeIf { it.isNotBlank() } ?: sharedVoice,
+            selectedVoiceId = effectiveVoice,
             answerDelaySeconds = p.getInt(K_ANSWER_DELAY, 5).coerceIn(0, 20),
             callerIntroductionEnabled = p.getBoolean(K_CALLER_INTRO, true),
             liveTranscriptEnabled = p.getBoolean(K_LIVE_TRANSCRIPT, true),
@@ -82,11 +85,17 @@ object ZaraCallConfigStore {
 
     fun update(context: Context, transform: (ZaraCallConfig) -> ZaraCallConfig): ZaraCallConfig {
         val current = get(context)
-        val next = transform(current).copy(
+        val transformed = transform(current)
+        val normalizedVoice = GeminiVoiceCatalog.normalize(transformed.selectedVoiceId)
+        val next = transformed.copy(
+            selectedVoiceId = normalizedVoice,
             emergencyAlwaysExcluded = true,
-            approvedOwnerNotes = ZaraCallPolicyLogic.redactSensitiveCallText(transform(current).approvedOwnerNotes),
-            answerDelaySeconds = transform(current).answerDelaySeconds.coerceIn(0, 20),
+            approvedOwnerNotes = ZaraCallPolicyLogic.redactSensitiveCallText(transformed.approvedOwnerNotes),
+            answerDelaySeconds = transformed.answerDelaySeconds.coerceIn(0, 20),
         )
+        // Keep Voice Settings & Call Assistant synchronized to the same Gemini Live voice.
+        context.applicationContext.getSharedPreferences(VOICE_PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_GEMINI_LIVE_VOICE, normalizedVoice).apply()
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().apply {
             putBoolean(K_ENABLED, next.enabled)
             putBoolean(K_TEMP_DISABLED, next.temporarilyDisabled)

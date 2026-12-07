@@ -167,4 +167,51 @@ class ZaraCallAssistantTest {
         assertFalse(ZaraCallPolicyLogic.isOwnerTakeoverPhrase("Naan evening pesuren"))
         assertFalse(ZaraCallPolicyLogic.isOwnerTakeoverPhrase("Please tell him I will call tomorrow"))
     }
+
+    @Test
+    fun `gemini live voice catalog model discovery and direct conversation wire support male and female voices`() {
+        // Selected male & female Gemini Live voices normalize cleanly without invalid hardcoding
+        assertEquals("Charon", com.aura.aura_ui.voice.GeminiVoiceCatalog.normalize("charon"))
+        assertEquals("Male", com.aura.aura_ui.voice.GeminiVoiceCatalog.byName("Charon").gender)
+        assertEquals("Female", com.aura.aura_ui.voice.GeminiVoiceCatalog.byName("Achird").gender)
+        assertTrue(com.aura.aura_ui.voice.GeminiVoiceCatalog.isSupported("Fenrir"))
+        assertEquals(30, com.aura.aura_ui.voice.GeminiVoiceCatalog.all.size)
+
+        // Dynamic model inspection selects supported Live / Native Audio model cleanly
+        val liveModel = com.aura.aura_ui.agent.conversation.LiveModelResolver.pickLiveModel(
+            listOf("models/gemini-2.5-flash", "models/gemini-3.8-live"),
+        )
+        assertEquals("models/gemini-3.8-live", liveModel)
+        val fallbackNative = com.aura.aura_ui.agent.conversation.LiveModelResolver.pickLiveModel(
+            listOf("models/gemini-2.5-flash-native-audio-preview"),
+        )
+        assertEquals("models/gemini-2.5-flash-native-audio-preview", fallbackNative)
+
+        // Direct adaptive Live system instruction allows Tamil/English/Hindi/etc without SAY-only blocking
+        val livePrompt = ZaraCallPolicyLogic.buildCallLiveSystemInstruction(
+            ownerName = "Mohan",
+            approvedNotes = "Callback after 6 PM",
+            initialLanguage = "Tamil",
+            adaptiveLanguage = true,
+            includeIntro = true,
+        )
+        assertTrue(livePrompt.contains("Tamil"))
+        assertTrue(livePrompt.contains("English"))
+        assertTrue(livePrompt.contains("Hindi"))
+        assertTrue(livePrompt.contains(ZaraCallPolicyLogic.END_CALL_TAG))
+
+        val setupJson = com.aura.aura_ui.voice.live.LiveWire.setup(
+            com.aura.aura_ui.voice.live.LiveWire.Setup(
+                voice = "Charon",
+                systemInstruction = livePrompt,
+                model = "models/gemini-3.8-live",
+            ),
+        )
+        assertTrue(setupJson.contains("Charon"))
+        assertTrue(setupJson.contains("models/gemini-3.8-live"))
+
+        val directTurn = com.aura.aura_ui.voice.live.LiveWire.promptTurn("Greet caller")
+        assertTrue(directTurn.contains("Greet caller"))
+        assertFalse(directTurn.contains(com.aura.aura_ui.voice.live.LiveWire.SAY_PREFIX))
+    }
 }

@@ -66,6 +66,7 @@ import com.aura.aura_ui.presentation.components.AuraSegmented
 import com.aura.aura_ui.presentation.components.AuraToggleRow
 import com.aura.aura_ui.ui.theme.AuraType
 import com.aura.aura_ui.ui.theme.LocalAura
+import com.aura.aura_ui.voice.GeminiVoiceCatalog
 import com.aura.aura_ui.zara.call.CallAudioCapabilityProbe
 import com.aura.aura_ui.zara.call.CallAudioRoutePreference
 import com.aura.aura_ui.zara.call.CallHandlingMode
@@ -78,7 +79,6 @@ import java.text.DateFormat
 import java.util.Date
 
 private val ICON_INSET = 52.dp
-private val CALL_VOICES = listOf("Achird", "Aoede", "Kore", "Charon", "Fenrir", "Puck")
 private val DELAY_OPTIONS = listOf(0, 3, 5, 8, 12, 15)
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -276,13 +276,17 @@ fun CallAssistantSettingsScreen() {
             )
             AuraDivider(ICON_INSET)
             Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Selected ZARA Voice (consistent throughout call)", style = AuraType.body, color = aura.label)
+                Text(
+                    "Gemini Live Voice: ${GeminiVoiceCatalog.labelFor(cfg.selectedVoiceId)}",
+                    style = AuraType.body,
+                    color = aura.label,
+                )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CALL_VOICES.forEach { v ->
+                    GeminiVoiceCatalog.all.forEach { v ->
                         FilterChip(
-                            selected = cfg.selectedVoiceId == v,
-                            onClick = { ZaraCallConfigStore.update(context) { it.copy(selectedVoiceId = v) } },
-                            label = { Text(v) },
+                            selected = cfg.selectedVoiceId.equals(v.name, ignoreCase = true),
+                            onClick = { ZaraCallConfigStore.update(context) { it.copy(selectedVoiceId = v.name) } },
+                            label = { Text("${v.name} (${v.gender.first()})") },
                         )
                     }
                 }

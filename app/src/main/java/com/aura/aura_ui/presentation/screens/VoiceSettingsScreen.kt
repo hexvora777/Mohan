@@ -66,6 +66,7 @@ import com.aura.aura_ui.presentation.utils.AuraHapticType
 import com.aura.aura_ui.presentation.utils.rememberHapticFeedback
 import com.aura.aura_ui.ui.theme.Mono
 import com.aura.aura_ui.ui.theme.MonoScheme
+import com.aura.aura_ui.voice.GeminiVoiceCatalog
 import com.aura.aura_ui.voice.GeminiVoicePreview
 import com.aura.aura_ui.voice.LocalVoiceModels
 import com.aura.aura_ui.voice.LocalVoices
@@ -76,31 +77,7 @@ import kotlinx.coroutines.launch
 private const val PREFS_NAME = "aura_voice_settings"
 private const val KEY_SELECTED_VOICE = "selected_voice_id"
 private const val KEY_GEMINI_LIVE_VOICE = "gemini_live_voice"
-private const val DEFAULT_GEMINI_VOICE = "Achird"
-
-/**
- * Gemini Live prebuilt voices. There is no ListVoices API — the set is a fixed enum
- * (`PrebuiltVoiceConfig.voice_name`) documented at ai.google.dev/gemini-api/docs/live-api, so it is
- * maintained by hand. [description] is null where Google gives no character note.
- */
-private data class GeminiVoice(val name: String, val description: String? = null)
-
-private val GEMINI_LIVE_VOICES = listOf(
-    GeminiVoice("Achird", "Casual & friendly"),
-    GeminiVoice("Charon", "Deep & authoritative"),
-    GeminiVoice("Fenrir", "Expressive & animated"),
-    GeminiVoice("Puck", "Upbeat & bright"),
-    GeminiVoice("Gacrux", "Mature & measured"),
-    GeminiVoice("Zubenelgenubi", "Relaxed & casual"),
-    GeminiVoice("Aoede", "Bright & clear"),
-    GeminiVoice("Kore", "Firm & confident"),
-    GeminiVoice("Schedar", "Even & composed"),
-    GeminiVoice("Pulcherrima", "Forward & expressive"),
-) + listOf(
-    "Zephyr", "Leda", "Orus", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba",
-    "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Vindemiatrix",
-    "Sadachbia", "Sadaltager", "Sulafat",
-).map { GeminiVoice(it) }
+private const val DEFAULT_GEMINI_VOICE = GeminiVoiceCatalog.DEFAULT_VOICE
 
 /**
  * Voice settings, split by engine: on-device (Moonshine recognition + Piper voices) and Gemini Live.
@@ -336,7 +313,7 @@ private fun GeminiLiveTab(scheme: MonoScheme, companion: CompanionConfig) {
     val haptic = rememberHapticFeedback()
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     var selected by remember { mutableStateOf(companion.voice()) }
-    val selectedVoice = GEMINI_LIVE_VOICES.firstOrNull { it.name == selected }
+    val selectedVoice = GeminiVoiceCatalog.all.firstOrNull { it.name == selected }
     val apiKey = remember { companion.byokKey() }
     val scope = rememberCoroutineScope()
     var previewJob by remember { mutableStateOf<Job?>(null) }
@@ -385,7 +362,9 @@ private fun GeminiLiveTab(scheme: MonoScheme, companion: CompanionConfig) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = selected + (selectedVoice?.description?.let { " — $it" } ?: ""),
+                            text = selectedVoice?.let {
+                                it.gender + (it.style?.let { s -> " · $s" } ?: "")
+                            }.let { meta -> if (meta != null) "$selected — $meta" else selected },
                             style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                             color = scheme.textPrimary,
                             modifier = Modifier.weight(1f),
@@ -410,10 +389,11 @@ private fun GeminiLiveTab(scheme: MonoScheme, companion: CompanionConfig) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        GEMINI_LIVE_VOICES.forEach { voice ->
-                            VoiceChip(voice.name, voice.name == selected, scheme) {
+                        GeminiVoiceCatalog.all.forEach { voice ->
+                            VoiceChip("${voice.name} (${voice.gender.first()})", voice.name == selected, scheme) {
                                 haptic(AuraHapticType.LIGHT)
                                 prefs.edit().putString(KEY_GEMINI_LIVE_VOICE, voice.name).apply()
+                                com.aura.aura_ui.zara.call.ZaraCallConfigStore.update(context) { it.copy(selectedVoiceId = voice.name) }
                                 selected = voice.name
                                 preview(voice.name)
                             }

@@ -187,6 +187,7 @@ private fun CallerHeaderCard(
     snap: CallSessionSnapshot,
     badge: Pair<String, Color>,
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -221,9 +222,13 @@ private fun CallerHeaderCard(
         }
 
         Spacer(Modifier.height(10.dp))
+        val voiceCfg by ZaraCallConfigStore.config.collectAsState()
+        remember(snap.callSessionId) { ZaraCallConfigStore.get(context); true }
+        val voiceTag = com.aura.aura_ui.voice.GeminiVoiceCatalog.labelFor(voiceCfg.selectedVoiceId)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             StatusChip(badge.first, badge.second)
             StatusChip("Lang: ${snap.detectedLanguage}", Color(0xFF6366F1))
+            StatusChip("Voice: $voiceTag", Color(0xFF8B5CF6))
             StatusChip(
                 text = snap.purpose.label,
                 color = if (snap.urgency == CallUrgency.FRAUD_ALERT) Color(0xFFEF4444) else Color(0xFF0EA5E9),

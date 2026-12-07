@@ -16,7 +16,10 @@ import android.util.Log
  * Thread-safety: start() and stop() are @Synchronized. writeChunk() captures
  * a local reference to audioTrack so it is safe to call concurrently with stop().
  */
-class PcmStreamPlayer {
+class PcmStreamPlayer(
+    private val audioUsageOverride: Int? = null,
+    private val contentTypeOverride: Int? = null,
+) {
 
     companion object {
         private const val TAG = "PcmStreamPlayer"
@@ -100,8 +103,8 @@ class PcmStreamPlayer {
                         // The developer recordable-voice switch flips this to USAGE_MEDIA, which
                         // is the only way a screen recorder can capture it — see
                         // RecordableVoiceStore for the AEC trade that buys.
-                        .setUsage(RecordableVoiceStore.audioUsage())
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setUsage(audioUsageOverride ?: RecordableVoiceStore.audioUsage())
+                        .setContentType(contentTypeOverride ?: AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
                 .setAudioFormat(
