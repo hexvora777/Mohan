@@ -45,7 +45,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -402,6 +401,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     // Service components
     private var windowManager: WindowManager? = null
 
+    private var windowHost: Context? = null
+    private fun uiHostContext(): Context =
+        windowHost ?: com.aura.aura_ui.accessibility.ScreenGeometry.windowHostContext(this).also {
+            windowHost = it
+        }
+
     private class OverlayHostLayout(context: Context) : FrameLayout(context) {
         var latestRawX: Float = 0f
         var latestRawY: Float = 0f
@@ -416,6 +421,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     /** Watches whether the overlay actually reached the screen; cancelled on teardown. */
     private var visibilityProbe: OverlayVisibilityProbe? = null
     private var overlayView: OverlayHostLayout? = null
+    private var overlayComposeView: ComposeView? = null
 
     @Volatile private var isDraggingPill = false
     private var dragStartRawX = 0f
@@ -440,11 +446,15 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      * status, and on finish all un-minimized the overlay mid-run and handed the touch
      * trap straight back.
      */
+    private val _agentDrivingState = MutableStateFlow(false)
+    private val _externalFloatingCardShowing = MutableStateFlow(false)
+
     @Volatile
     private var agentDriving = false
         set(value) {
             field = value
             agentDrivingSince = if (value) SystemClock.elapsedRealtime() else 0L
+            _agentDrivingState.value = value
         }
 
     /**
@@ -888,6 +898,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 onStreamSentence = if (streamTts) {
                     { chunk, isFirst, fullSoFar ->
                         streamedAny = true
+                        conversationViewModel.startOrUpdateStreamingAiMessage(fullSoFar)
                         withContext(Dispatchers.Main) {
                             if (isFirst) {
                                 com.aura.aura_ui.island.OriginIslandController.startSpeaking(this@AuraOverlayService, "Zara AI")
@@ -901,6 +912,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             )
         } catch (ce: CancellationException) {
             if (streamTts && streamedAny) {
+                conversationViewModel.cancelStreamingMessages()
                 withContext(NonCancellable + Dispatchers.Main) { voiceLoop.stopSpeaking() }
             }
             withContext(NonCancellable) {
@@ -909,8 +921,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             throw ce
         } catch (t: Throwable) {
             Log.e(TAG, "Unified voice executor error: ${t.message}", t)
+            ZaraOverlayDiagnostics.overlayError("executeAgent.unified", "Unified voice executor threw ${t.javaClass.simpleName}", t)
             if (streamTts && streamedAny) {
+                conversationViewModel.cancelStreamingMessages()
                 runCatching { voiceLoop.stopSpeaking() }
+                    .onFailure { ZaraOverlayDiagnostics.overlayError("executeAgent.stopSpeaking", "Failed stopping TTS", it) }
             }
             val safeError = if (tamilPrimary) {
                 "மன்னிக்கவும், அந்த request process பண்ணும் போது error வந்தது. மீண்டும் சொல்லுங்க."
@@ -922,7 +937,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 conversationViewModel.clearAgentSteps()
                 conversationViewModel.addUserMessage(text)
             }
+            ZaraOverlayDiagnostics.geminiResponseReceived(source, "native_executor_error", safeError.length, isError = true)
             conversationViewModel.addAssistantMessage(safeError)
+            com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(safeError)
             com.aura.aura_ui.zara.ZaraDiagnosticTracer.record(
                 applicationContext,
                 com.aura.aura_ui.zara.ZaraDiagnosticTrace(
@@ -959,12 +976,18 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 this, source, "done", understanding.subTasks.size, outcome.errors.size,
                 System.currentTimeMillis() - turnStartedAt,
             )
+            ZaraOverlayDiagnostics.geminiResponseReceived(
+                source = source,
+                model = outcome.providerModel,
+                length = outcome.replyText.length,
+                isError = outcome.responseStatus == "error",
+            )
             if (!userLogged) {
                 conversationViewModel.clearAgentOutputs()
                 conversationViewModel.clearAgentSteps()
                 conversationViewModel.addUserMessage(text)
             }
-            conversationViewModel.addAssistantMessage(outcome.replyText)
+            conversationViewModel.finalizeStreamingAiMessage(outcome.replyText)
             com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(outcome.replyText)
             com.aura.aura_ui.agent.AgentRunBridge.publish(
                 com.aura.aura_ui.agent.AgentRunBridge.Outcome(goal = text, reply = outcome.replyText, error = null),
@@ -1118,7 +1141,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             this, source, if (failure == null) "done" else "failed", steps, toolFailures,
             System.currentTimeMillis() - startedAt, failure,
         )
-        conversationViewModel.addAssistantMessage(reply)
+        ZaraOverlayDiagnostics.geminiResponseReceived(
+            source = source,
+            model = outcome.providerModel,
+            length = reply.length,
+            isError = failure != null,
+        )
+        conversationViewModel.finalizeStreamingAiMessage(reply)
+        com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(reply)
         com.aura.aura_ui.zara.VoiceSessionContext.shared.recordAssistantTurn(
             text = reply,
             recommendedSong = com.aura.aura_ui.zara.VoiceSessionContext.extractRecommendedSongTitle(reply),
@@ -1316,7 +1346,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             releaseAgentControl()
             t.message ?: "Couldn't resume the task. Check Settings → Agent Brain."
         }
-        conversationViewModel.addAssistantMessage(reply)
+        ZaraOverlayDiagnostics.geminiResponseReceived(
+            source = "resume",
+            model = "agent_core_resume",
+            length = reply.length,
+            isError = reply.startsWith("Couldn't resume"),
+        )
+        conversationViewModel.finalizeStreamingAiMessage(reply)
+        com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(reply)
         // resumeRun shows its own report card.
         finishRun(reply, card = null)
     }
@@ -1592,10 +1629,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
 
-        windowManager = windowManagerContext().getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val hostCtx = uiHostContext()
+        windowManager = hostCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         // Create notification channel
         createNotificationChannel()
+        ZaraOverlayDiagnostics.serviceLifecycle("CREATED")
 
         // ── On-screen run surface: status strip + run controls (2026-09-07) ───
         //
@@ -1751,9 +1790,10 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         startForegroundSafely(NOTIFICATION_ID, notification, declaredFgsTypes)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ZaraOverlayDiagnostics.serviceLifecycle("START_COMMAND", mapOf("action" to (intent?.action ?: "null")))
         // Start as foreground service immediately (never fatally).
         if (!enterForeground(createNotification())) {
-            Log.w(TAG, "Could not enter foreground — overlay cannot run in this state")
+            ZaraOverlayDiagnostics.overlayError("onStartCommand.enterForeground", "Could not enter foreground")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -1876,7 +1916,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         serviceScope.cancel()
         instance = null
+        windowHost = null
 
+        ZaraOverlayDiagnostics.serviceLifecycle("DESTROYED")
         Log.i(TAG, "AuraOverlayService destroyed")
     }
 
@@ -1937,7 +1979,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         }
 
         if (!canDrawOverlays(this)) {
-            Log.e(TAG, "Cannot show overlay - permission not granted")
+            ZaraOverlayDiagnostics.overlayError("showOverlay", "SYSTEM_ALERT_WINDOW permission not granted")
             stopSelf()
             return
         }
@@ -1949,27 +1991,46 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
             overlayView = createOverlayView()
             val params = createWindowParams()
+            val uiStateSnapshot = ZaraOverlayController.state.value
+            ZaraOverlayDiagnostics.pillInit(
+                widthMode = if (params.width == WindowManager.LayoutParams.WRAP_CONTENT) "WRAP" else "${params.width}px",
+                heightMode = "WRAP",
+                gravity = params.gravity,
+                x = params.x,
+                y = params.y,
+                windowContextBound = windowHost != null,
+            )
 
             var addViewThrew = false
             try {
                 windowManager?.addView(overlayView, params)
+                ZaraOverlayDiagnostics.pillAttach(success = true, x = params.x, y = params.y)
                 setOverlayTouchable(true)
                 showEdgeGlow()
             } catch (e: Exception) {
                 addViewThrew = true
-                Log.e(TAG, "addView rejected by WindowManager", e)
+                ZaraOverlayDiagnostics.pillAttach(success = false, x = params.x, y = params.y, error = e.message)
+                ZaraOverlayDiagnostics.overlayError("showOverlay.addView", "WindowManager.addView failed", e)
             }
             overlayView?.post {
-                val v = overlayView
-                updatePillWindowPosition()
-                Log.w(
-                    "OVL_TRACE",
-                    "post-layout: size=${v?.width}x${v?.height} vis=${v?.visibility} " +
-                        "alpha=${v?.alpha} transY=${v?.translationY} " +
-                        "attached=${v?.isAttachedToWindow} " +
-                        "density=${resources.displayMetrics.density} " +
-                        "dpi=${resources.displayMetrics.densityDpi} " +
-                        "realPx=${com.aura.aura_ui.accessibility.ScreenGeometry.realSizePx(this)}",
+                val v = overlayView ?: return@post
+                if (uiStateSnapshot.movablePillEnabled) {
+                    if (v.width <= 0 || v.height <= 0 || !v.isAttachedToWindow) {
+                        ZaraOverlayDiagnostics.overlayError(
+                            "showOverlay.postLayout",
+                            "Zero/detached pill layout (${v.width}x${v.height}); applying safe bottom fallback",
+                        )
+                        applySafeBottomFallbackLayout(v)
+                    } else {
+                        updatePillWindowPosition()
+                    }
+                }
+                ZaraOverlayDiagnostics.pillLayout(
+                    widthPx = v.width,
+                    heightPx = v.height,
+                    attached = v.isAttachedToWindow,
+                    visibility = v.visibility,
+                    alpha = v.alpha,
                 )
             }
 
@@ -1977,6 +2038,13 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             visibilityProbe = OverlayVisibilityProbe(this).also { probe ->
                 probe.watch(overlayView, addViewThrew) { verdict ->
                     Log.w("OVL_TRACE", "probe verdict=$verdict")
+                    ZaraOverlayDiagnostics.pillVisibility(
+                        state = verdict.name,
+                        visible = verdict.isSuccess,
+                        minimized = _isMinimized.value,
+                        hiddenByUser = ZaraOverlayController.state.value.pillHiddenByUser,
+                        reason = "visibility_probe",
+                    )
                     if (verdict.isSuccess) {
                         OverlayRecoveryNotifier.clear(this)
                     } else {
@@ -1993,11 +2061,18 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
             _isOverlayVisible.value = true
             updateNotification(true)
+            ZaraOverlayDiagnostics.pillVisibility(
+                state = "SHOWN",
+                visible = true,
+                minimized = _isMinimized.value,
+                hiddenByUser = false,
+                reason = if (uiStateSnapshot.movablePillEnabled) "show_movable" else "show_classic",
+            )
 
             com.aura.aura_ui.presentation.utils.HapticUtils.performOverlayChimeHaptic(this)
             Log.i(TAG, "Overlay shown successfully")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to show overlay", e)
+            ZaraOverlayDiagnostics.overlayError("showOverlay", "Failed to show overlay", e)
             hideOverlay()
         }
     }
@@ -2073,10 +2148,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 try {
                     windowManager?.removeView(view)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Error removing overlay view", e)
+                    ZaraOverlayDiagnostics.overlayError("hideOverlay.removeView", "Error removing overlay view", e)
                 }
             }
             overlayView = null
+            overlayComposeView = null
 
             // A closed overlay ends the voice conversation and frees the mic.
             if (voiceLoopLazy.isInitialized()) voiceLoop.end()
@@ -2095,6 +2171,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             ZaraOverlayController.setOverlayServiceActive(false)
             ZaraOverlayController.setPillHiddenByUser(false)
             updateNotification(false)
+            ZaraOverlayDiagnostics.pillVisibility("HIDDEN", visible = false, minimized = false, hiddenByUser = false, reason = "hideOverlay")
 
             Log.i(TAG, "Overlay hidden")
 
@@ -2102,7 +2179,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             stopSelf()
 
         } catch (e: Exception) {
-            Log.e(TAG, "Error hiding overlay", e)
+            ZaraOverlayDiagnostics.overlayError("hideOverlay", "Error hiding overlay", e)
         }
     }
     
@@ -2325,24 +2402,32 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private fun pillMarginPx(): Int = (10f * resources.displayMetrics.density).toInt()
 
     private fun measuredOrEstimatedPillSize(): Pair<Int, Int> {
-        val density = resources.displayMetrics.density
+        val uiCtx = uiHostContext()
+        val density = uiCtx.resources.displayMetrics.density
         val v = overlayView
-        val compact = ZaraOverlayController.state.value.compactMode
+        val uiState = ZaraOverlayController.state.value
         val w = v?.width?.takeIf { it > 0 }
-            ?: ((if (compact) 168f else 318f) * density).toInt()
+            ?: ZaraOverlayGeometry.resolvePillWindowWidthPx(
+                screenW = realScreenSize().first,
+                systemInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(uiCtx),
+                marginPx = pillMarginPx(),
+                density = density,
+                compactMode = uiState.compactMode,
+            )
         val h = v?.height?.takeIf { it > 0 }
-            ?: ((if (compact) 54f else 66f) * density).toInt()
+            ?: ((if (uiState.compactMode) 56f else 110f) * density).toInt()
         return w to h
     }
 
     private fun currentSafeFrame(withIme: Boolean): ZaraOverlayGeometry.SafeFrame {
+        val uiCtx = uiHostContext()
         val (screenW, screenH) = realScreenSize()
-        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(this)
+        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(uiCtx)
         val uiState = ZaraOverlayController.state.value
         val imeBottom = if (withIme) {
             maxOf(
                 uiState.imeBottomInsetPx,
-                com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(this),
+                com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(uiCtx),
                 uiState.imeRect?.takeIf { it.height > 0 }?.let { (screenH - it.top).coerceAtLeast(0) } ?: 0,
             )
         } else {
@@ -2360,26 +2445,68 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         )
     }
 
+    private fun applySafeBottomFallbackLayout(v: OverlayHostLayout) {
+        val params = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val (screenW, _) = realScreenSize()
+        if (screenW <= 0) return
+        params.width = screenW
+        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+        params.gravity = Gravity.BOTTOM or Gravity.START
+        params.x = 0
+        params.y = 0
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        runCatching { windowManager?.updateViewLayout(v, params) }
+            .onFailure { ZaraOverlayDiagnostics.overlayError("applySafeBottomFallback", "updateViewLayout failed", it) }
+    }
+
     private fun updatePillWindowPosition() {
         if (isDraggingPill) return
+        val uiState = ZaraOverlayController.state.value
         val v = overlayView ?: return
         val params = v.layoutParams as? WindowManager.LayoutParams ?: return
         val (screenW, screenH) = realScreenSize()
         if (screenW <= 0 || screenH <= 0) return
-        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(this)
-        val (viewW, viewH) = measuredOrEstimatedPillSize()
-        val uiState = ZaraOverlayController.state.value
+
+        if (!uiState.movablePillEnabled) {
+            // Classic proven bottom-docked full-width layout (Stage 1)
+            val needsClassic = params.width != screenW ||
+                params.gravity != (Gravity.BOTTOM or Gravity.START) ||
+                params.x != 0 ||
+                params.y != 0 ||
+                (params.flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) == 0
+            if (needsClassic) {
+                applySafeBottomFallbackLayout(v)
+            }
+            return
+        }
+
+        val uiCtx = uiHostContext()
+        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(uiCtx)
+        val hasInlineCard = runPausedState.value ||
+            conversationViewModel.state.value.resumeOffer != null ||
+            (com.aura.aura_ui.services.RemoteRun.shared.report.value?.onDevice == true && !uiState.floatingCardsEnabled) ||
+            uiState.dismissedQuestionId != null ||
+            uiState.undoCandidate != null
+        val desiredW = ZaraOverlayGeometry.resolvePillWindowWidthPx(
+            screenW = screenW,
+            systemInsets = sysInsets,
+            marginPx = pillMarginPx(),
+            density = uiCtx.resources.displayMetrics.density,
+            compactMode = uiState.compactMode,
+            hasInlineAuxiliaryCard = hasInlineCard,
+        )
+        val estH = v.height.takeIf { it > 0 } ?: measuredOrEstimatedPillSize().second
         val windowIme = maxOf(
             uiState.imeBottomInsetPx,
-            com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(this),
+            com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(uiCtx),
         )
         val pinMatch = uiState.foregroundPackage != null && uiState.foregroundPackage == uiState.manualPinnedPackage
         val resolved = ZaraOverlayGeometry.resolvePillPosition(
             screenW = screenW,
             screenH = screenH,
             systemInsets = sysInsets,
-            viewW = viewW,
-            viewH = viewH,
+            viewW = desiredW,
+            viewH = estH,
             marginPx = pillMarginPx(),
             normX = uiState.activeNormX,
             normY = uiState.activeNormY,
@@ -2389,12 +2516,22 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             smartAvoidanceEnabled = uiState.smartAvoidanceEnabled,
             respectManualPin = pinMatch,
         )
-        if (params.x != resolved.x || params.y != resolved.y) {
+        val targetFlags = (params.flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS.inv())
+        if (params.width != desiredW ||
+            params.gravity != (Gravity.TOP or Gravity.START) ||
+            params.x != resolved.x ||
+            params.y != resolved.y ||
+            params.flags != targetFlags
+        ) {
+            params.width = desiredW
+            params.gravity = Gravity.TOP or Gravity.START
             params.x = resolved.x
             params.y = resolved.y
+            params.flags = targetFlags
             lastAppliedPillX = resolved.x
             lastAppliedPillY = resolved.y
             runCatching { windowManager?.updateViewLayout(v, params) }
+                .onFailure { ZaraOverlayDiagnostics.overlayError("updatePillWindowPosition", "updateViewLayout failed", it) }
         }
     }
 
@@ -2412,6 +2549,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         dragStartRawY = v.latestRawY
         dragStartWinX = params.x
         dragStartWinY = params.y
+        ZaraOverlayDiagnostics.pillDrag("START", params.x, params.y)
     }
 
     private fun stepPillDrag() {
@@ -2432,6 +2570,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             lastAppliedPillX = newX
             lastAppliedPillY = newY
             runCatching { windowManager?.updateViewLayout(v, params) }
+                .onFailure { ZaraOverlayDiagnostics.overlayError("stepPillDrag", "updateViewLayout failed", it) }
         }
     }
 
@@ -2443,6 +2582,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         val nonImeFrame = currentSafeFrame(withIme = false)
         val (normX, normY) = ZaraOverlayGeometry.toNormalized(params.x, params.y, nonImeFrame)
         ZaraOverlayController.commitManualPosition(applicationContext, normX, normY)
+        ZaraOverlayDiagnostics.pillDrag("END", params.x, params.y, normX, normY)
     }
 
     /**
@@ -2470,6 +2610,13 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             if (!isMcpDeviceConnected) updateNotification(true)
         }
         Log.i(TAG, "Pill visual visibility updated: hidden=$hidden (voiceOn=$voiceOn)")
+        ZaraOverlayDiagnostics.pillVisibility(
+            state = if (hidden) "USER_HIDDEN" else "USER_RESTORED",
+            visible = !hidden,
+            minimized = _isMinimized.value,
+            hiddenByUser = hidden,
+            reason = "setPillVisuallyHidden",
+        )
     }
 
     private fun scheduleUndoBannerAutoClear() {
@@ -2486,7 +2633,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         floatingCardsJob?.cancel()
         com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
         floatingCardsJob = serviceScope.launch {
-            combine(
+            val contentFlow = combine(
                 com.aura.aura_ui.services.RemoteRun.shared.report,
                 AskUserBroker.shared.pending,
                 AskUserBroker.shared.actionState,
@@ -2504,14 +2651,40 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     dismissedCardKeys = uiFlags.second,
                     dismissedQuestionId = uiFlags.third,
                 )
-            }.collect { input ->
-                val runActive = com.aura.aura_ui.services.ControlLockStore.shared.localRunning.value ||
-                    com.aura.aura_ui.services.RemoteRun.shared.active.value
-                // If an active top question card is visible, keep RunReportOverlay hidden so cards never stack.
+            }
+            val visibilitySignalsFlow = combine(
+                _isOverlayVisible,
+                _isMinimized,
+                _agentDrivingState,
+                com.aura.aura_ui.services.ControlLockStore.shared.localRunning,
+                com.aura.aura_ui.services.RemoteRun.shared.active,
+            ) { visible, minimized, driving, localRun, remoteRun ->
+                FloatingVisibilitySignals(visible, minimized, driving, localRun, remoteRun)
+            }
+
+            combine(
+                contentFlow,
+                visibilitySignalsFlow,
+                ZaraOverlayController.state.map { it.pillHiddenByUser }.distinctUntilChanged(),
+            ) { input, visSignals, pillHidden ->
+                Triple(input, visSignals, pillHidden)
+            }.collect { (input, visSignals, pillHidden) ->
+                val runActive = visSignals.localRun || visSignals.remoteRun
+                val drivingNow = visSignals.driving && agentDrivingNow
+
+                val lastMsg = input.messages.lastOrNull()
+                ZaraOverlayDiagnostics.responseStateUpdated(
+                    totalMessages = input.messages.size,
+                    lastIsUser = lastMsg?.isUser,
+                    lastLength = lastMsg?.text?.length ?: 0,
+                    isStreaming = lastMsg?.isStreaming == true,
+                )
+
                 val questionCardVisible = input.pendingQuestion != null &&
                     input.dismissedQuestionId != input.pendingQuestion.id
-                if (questionCardVisible || !input.cardsEnabled || agentDrivingNow) {
+                if (questionCardVisible || !input.cardsEnabled || drivingNow) {
                     reportCard.hide()
+                    _externalFloatingCardShowing.value = false
                     renderStatusStrip(runActive = runActive)
                     return@collect
                 }
@@ -2523,9 +2696,18 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                         if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                             lifecycleRegistry.currentState = Lifecycle.State.STARTED
                         }
+                        ZaraOverlayDiagnostics.uiObserverReceived(
+                            surface = "floating_card_observer",
+                            payloadKind = if (report.onDevice) "on_device_report" else "remote_report",
+                            key = key,
+                            overlayVisible = visSignals.overlayVisible,
+                            minimized = visSignals.minimized,
+                        )
                         reportCard.show(report)
+                        _externalFloatingCardShowing.value = reportCard.isShowing()
                     } else {
                         reportCard.hide()
+                        _externalFloatingCardShowing.value = false
                     }
                     renderStatusStrip(runActive = runActive)
                     return@collect
@@ -2559,8 +2741,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                             },
                         )
                     }
-                    lastReply != null && _isOverlayVisible.value &&
-                        (!_isMinimized.value || ZaraOverlayController.state.value.pillHiddenByUser) -> {
+                    lastReply != null && visSignals.overlayVisible && (!visSignals.minimized || pillHidden) -> {
                         FloatingCardPayload.Response(
                             cardKey = "msg:${lastReply.id}",
                             title = "Zara AI",
@@ -2575,14 +2756,31 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                         lifecycleRegistry.currentState = Lifecycle.State.STARTED
                     }
+                    ZaraOverlayDiagnostics.uiObserverReceived(
+                        surface = "floating_card_observer",
+                        payloadKind = "response_card",
+                        key = payload.cardKey,
+                        overlayVisible = visSignals.overlayVisible,
+                        minimized = visSignals.minimized,
+                    )
                     reportCard.showPayload(payload)
+                    _externalFloatingCardShowing.value = reportCard.isShowing()
                 } else {
                     reportCard.hide()
+                    _externalFloatingCardShowing.value = false
                 }
                 renderStatusStrip(runActive = runActive)
             }
         }
     }
+
+    private data class FloatingVisibilitySignals(
+        val overlayVisible: Boolean,
+        val minimized: Boolean,
+        val driving: Boolean,
+        val localRun: Boolean,
+        val remoteRun: Boolean,
+    )
 
     private data class FloatingCardInputs(
         val report: com.aura.aura_ui.services.RemoteRun.Report?,
@@ -2635,10 +2833,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private fun renderStatusStrip(runActive: Boolean) {
         val uiState = ZaraOverlayController.state.value
         val activePending = AskUserBroker.shared.pending.value
-        val activeQuestionOnScreen = activePending != null && uiState.dismissedQuestionId != activePending.id
-        val topCardOccupiesNotchZone = activeQuestionOnScreen || (reportCard.isShowing() && uiState.floatingCardAtTop)
-        // Floating Cards (question / response / report) own the top card band cleanly without overlap.
-        val allowed = (runActive || _isOverlayVisible.value) && !topCardOccupiesNotchZone
+        val activeQuestionOnScreen = activePending != null &&
+            uiState.dismissedQuestionId != activePending.id &&
+            questionCard.isShowing()
+        // Never kill AgentStatusOverlay unless an active top card is genuinely drawn over the notch band.
+        val topReportDrawnOverNotch = reportCard.isShowing() && uiState.floatingCardAtTop && reportCard.hasDrawnOnScreen()
+        val allowed = (runActive || _isOverlayVisible.value) && !activeQuestionOnScreen && !topReportDrawnOverNotch
         // A pending farewell is always cancelled first: the strip becoming allowed again
         // mid-goodbye must not be torn down a second later by a job from the last one.
         stripFarewell?.cancel()
@@ -3012,38 +3212,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
     /** True physical display pixel dimensions (includes status bar + gesture nav). */
     private fun realScreenSize(): Pair<Int, Int> =
-        com.aura.aura_ui.accessibility.ScreenGeometry.realSizePx(this)
+        com.aura.aura_ui.accessibility.ScreenGeometry.realSizePx(uiHostContext())
 
-    /**
-     * A Context whose `WINDOW_SERVICE` is bound to the real default display, not this
-     * bare Service's own base Context.
-     *
-     * Device evidence (2026-08-26, a Xiaomi/Redmi phone via adb): the overlay window
-     * added through `getSystemService(WINDOW_SERVICE)` on the Service context carried
-     * `mGlobalScale=1.2272727` and the `COMPATIBLE_WINDOW` private flag in
-     * `dumpsys window windows` — Android's legacy screen-compatibility scaling. The
-     * window requested `screenW=1080` (correct — matches `wm size`), but the compositor
-     * then stretched the rendered surface to ~1325px against a 1080px-wide physical
-     * display, and the excess on the right edge was clipped — the panel visibly running
-     * off the side of the screen. `MainActivity`'s window, dumped on the SAME device at
-     * the SAME moment, showed no such scale: an Activity is inherently associated with a
-     * display, a Service is not, and this OEM's WindowManager falls back to the legacy
-     * compat path for a display-less context.
-     *
-     * `createWindowContext` (API 30+) is the API built for exactly this; `createDisplayContext`
-     * is the API 26–29 fallback down to this app's minSdk — coarser (no window-type
-     * association) but still display-bound, which is the part that matters here.
-     */
-    private fun windowManagerContext(): Context {
-        val display = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
-            .getDisplay(Display.DEFAULT_DISPLAY)
-        val displayContext = createDisplayContext(display)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            displayContext.createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
-        } else {
-            displayContext
-        }
-    }
+    private fun windowManagerContext(): Context = uiHostContext()
 
     /**
      * Single crisp haptic double-tap when automation starts.
@@ -3219,14 +3390,15 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      * IME inset updates, and automatic re-clamping whenever Pill size changes.
      */
     private fun createOverlayView(): OverlayHostLayout {
-        val host = OverlayHostLayout(this)
-        val compose = ComposeView(this).apply {
+        val uiCtx = uiHostContext()
+        val host = OverlayHostLayout(uiCtx)
+        val compose = ComposeView(uiCtx).apply {
             setViewTreeLifecycleOwner(this@AuraOverlayService)
             setViewTreeSavedStateRegistryOwner(this@AuraOverlayService)
             setContent {
                 Box(
                     modifier = Modifier
-                        .wrapContentHeight()
+                        .fillMaxWidth()
                         .background(Color.Transparent),
                 ) {
                     AuraUITheme(darkTheme = com.aura.aura_ui.ui.theme.rememberOverlayDark()) {
@@ -3235,10 +3407,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 }
             }
         }
+        overlayComposeView = compose
         host.addView(
             compose,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
@@ -3248,7 +3421,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             insets
         }
         host.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-            if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
+            if (ZaraOverlayController.state.value.movablePillEnabled &&
+                ((r - l) != (or - ol) || (b - t) != (ob - ot))
+            ) {
                 host.post { updatePillWindowPosition() }
             }
         }
@@ -3297,6 +3472,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
         val overlayUiState by ZaraOverlayController.state.collectAsState()
         val pendingQuestion by AskUserBroker.shared.pending.collectAsState()
+        val externalCardShowing by _externalFloatingCardShowing.collectAsState()
 
         // Create overlay state
         val overlayState = VoiceAssistantState(
@@ -3322,6 +3498,10 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             runPaused = runPausedState.value,
             report = onDeviceReport,
             compactPillMode = overlayUiState.compactMode,
+            movablePillMode = overlayUiState.movablePillEnabled,
+            swipeCardsEnabled = overlayUiState.swipeCardsEnabled,
+            floatingCardsEnabled = overlayUiState.floatingCardsEnabled,
+            externalFloatingCardShowing = externalCardShowing,
             hiddenQuestionPending = pendingQuestion != null && overlayUiState.dismissedQuestionId == pendingQuestion?.id,
             undoCardLabel = overlayUiState.undoCandidate?.takeUnless { it.isQuestion }?.label,
         )
@@ -3497,7 +3677,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     }
 
     /**
-     * Create movable WRAP_CONTENT WindowManager.LayoutParams for the Voice Waveform Pill.
+     * Create WindowManager.LayoutParams for the Voice Waveform Pill.
+     *
+     * Always sets a positive finite width (classic `screenW` at bottom when [ZaraOverlayController.UiState.movablePillEnabled]
+     * is false, or `resolvePillWindowWidthPx` when movable) so WindowManager + Compose never
+     * suffer 0px WRAP_CONTENT collapse or OEM window stretching.
      */
     private fun createWindowParams(): WindowManager.LayoutParams {
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -3507,21 +3691,65 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
         }
 
+        val uiCtx = uiHostContext()
         val (screenW, screenH) = realScreenSize()
-        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(this)
-        val (estW, estH) = measuredOrEstimatedPillSize()
         val uiState = ZaraOverlayController.state.value
+
+        if (!uiState.movablePillEnabled) {
+            return WindowManager.LayoutParams(
+                screenW,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                x = 0
+                y = 0
+                lastAppliedPillX = 0
+                lastAppliedPillY = 0
+                @Suppress("DEPRECATION")
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags = flags or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                }
+            }
+        }
+
+        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(uiCtx)
+        val hasInlineCard = runPausedState.value ||
+            conversationViewModel.state.value.resumeOffer != null ||
+            (com.aura.aura_ui.services.RemoteRun.shared.report.value?.onDevice == true && !uiState.floatingCardsEnabled) ||
+            uiState.dismissedQuestionId != null ||
+            uiState.undoCandidate != null
+        val windowW = ZaraOverlayGeometry.resolvePillWindowWidthPx(
+            screenW = screenW,
+            systemInsets = sysInsets,
+            marginPx = pillMarginPx(),
+            density = uiCtx.resources.displayMetrics.density,
+            compactMode = uiState.compactMode,
+            hasInlineAuxiliaryCard = hasInlineCard,
+        )
+        val (_, estH) = measuredOrEstimatedPillSize()
         val pinMatch = uiState.foregroundPackage != null && uiState.foregroundPackage == uiState.manualPinnedPackage
         val resolved = ZaraOverlayGeometry.resolvePillPosition(
             screenW = screenW,
             screenH = screenH,
             systemInsets = sysInsets,
-            viewW = estW,
+            viewW = windowW,
             viewH = estH,
             marginPx = pillMarginPx(),
             normX = uiState.activeNormX,
             normY = uiState.activeNormY,
-            imeBottomInsetPx = com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(this),
+            imeBottomInsetPx = maxOf(
+                uiState.imeBottomInsetPx,
+                com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(uiCtx),
+            ),
             imeRect = uiState.imeRect,
             obstacles = uiState.contentObstacles,
             smartAvoidanceEnabled = uiState.smartAvoidanceEnabled,
@@ -3529,7 +3757,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         )
 
         return WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowW,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or

@@ -68,6 +68,7 @@ import com.aura.aura_ui.accessibility.ScreenGeometry
 import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.agent.hitl.PendingQuestion
 import com.aura.aura_ui.overlay.ZaraOverlayController
+import com.aura.aura_ui.overlay.ZaraOverlayDiagnostics
 import com.aura.aura_ui.overlay.ZaraOverlayGeometry
 import com.aura.aura_ui.ui.theme.Mono
 
@@ -111,13 +112,19 @@ class QuestionCardOverlay(
         hide()
         val a11y = com.aura.aura_ui.accessibility.AuraAccessibilityService.instance
         if (a11y == null && !Settings.canDrawOverlays(context)) {
-            Log.e(TAG, "Cannot show the question — no accessibility service and no overlay permission")
+            ZaraOverlayDiagnostics.overlayError(
+                stage = "QuestionCardOverlay.show",
+                detail = "Cannot show question — no accessibility service and no overlay permission",
+            )
             return
         }
         ZaraOverlayController.hydrate(context)
         currentAtTop = ZaraOverlayController.state.value.floatingCardAtTop
-        val host: Context = a11y ?: context
+        val trusted = a11y != null
+        val host: Context = a11y ?: ScreenGeometry.windowHostContext(context)
         val wm = host.getSystemService(WindowManager::class.java) ?: return
+        val hostType = if (trusted) "TYPE_ACCESSIBILITY_OVERLAY" else "TYPE_APPLICATION_OVERLAY"
+        ZaraOverlayDiagnostics.cardCreate("question", question.id, hostType, currentAtTop)
         val compose = ComposeView(host).apply {
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(savedStateOwner)
@@ -128,6 +135,7 @@ class QuestionCardOverlay(
                     onSpeak = onSpeak,
                     onSwipeDismiss = {
                         // Visual-only dismissal: never resolves or cancels AskUserBroker question.
+                        ZaraOverlayDiagnostics.cardDismiss("question", question.id, "horizontal_swipe")
                         onSwipeHide(question.id)
                         hide()
                     },
@@ -135,29 +143,46 @@ class QuestionCardOverlay(
                         val nextAtTop = !currentAtTop
                         currentAtTop = nextAtTop
                         ZaraOverlayController.setFloatingCardAtTop(context, nextAtTop)
-                        reposition(trusted = onTop)
+                        reposition(host, trusted = onTop)
                     },
                 )
             }
         }
-        runCatching { wm.addView(compose, layoutParams(trusted = a11y != null)) }
-            .onSuccess { view = compose; windowManager = wm; onTop = a11y != null }
-            .onFailure { Log.e(TAG, "Question card rejected by WindowManager: ${it.message}") }
+        runCatching { wm.addView(compose, layoutParams(host, trusted = trusted)) }
+            .onSuccess {
+                view = compose
+                windowManager = wm
+                onTop = trusted
+                ZaraOverlayDiagnostics.cardAttach("question", question.id, success = true, hostType = hostType)
+                ZaraOverlayDiagnostics.cardVisibility("question", question.id, visible = true, reason = "attached")
+            }
+            .onFailure {
+                ZaraOverlayDiagnostics.cardAttach("question", question.id, success = false, hostType = hostType, error = it.message)
+                ZaraOverlayDiagnostics.overlayError("QuestionCardOverlay.addView", "WindowManager.addView failed", it)
+            }
     }
 
     /** Re-apply safe placement on configuration, rotation, or IME changes without destroying view. */
-    fun reposition(trusted: Boolean = onTop) {
+    fun reposition(metricCtx: Context = view?.context ?: context, trusted: Boolean = onTop) {
         val v = view ?: return
         val wm = windowManager ?: return
         currentAtTop = ZaraOverlayController.state.value.floatingCardAtTop
-        runCatching { wm.updateViewLayout(v, layoutParams(trusted)) }
+        runCatching { wm.updateViewLayout(v, layoutParams(metricCtx, trusted)) }
+            .onFailure { ZaraOverlayDiagnostics.overlayError("QuestionCardOverlay.reposition", "updateViewLayout failed", it) }
     }
 
+    fun isShowing(): Boolean = view != null && view?.visibility == View.VISIBLE
+
     fun hide() {
-        view?.let { v -> runCatching { windowManager?.removeView(v) } }
+        val hadView = view != null
+        view?.let { v ->
+            runCatching { windowManager?.removeView(v) }
+                .onFailure { ZaraOverlayDiagnostics.overlayError("QuestionCardOverlay.hide", "removeView failed", it) }
+        }
         view = null
         windowManager = null
         onTop = false
+        if (hadView) ZaraOverlayDiagnostics.cardVisibility("question", null, visible = false, reason = "hide")
     }
 
     /** Off the glass while AURA screenshots, like the strip and the controls. */
@@ -165,10 +190,10 @@ class QuestionCardOverlay(
         view?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
     }
 
-    private fun layoutParams(trusted: Boolean): WindowManager.LayoutParams {
-        val density = context.resources.displayMetrics.density
-        val insets = ScreenGeometry.safeSystemInsetsPx(context)
-        val (_, screenH) = ScreenGeometry.realSizePx(context)
+    private fun layoutParams(metricCtx: Context, trusted: Boolean): WindowManager.LayoutParams {
+        val density = metricCtx.resources.displayMetrics.density
+        val insets = ScreenGeometry.safeSystemInsetsPx(metricCtx)
+        val (_, screenH) = ScreenGeometry.realSizePx(metricCtx)
         val uiState = ZaraOverlayController.state.value
         val imeHeight = maxOf(
             uiState.imeBottomInsetPx,
@@ -179,7 +204,7 @@ class QuestionCardOverlay(
         // Window uses standard layout frame (outside status bar/cutout/nav bar), so only add
         // extra bottom clearance when an open IME rises above the navigation bar inset.
         val extraImeClearancePx = (imeHeight - insets.bottom).coerceAtLeast(0)
-        val yOffset = if (placeAtTop) marginPx else extraImeClearancePx + marginPx
+        val yOffset = if (placeAtTop) marginPx else extraImeClearancePx + dpClearancePx(density)
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -194,6 +219,8 @@ class QuestionCardOverlay(
             }
         }
     }
+
+    private fun dpClearancePx(density: Float): Int = (88 * density).toInt()
 
     private companion object {
         const val TAG = "QuestionCardOverlay"
@@ -220,8 +247,9 @@ private fun QuestionCard(
     val uiState by ZaraOverlayController.state.collectAsState()
     var compact by remember(question.id) { mutableStateOf(false) }
 
-    val (_, screenH) = remember(ctx, uiState.isLandscape) { ScreenGeometry.realSizePx(ctx) }
-    val sysInsets = remember(ctx, uiState.isLandscape) { ScreenGeometry.safeSystemInsetsPx(ctx) }
+    val metricCtx = remember(ctx) { ScreenGeometry.windowHostContext(ctx) }
+    val (_, screenH) = remember(metricCtx, uiState.isLandscape) { ScreenGeometry.realSizePx(metricCtx) }
+    val sysInsets = remember(metricCtx, uiState.isLandscape) { ScreenGeometry.safeSystemInsetsPx(metricCtx) }
     val desiredFraction = if (compact) 0.28f else 0.56f
     val maxCardHeightPx = remember(screenH, sysInsets, uiState.imeBottomInsetPx, uiState.imeRect, compact) {
         ZaraOverlayGeometry.maxFloatingCardHeightPx(
@@ -240,6 +268,7 @@ private fun QuestionCard(
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             SwipeableFloatingCard(
                 cardKey = question.id,
+                enabled = uiState.swipeCardsEnabled,
                 modifier = Modifier
                     .padding(horizontal = 12.dp)
                     .widthIn(max = 520.dp)
@@ -259,7 +288,7 @@ private fun QuestionCard(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "Zara AI needs to know · swipe to hide",
+                            if (uiState.swipeCardsEnabled) "Zara AI needs to know · swipe to hide" else "Zara AI needs to know",
                             color = Ui.textSecondary,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -299,6 +328,7 @@ private fun QuestionCard(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .weight(1f, fill = false)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {

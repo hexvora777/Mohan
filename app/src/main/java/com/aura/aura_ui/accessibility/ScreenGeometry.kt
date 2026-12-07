@@ -1,9 +1,13 @@
 package com.aura.aura_ui.accessibility
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.util.DisplayMetrics
+import android.view.ContextThemeWrapper
+import android.view.Display
 import android.view.WindowManager
+import com.aura.aura_ui.R
 
 /**
  * The single source of truth for "how big is the screen, in the coordinate space
@@ -99,29 +103,62 @@ object ScreenGeometry {
      */
     fun bottomSafeInsetPx(context: Context): Int = safeSystemInsetsPx(context).bottom
 
-    /** Safe system-bar + display-cutout insets on all four display edges in real pixels. */
-    fun safeSystemInsetsPx(context: Context): com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-                ?: return@runCatching com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx()
-            val insets = wm.currentWindowMetrics.windowInsets
-            val mask = android.view.WindowInsets.Type.systemBars() or
-                android.view.WindowInsets.Type.displayCutout()
-            val i = insets.getInsetsIgnoringVisibility(mask)
-            com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(
-                left = i.left,
-                top = i.top,
-                right = i.right,
-                bottom = i.bottom,
-            )
+    /**
+     * Returns a display-bound UI Context safe for creating overlay `ComposeView`s, reading
+     * `WindowManager` window metrics, and resolving display configuration without triggering OEM
+     * legacy `COMPATIBLE_WINDOW` scaling or bare-Service WindowMetrics issues on API 30-36+.
+     */
+    fun windowHostContext(
+        context: Context,
+        themeResId: Int = R.style.Theme_Aura_Transparent,
+    ): Context {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val displayCtx = if (display != null) context.createDisplayContext(display) else context
+        val windowCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                displayCtx.createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            }.getOrElse { displayCtx }
         } else {
-            val statusId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-            val navId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
-            val top = if (statusId > 0) context.resources.getDimensionPixelSize(statusId) else 0
-            val bottom = if (navId > 0) context.resources.getDimensionPixelSize(navId) else 0
-            com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(top = top, bottom = bottom)
+            displayCtx
         }
-    }.getOrDefault(com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx())
+        return ContextThemeWrapper(windowCtx, themeResId)
+    }
+
+    /** Safe system-bar + display-cutout insets on all four display edges in real pixels. */
+    fun safeSystemInsetsPx(context: Context): com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx {
+        val dimenTop = run {
+            val statusId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+            if (statusId > 0) context.resources.getDimensionPixelSize(statusId) else 0
+        }
+        val dimenBottom = run {
+            val navId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (navId > 0) context.resources.getDimensionPixelSize(navId) else 0
+        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                    ?: return@runCatching com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(
+                        top = dimenTop,
+                        bottom = dimenBottom,
+                    )
+                val insets = wm.currentWindowMetrics.windowInsets
+                val mask = android.view.WindowInsets.Type.systemBars() or
+                    android.view.WindowInsets.Type.displayCutout()
+                val i = insets.getInsetsIgnoringVisibility(mask)
+                com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(
+                    left = i.left,
+                    top = maxOf(i.top, dimenTop),
+                    right = i.right,
+                    bottom = maxOf(i.bottom, dimenBottom),
+                )
+            } else {
+                com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(top = dimenTop, bottom = dimenBottom)
+            }
+        }.getOrElse {
+            com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(top = dimenTop, bottom = dimenBottom)
+        }
+    }
 
     /** Current IME (keyboard) bottom inset reported by [WindowManager] metrics, if any. */
     fun imeBottomInsetPx(context: Context): Int = runCatching {

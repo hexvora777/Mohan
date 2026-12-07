@@ -49,8 +49,10 @@ object ZaraOverlayController {
         val compactMode: Boolean = false,
         val floatingCardsEnabled: Boolean = true,
         val floatingCardExpanded: Boolean = false,
-        val floatingCardAtTop: Boolean = true,
+        val floatingCardAtTop: Boolean = false,
         val smartAvoidanceEnabled: Boolean = true,
+        val movablePillEnabled: Boolean = true,
+        val swipeCardsEnabled: Boolean = true,
         val dismissedCardKeys: Set<String> = emptySet(),
         val dismissedQuestionId: String? = null,
         val undoCandidate: DismissedCardUndo? = null,
@@ -103,7 +105,7 @@ object ZaraOverlayController {
                 compactMode = kv.getBoolean(K_COMPACT, false),
                 floatingCardsEnabled = kv.getBoolean(K_CARDS_ENABLED, true),
                 floatingCardExpanded = kv.getBoolean(K_CARD_EXPANDED, false),
-                floatingCardAtTop = kv.getBoolean(K_CARD_AT_TOP, true),
+                floatingCardAtTop = kv.getBoolean(K_CARD_AT_TOP, false),
                 smartAvoidanceEnabled = kv.getBoolean(K_SMART_AVOIDANCE, true),
             )
         }
@@ -213,6 +215,14 @@ object ZaraOverlayController {
         ensureStore(context)
         store?.putBoolean(K_SMART_AVOIDANCE, enabled)
         _state.update { it.copy(smartAvoidanceEnabled = enabled) }
+    }
+
+    fun setMovablePillEnabled(enabled: Boolean) {
+        _state.update { it.copy(movablePillEnabled = enabled) }
+    }
+
+    fun setSwipeCardsEnabled(enabled: Boolean) {
+        _state.update { it.copy(swipeCardsEnabled = enabled) }
     }
 
     /** Visually dismiss a report/response card without cancelling AI work, history, or tasks. */

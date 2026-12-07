@@ -280,4 +280,48 @@ class ZaraOverlayMovableTest {
         waiter.join()
         assertNull(broker.pending.value)
     }
+
+    @Test
+    fun `overlay recovery defaults enable safe movable pill swipe cards and non-top card dock`() {
+        val defaults = ZaraOverlayController.UiState()
+        assertTrue(defaults.movablePillEnabled)
+        assertTrue(defaults.swipeCardsEnabled)
+        assertFalse("Top dock default risks Vivo notch/statusStrip collision", defaults.floatingCardAtTop)
+        assertEquals(ZaraOverlayGeometry.DEFAULT_NORM_Y, defaults.portraitNormY, 0.001f)
+        assertTrue(defaults.portraitNormY >= 0.90f)
+    }
+
+    @Test
+    fun `resolvePillWindowWidthPx bounds width safely across compact normal and inline fallback modes`() {
+        val insets = ZaraOverlayGeometry.InsetsPx()
+        val compact = ZaraOverlayGeometry.resolvePillWindowWidthPx(
+            screenW = 1080,
+            systemInsets = insets,
+            marginPx = 18,
+            density = 3f,
+            compactMode = true,
+            hasInlineAuxiliaryCard = false,
+        )
+        assertEquals(630, compact)
+
+        val expanded = ZaraOverlayGeometry.resolvePillWindowWidthPx(
+            screenW = 1080,
+            systemInsets = insets,
+            marginPx = 18,
+            density = 3f,
+            compactMode = false,
+            hasInlineAuxiliaryCard = false,
+        )
+        assertEquals(1044, expanded)
+
+        val fallbackCard = ZaraOverlayGeometry.resolvePillWindowWidthPx(
+            screenW = 1440,
+            systemInsets = insets,
+            marginPx = 18,
+            density = 3f,
+            compactMode = true,
+            hasInlineAuxiliaryCard = true,
+        )
+        assertEquals(1404, fallbackCard)
+    }
 }

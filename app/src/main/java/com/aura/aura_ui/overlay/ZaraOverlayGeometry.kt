@@ -69,9 +69,29 @@ object ZaraOverlayGeometry {
         val direction: SwipeDirection? = null,
     )
 
-    /** Default normalized anchor (horizontally centered, above bottom composers/nav). */
+    /** Default normalized anchor (horizontally centered, bottom-docked clear of navigation bars). */
     const val DEFAULT_NORM_X = 0.5f
-    const val DEFAULT_NORM_Y = 0.80f
+    const val DEFAULT_NORM_Y = 0.96f
+
+    /** Compute explicit non-zero window width in pixels for the Voice Waveform Pill. */
+    fun resolvePillWindowWidthPx(
+        screenW: Int,
+        systemInsets: InsetsPx,
+        marginPx: Int,
+        density: Float,
+        compactMode: Boolean,
+        hasInlineAuxiliaryCard: Boolean = false,
+    ): Int {
+        val d = density.coerceAtLeast(1f)
+        val avail = (screenW - systemInsets.left - systemInsets.right - marginPx * 2)
+            .coerceAtLeast(minOf(screenW, (200f * d).roundToInt()))
+        val maxTarget = when {
+            compactMode && !hasInlineAuxiliaryCard -> (210f * d).roundToInt()
+            hasInlineAuxiliaryCard -> (480f * d).roundToInt()
+            else -> (360f * d).roundToInt()
+        }
+        return minOf(avail, maxTarget).coerceAtLeast(minOf(screenW.coerceAtLeast(1), 160))
+    }
 
     /** Compute usable window-origin `(x, y)` bounds for a window of size `(viewW, viewH)`. */
     fun computeSafeFrame(
