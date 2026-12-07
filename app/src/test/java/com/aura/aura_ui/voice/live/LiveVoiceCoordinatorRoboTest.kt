@@ -3,6 +3,7 @@ package com.aura.aura_ui.voice.live
 import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import com.aura.aura_ui.agent.conversation.CompanionConfig
 import com.aura.aura_ui.agent.conversation.LiveModelResolver
 import com.aura.aura_ui.agent.llm.LlmEndpointCatalog
@@ -72,7 +73,12 @@ class LiveVoiceCoordinatorRoboTest {
                 },
             )
             loop.start(greet = false)
-            delay(150L)
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (loop.livePhase.value != LiveSessionPhase.ERROR && System.currentTimeMillis() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(20L)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
 
             assertEquals(LiveSessionPhase.ERROR, loop.livePhase.value)
             assertEquals(VoiceLoop.Phase.OFF, loop.phase.value)
