@@ -409,6 +409,32 @@ class AgentCore private constructor(private val app: Context) {
         }
     }
 
+    /** Ensure surface thread id exists for Gemini Live session continuity. */
+    suspend fun ensureSurfaceThreadId(): String = surfaceThread()
+
+    /** Expose catalog tool specs for Gemini Live function declarations. */
+    internal suspend fun liveToolSpecs(): List<ToolSpec> = hub.liveCatalogSpecs()
+
+    /**
+     * Execute one Gemini Live tool call through AURA's unified [ToolHub] + [SafetyGate] +
+     * [AskUserBroker] pipeline (adding the surface thread so HITL confirmation prompts render
+     * on the overlay if needed).
+     */
+    internal suspend fun runLiveToolCall(
+        turn: TurnState,
+        name: String,
+        args: kotlinx.serialization.json.JsonObject,
+    ): ToolOutcome {
+        surfaceThreads += turn.threadId
+        return try {
+            hub.runLiveStep(turn, name, args)
+                ?: ToolOutcome("Unknown tool '$name'.", isError = true)
+        } finally {
+            turn.stopWatching()
+            surfaceThreads -= turn.threadId
+        }
+    }
+
     /**
      * Run one request behind the call shape of the agent under `agent/`, so the overlay and the
      * voice companion can use either agent.

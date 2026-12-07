@@ -9,6 +9,25 @@ package com.aura.aura_ui.voice
  *   [open] once, then any number of [listen] / [say]; [close] ends it for good.
  * - Change together: [VoiceLoop], the only caller.
  */
+import com.aura.aura_ui.voice.live.LiveFailure
+
+/**
+ * Authoritative lifecycle states for an authentic Gemini Live bidirectional voice session.
+ */
+enum class LiveSessionPhase {
+    IDLE,
+    WAKE_WORD_DETECTED,
+    CONNECTING,
+    LIVE_ACTIVE,
+    USER_SPEAKING,
+    GEMINI_SPEAKING,
+    TOOL_EXECUTING,
+    INTERRUPTED,
+    RECONNECTING,
+    SESSION_ENDED,
+    ERROR,
+}
+
 interface VoiceIo {
 
     interface Listener {
@@ -18,7 +37,7 @@ interface VoiceIo {
         /** What has been heard so far of the current utterance; replaced, not appended. */
         fun onHearing(partial: String) {}
 
-        /** One finished utterance. */
+        /** One finished utterance (used by LocalVoice for unary agent execution). */
         fun onHeard(text: String) {}
 
         /** The words AURA has said so far of the current reply. */
@@ -50,9 +69,27 @@ interface VoiceIo {
 
         /** Prolonged ambient noise with no real speech detected — listener should return to standby. */
         fun onIdleNoiseTimeout() {}
+
+        /** Authentic Gemini Live lifecycle transition (authoritative session coordinator). */
+        fun onLivePhase(phase: LiveSessionPhase, detail: String = "") {}
+
+        /** Resolved Gemini Live model name announced once WebSocket setup completes. */
+        fun onLiveModelResolved(modelName: String, displayLabel: String) {}
+
+        /** Native Gemini Live finalized user transcript (no unary STT/LLM hop needed). */
+        fun onLiveUserTranscriptFinal(transcript: String) {}
+
+        /** Native Gemini Live assistant turn finalized (matches audio spoken directly by Gemini). */
+        fun onLiveAssistantTurnCompleted(transcript: String, completed: Boolean) {}
+
+        /** Native Gemini Live tool call start/completion visibility for overlay pills and chat steps. */
+        fun onLiveToolEvent(toolName: String, running: Boolean, ok: Boolean, summary: String) {}
+
+        /** Typed Gemini Live failure (never silently masked by fallback to LocalVoice). */
+        fun onLiveFailure(failure: LiveFailure) {}
     }
 
-    /** Connect or load. False when this voice cannot work now; [Listener.onTrouble] says why. */
+    /** Connect or load. False when this voice cannot work now; [Listener.onTrouble] or [Listener.onLiveFailure] says why. */
     suspend fun open(): Boolean
 
     /** Open or close the microphone. Closed means nothing is heard or sent anywhere. */
@@ -62,6 +99,9 @@ interface VoiceIo {
 
     /** True when the mic can stay open safely during speech (hardware/AEC duplex), false for Android SpeechRecognizer. */
     val supportsBargeIn: Boolean get() = true
+
+    /** Send an explicit user text turn directly over a live conversational session (if supported). */
+    fun sendUserText(text: String) {}
 
     /** Speak [text]. A reply already playing is replaced. */
     fun say(text: String)

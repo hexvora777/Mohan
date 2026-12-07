@@ -461,13 +461,13 @@ private fun Hint(text: String, scheme: MonoScheme) {
     )
 }
 
-/** The Live model, which is fixed: AURA's voice is tuned for Gemini 3.8 Live and nothing else. */
+/** Dynamically resolved Gemini Live model with native audio & real-time tool calling. */
 @Composable
 private fun LiveModelRow(scheme: MonoScheme, modifier: Modifier = Modifier) {
     Column(modifier) {
-        Text("Gemini 3.8 Live", style = MaterialTheme.typography.bodyLarge, color = scheme.textPrimary)
+        Text("Gemini Live (Auto-resolved)", style = MaterialTheme.typography.bodyLarge, color = scheme.textPrimary)
         Text(
-            "Speech in and out only; Zara AI's agent does the thinking.",
+            "Real-time bidirectional audio, voice activity detection, barge-in, and native Android tool execution.",
             style = MaterialTheme.typography.bodySmall,
             color = scheme.textSecondary,
         )

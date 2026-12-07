@@ -573,14 +573,90 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private var lastConnectedChipMs = 0L
 
     /**
-     * The voice conversation: Gemini 3.8 Live, or the on-phone voices, as ears and mouth only;
-     * AgentCore stays the brain.
-     * - Contract: opened only by the AURA button and the wake word ([showOverlayAndStartListening]).
-     *   A typed or handed-off task never opens it, so it never speaks.
+     * The voice conversation: authentic Gemini Live API (`LiveVoice` over BidiGenerateContent
+     * WebSocket with native audio & function calling) or explicit On-device mode (`LocalVoice`).
+     * Never falls back silently when Gemini Live fails.
      */
+    @Volatile private var lastLiveUserTranscriptForMirror: String = ""
+    @Volatile private var lastLiveModelLabelForDiagnostics: String = "gemini-live"
+
     private val voiceLoopLazy = lazy {
-        com.aura.aura_ui.voice.VoiceLoop(applicationContext, serviceScope) { heard -> onVoiceHeard(heard) }
-            .also(::followVoice)
+        com.aura.aura_ui.voice.VoiceLoop(
+            applicationContext,
+            serviceScope,
+            { heard -> onVoiceHeard(heard) },
+            liveCallbacks = object : com.aura.aura_ui.voice.VoiceLoop.LiveTurnCallbacks {
+                override fun onUserTranscriptFinal(transcript: String) {
+                    val stripped = com.aura.aura_ui.zara.ZaraTamilCommandEngine.stripLeadingWakePhrase(transcript)
+                    val effectiveText = if (stripped.isNotBlank()) stripped else transcript
+                    conversationViewModel.addRecentCommand(effectiveText)
+                    if (answerPendingQuestion(effectiveText)) return
+                    lastLiveUserTranscriptForMirror = effectiveText
+                    conversationViewModel.clearAgentOutputs()
+                    conversationViewModel.clearAgentSteps()
+                    conversationViewModel.finalizeStreamingUserMessage(effectiveText)
+                    conversationViewModel.updatePartialTranscript("")
+                    com.aura.aura_ui.zara.VoiceSessionContext.shared.recordUserTurn(
+                        effectiveText,
+                        intent = "GEMINI_LIVE",
+                    )
+                }
+
+                override fun onAssistantSpeechPartial(fullText: String) {
+                    conversationViewModel.startOrUpdateStreamingAiMessage(fullText)
+                    com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(fullText)
+                }
+
+                override fun onAssistantTurnCompleted(transcript: String, completed: Boolean) {
+                    val clean = transcript.trim()
+                    if (clean.isNotEmpty()) {
+                        val modelLabel = lastLiveModelLabelForDiagnostics
+                        ZaraOverlayDiagnostics.geminiResponseReceived("gemini_live", modelLabel, clean.length, isError = !completed)
+                        conversationViewModel.finalizeStreamingAiMessage(clean)
+                        ZaraOverlayDiagnostics.responseRendered("conversation_view_model_live", "gemini_live", clean.length, drawn = true)
+                        com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(clean)
+                        com.aura.aura_ui.zara.VoiceSessionContext.shared.recordAssistantTurn(
+                            clean,
+                            actionSummary = "GEMINI_LIVE",
+                        )
+                        val userTurn = lastLiveUserTranscriptForMirror
+                        if (userTurn.isNotBlank()) {
+                            serviceScope.launch(Dispatchers.IO) {
+                                com.aura.aura_ui.agentcore.AgentCore.get(this@AuraOverlayService)
+                                    .mirrorSurfaceTurn(userTurn, clean)
+                            }
+                        }
+                    } else if (!completed) {
+                        conversationViewModel.cancelStreamingMessages()
+                    }
+                }
+
+                override fun onToolEvent(toolName: String, running: Boolean, ok: Boolean, summary: String) {
+                    if (running) {
+                        conversationViewModel.startAgentStep(toolName, toolToVerb(toolName), summary)
+                        com.aura.aura_ui.island.OriginIslandController.startThinking(this@AuraOverlayService, toolToVerb(toolName))
+                    } else if (ok) {
+                        conversationViewModel.completeAgentStep(toolName, summary.take(80))
+                    } else {
+                        conversationViewModel.failAgentStep(toolName, summary.take(80))
+                    }
+                }
+
+                override fun onModelResolved(modelName: String, displayLabel: String) {
+                    lastLiveModelLabelForDiagnostics = modelName
+                    conversationViewModel.updateProcessingContext("Gemini Live · $displayLabel")
+                }
+
+                override fun onLiveFailure(failure: com.aura.aura_ui.voice.live.LiveFailure) {
+                    val tamil = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(this@AuraOverlayService)
+                    val localized = failure.localizedMessage(tamil)
+                    ZaraOverlayDiagnostics.overlayError("gemini_live.${failure.kind.name}", failure.technicalDetail)
+                    conversationViewModel.setError(localized)
+                    com.aura.aura_ui.services.AgentStatusRegistry.setSpoken(localized)
+                    com.aura.aura_ui.island.OriginIslandController.setStandby(this@AuraOverlayService)
+                }
+            },
+        ).also(::followVoice)
     }
     private val voiceLoop get() = voiceLoopLazy.value
 
@@ -1556,7 +1632,14 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 }
         }
         serviceScope.launch { loop.level.collect { audioAmplitude.floatValue = it } }
-        serviceScope.launch { loop.hearing.collect { conversationViewModel.updatePartialTranscript(it) } }
+        serviceScope.launch {
+            loop.hearing.collect { partial ->
+                conversationViewModel.updatePartialTranscript(partial)
+                if (loop.usesLive && partial.isNotBlank()) {
+                    conversationViewModel.startOrUpdateStreamingUserMessage(partial)
+                }
+            }
+        }
         serviceScope.launch {
             loop.trouble.collect { it?.let(conversationViewModel::addAssistantMessage) }
         }
@@ -2089,8 +2172,21 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         if (_isMinimized.value && AskUserBroker.shared.pending.value != null) restoreOverlay()
         if (!wakeCommand.isNullOrBlank()) {
             hasGreetedThisSession = true
-            if (!voiceOn) voiceLoop.start(greet = false, listenOnOpen = false)
-            onVoiceHeard(wakeCommand)
+            val cfg = com.aura.aura_ui.agent.conversation.CompanionConfig(applicationContext)
+            if (cfg.useGeminiLive && !cfg.byokKey().isNullOrBlank()) {
+                val stripped = com.aura.aura_ui.zara.ZaraTamilCommandEngine.stripLeadingWakePhrase(wakeCommand)
+                val effectiveCmd = stripped.ifBlank { wakeCommand }
+                conversationViewModel.addRecentCommand(effectiveCmd)
+                conversationViewModel.clearAgentOutputs()
+                conversationViewModel.clearAgentSteps()
+                conversationViewModel.addUserMessage(effectiveCmd)
+                conversationViewModel.updatePhase(ConversationPhase.THINKING)
+                lastLiveUserTranscriptForMirror = effectiveCmd
+                voiceLoop.start(greet = false, listenOnOpen = true, initialUserTurn = effectiveCmd)
+            } else {
+                if (!voiceOn) voiceLoop.start(greet = false, listenOnOpen = false)
+                onVoiceHeard(wakeCommand)
+            }
             return
         }
         val shouldGreet = !hasGreetedThisSession &&
@@ -3544,6 +3640,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             onMicClick = {
                 // The Zara AI button: starts listening when off/idle, interrupts speech to listen
                 // immediately when speaking, or pauses mic capture cleanly into Standby when already listening.
+                conversationViewModel.clearError()
                 when {
                     !voiceOn -> {
                         val greet = !hasGreetedThisSession &&
