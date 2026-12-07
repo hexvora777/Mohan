@@ -324,6 +324,19 @@ class Phase1RepairVerificationTest {
         val deniedOpen = filesBridge.openFile("content://com.android.contacts/contacts/1")
         assertFalse(deniedOpen.success)
 
+        // Movable Voice Pill & Floating Card SharedPreferences persistence roundtrip
+        com.aura.aura_ui.overlay.ZaraOverlayController.hydrate(app)
+        com.aura.aura_ui.overlay.ZaraOverlayController.commitManualPosition(app, 0.22f, 0.33f, landscape = false)
+        com.aura.aura_ui.overlay.ZaraOverlayController.setCompactMode(app, true)
+        com.aura.aura_ui.overlay.ZaraOverlayController.setFloatingCardsEnabled(app, false)
+        assertEquals(0.22f, com.aura.aura_ui.overlay.ZaraOverlayController.state.value.portraitNormX, 0.001f)
+        assertEquals(0.33f, com.aura.aura_ui.overlay.ZaraOverlayController.state.value.portraitNormY, 0.001f)
+        assertTrue(com.aura.aura_ui.overlay.ZaraOverlayController.state.value.compactMode)
+        assertFalse(com.aura.aura_ui.overlay.ZaraOverlayController.state.value.floatingCardsEnabled)
+        com.aura.aura_ui.overlay.ZaraOverlayController.setCompactMode(app, false)
+        com.aura.aura_ui.overlay.ZaraOverlayController.setFloatingCardsEnabled(app, true)
+        com.aura.aura_ui.overlay.ZaraOverlayController.resetPositions(app)
+
         // Default approvalMode allows direct owner-dictated sends without extra confirmation.
         assertEquals(
             com.aura.aura_ui.agentcore.ApprovalMode.HANDS_FREE,

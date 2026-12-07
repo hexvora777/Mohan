@@ -2,6 +2,7 @@ package com.aura.aura_ui.presentation.overlay
 
 import android.content.Context
 import android.graphics.PixelFormat
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -10,42 +11,64 @@ import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.semantics.Role
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.UnfoldLess
+import androidx.compose.material.icons.outlined.UnfoldMore
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.aura.aura_ui.accessibility.ScreenGeometry
 import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.agent.hitl.PendingQuestion
+import com.aura.aura_ui.overlay.ZaraOverlayController
+import com.aura.aura_ui.overlay.ZaraOverlayGeometry
 import com.aura.aura_ui.ui.theme.Mono
 
 /**
@@ -71,9 +94,11 @@ class QuestionCardOverlay(
     private val savedStateOwner: SavedStateRegistryOwner,
     private val onType: () -> Unit,
     private val onSpeak: () -> Unit,
+    private val onSwipeHide: (questionId: String) -> Unit = {},
 ) {
     private var windowManager: WindowManager? = null
     private var view: ComposeView? = null
+    private var currentAtTop: Boolean = true
 
     /**
      * True while the card is up as an accessibility overlay, the top window layer: nothing the app
@@ -89,16 +114,43 @@ class QuestionCardOverlay(
             Log.e(TAG, "Cannot show the question — no accessibility service and no overlay permission")
             return
         }
+        ZaraOverlayController.hydrate(context)
+        currentAtTop = ZaraOverlayController.state.value.floatingCardAtTop
         val host: Context = a11y ?: context
         val wm = host.getSystemService(WindowManager::class.java) ?: return
         val compose = ComposeView(host).apply {
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(savedStateOwner)
-            setContent { QuestionCard(question, onType, onSpeak) }
+            setContent {
+                QuestionCard(
+                    question = question,
+                    onType = onType,
+                    onSpeak = onSpeak,
+                    onSwipeDismiss = {
+                        // Visual-only dismissal: never resolves or cancels AskUserBroker question.
+                        onSwipeHide(question.id)
+                        hide()
+                    },
+                    onTogglePlacement = {
+                        val nextAtTop = !currentAtTop
+                        currentAtTop = nextAtTop
+                        ZaraOverlayController.setFloatingCardAtTop(context, nextAtTop)
+                        reposition(trusted = onTop)
+                    },
+                )
+            }
         }
         runCatching { wm.addView(compose, layoutParams(trusted = a11y != null)) }
             .onSuccess { view = compose; windowManager = wm; onTop = a11y != null }
             .onFailure { Log.e(TAG, "Question card rejected by WindowManager: ${it.message}") }
+    }
+
+    /** Re-apply safe placement on configuration, rotation, or IME changes without destroying view. */
+    fun reposition(trusted: Boolean = onTop) {
+        val v = view ?: return
+        val wm = windowManager ?: return
+        currentAtTop = ZaraOverlayController.state.value.floatingCardAtTop
+        runCatching { wm.updateViewLayout(v, layoutParams(trusted)) }
     }
 
     fun hide() {
@@ -115,6 +167,19 @@ class QuestionCardOverlay(
 
     private fun layoutParams(trusted: Boolean): WindowManager.LayoutParams {
         val density = context.resources.displayMetrics.density
+        val insets = ScreenGeometry.safeSystemInsetsPx(context)
+        val (_, screenH) = ScreenGeometry.realSizePx(context)
+        val uiState = ZaraOverlayController.state.value
+        val imeHeight = maxOf(
+            uiState.imeBottomInsetPx,
+            uiState.imeRect?.takeIf { it.height > 0 }?.let { (screenH - it.top).coerceAtLeast(0) } ?: 0,
+        )
+        val placeAtTop = currentAtTop
+        val marginPx = (TOP_MARGIN_DP * density).toInt()
+        // Window uses standard layout frame (outside status bar/cutout/nav bar), so only add
+        // extra bottom clearance when an open IME rises above the navigation bar inset.
+        val extraImeClearancePx = (imeHeight - insets.bottom).coerceAtLeast(0)
+        val yOffset = if (placeAtTop) marginPx else extraImeClearancePx + marginPx
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -122,8 +187,11 @@ class QuestionCardOverlay(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP
-            y = (TOP_MARGIN_DP * density).toInt()
+            gravity = (if (placeAtTop) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL
+            y = yOffset
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+            }
         }
     }
 
@@ -139,41 +207,126 @@ private val Ui: com.aura.aura_ui.ui.theme.MonoScheme
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QuestionCard(question: PendingQuestion, onType: () -> Unit, onSpeak: () -> Unit) {
+private fun QuestionCard(
+    question: PendingQuestion,
+    onType: () -> Unit,
+    onSpeak: () -> Unit,
+    onSwipeDismiss: () -> Unit,
+    onTogglePlacement: () -> Unit,
+) {
     val broker = AskUserBroker.shared
-    val enter = remember { MutableTransitionState(false).apply { targetState = true } }
+    val ctx = LocalContext.current
+    val density = LocalDensity.current
+    val uiState by ZaraOverlayController.state.collectAsState()
+    var compact by remember(question.id) { mutableStateOf(false) }
+
+    val (_, screenH) = remember(ctx, uiState.isLandscape) { ScreenGeometry.realSizePx(ctx) }
+    val sysInsets = remember(ctx, uiState.isLandscape) { ScreenGeometry.safeSystemInsetsPx(ctx) }
+    val desiredFraction = if (compact) 0.28f else 0.56f
+    val maxCardHeightPx = remember(screenH, sysInsets, uiState.imeBottomInsetPx, uiState.imeRect, compact) {
+        ZaraOverlayGeometry.maxFloatingCardHeightPx(
+            screenH = screenH,
+            systemInsets = sysInsets,
+            imeBottomInsetPx = uiState.imeBottomInsetPx,
+            imeRect = uiState.imeRect,
+            marginPx = with(density) { 24.dp.roundToPx() },
+            desiredFraction = desiredFraction,
+        )
+    }
+    val maxCardHeightDp = with(density) { maxCardHeightPx.toDp() }.coerceAtLeast(140.dp)
+
+    val enter = remember(question.id) { MutableTransitionState(false).apply { targetState = true } }
     AnimatedVisibility(visibleState = enter, enter = fadeIn() + slideInVertically { -it / 3 }) {
-        Column(
-            Modifier
-                .padding(horizontal = 12.dp)
-                .fillMaxWidth()
-                .shadow(18.dp, Mono.ShapeCard)
-                .clip(Mono.ShapeCard)
-                .background(Ui.card)
-                .border(1.dp, Ui.outline, Mono.ShapeCard)
-                .padding(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row {
-                Text("Zara AI needs to know", color = Ui.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                Text(
-                    "Skip",
-                    color = Ui.textSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.clickable { broker.dismiss(question.id) },
-                )
-            }
-            Text(question.question, color = Ui.textPrimary, fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.Medium)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                question.options.forEach { option ->
-                    val isPrimary = option.equals("Send", ignoreCase = true) ||
-                        option.equals("Allow", ignoreCase = true) ||
-                        option.equals("Approve", ignoreCase = true) ||
-                        question.options.none { it.equals("Send", ignoreCase = true) || it.equals("Allow", ignoreCase = true) }
-                    Chip(option, filled = isPrimary) { broker.answer(question.id, option) }
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            SwipeableFloatingCard(
+                cardKey = question.id,
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth(),
+                onSwipeDismiss = { onSwipeDismiss() },
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxCardHeightDp)
+                        .shadow(18.dp, Mono.ShapeCard)
+                        .clip(Mono.ShapeCard)
+                        .background(Ui.card)
+                        .border(1.dp, Ui.outline, Mono.ShapeCard)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Zara AI needs to know · swipe to hide",
+                            color = Ui.textSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.SwapVert,
+                            contentDescription = "Move card top or bottom",
+                            tint = Ui.textSecondary,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clickable(onClick = onTogglePlacement)
+                                .padding(3.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = if (compact) Icons.Outlined.UnfoldMore else Icons.Outlined.UnfoldLess,
+                            contentDescription = if (compact) "Expand card" else "Compact card",
+                            tint = Ui.textSecondary,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clickable { compact = !compact }
+                                .padding(3.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Skip",
+                            color = Ui.textSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { broker.dismiss(question.id) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            question.question,
+                            color = Ui.textPrimary,
+                            fontSize = if (compact) 15.sp else 17.sp,
+                            lineHeight = if (compact) 21.sp else 23.sp,
+                            maxLines = if (compact) 3 else Int.MAX_VALUE,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            question.options.forEach { option ->
+                                val isPrimary = option.equals("Send", ignoreCase = true) ||
+                                    option.equals("Allow", ignoreCase = true) ||
+                                    option.equals("Approve", ignoreCase = true) ||
+                                    question.options.none { it.equals("Send", ignoreCase = true) || it.equals("Allow", ignoreCase = true) }
+                                Chip(option, filled = isPrimary) { broker.answer(question.id, option) }
+                            }
+                            Chip("Type", filled = false, onClick = onType)
+                            Chip("Speak", filled = false, onClick = onSpeak)
+                        }
+                    }
                 }
-                Chip("Type", filled = false, onClick = onType)
-                Chip("Speak", filled = false, onClick = onSpeak)
             }
         }
     }

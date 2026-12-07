@@ -97,13 +97,36 @@ object ScreenGeometry {
      * @return 0 if insets cannot be read (API < 30, or no active window) —
      *   falls back to the old fixed-margin behaviour rather than guessing.
      */
-    fun bottomSafeInsetPx(context: Context): Int = runCatching {
+    fun bottomSafeInsetPx(context: Context): Int = safeSystemInsetsPx(context).bottom
+
+    /** Safe system-bar + display-cutout insets on all four display edges in real pixels. */
+    fun safeSystemInsetsPx(context: Context): com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                ?: return@runCatching com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx()
+            val insets = wm.currentWindowMetrics.windowInsets
+            val mask = android.view.WindowInsets.Type.systemBars() or
+                android.view.WindowInsets.Type.displayCutout()
+            val i = insets.getInsetsIgnoringVisibility(mask)
+            com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(
+                left = i.left,
+                top = i.top,
+                right = i.right,
+                bottom = i.bottom,
+            )
+        } else {
+            val statusId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+            val navId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            val top = if (statusId > 0) context.resources.getDimensionPixelSize(statusId) else 0
+            val bottom = if (navId > 0) context.resources.getDimensionPixelSize(navId) else 0
+            com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx(top = top, bottom = bottom)
+        }
+    }.getOrDefault(com.aura.aura_ui.overlay.ZaraOverlayGeometry.InsetsPx())
+
+    /** Current IME (keyboard) bottom inset reported by [WindowManager] metrics, if any. */
+    fun imeBottomInsetPx(context: Context): Int = runCatching {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            ?: return@runCatching 0
-        val insets = wm.currentWindowMetrics.windowInsets
-        val mask = android.view.WindowInsets.Type.systemBars() or
-            android.view.WindowInsets.Type.displayCutout()
-        insets.getInsets(mask).bottom
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return 0
+        wm.currentWindowMetrics.windowInsets.getInsets(android.view.WindowInsets.Type.ime()).bottom
     }.getOrDefault(0)
 }

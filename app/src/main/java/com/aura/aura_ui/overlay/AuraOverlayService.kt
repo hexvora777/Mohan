@@ -9,6 +9,7 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.view.Display
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -20,7 +21,11 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -96,6 +101,7 @@ import com.aura.aura_ui.conversation.ConversationViewModel
 import com.aura.aura_ui.accessibility.AuraAccessibilityService
 import com.aura.aura_ui.accessibility.ScreenCapturePermissionActivity
 import com.aura.aura_ui.data.preferences.ThemeManager
+import com.aura.aura_ui.presentation.overlay.FloatingCardPayload
 import com.aura.aura_ui.presentation.screens.VoiceAssistantCallbacks
 import com.aura.aura_ui.presentation.screens.VoiceAssistantOverlay
 import com.aura.aura_ui.presentation.screens.VoiceAssistantState
@@ -195,17 +201,17 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // OxygenOS/OnePlus Live Alert chips truncate hard past ~15 chars.
         private const val CHIP_MAX_CHARS = 15
         private const val CHANNEL_ID_WORKING = "aura_working_channel" // For Live Alert / Dynamic Island
-        // IMPORTANCE_MIN channel for the idle FGS notification. Android requires
-        // every foreground service to post a notification; IMPORTANCE_MIN ones get
-        // tucked into the silent group at the bottom of the shade and never show
-        // as a card or heads-up — effectively invisible while still satisfying
-        // the FGS contract.
         private const val CHANNEL_ID_SILENT = "aura_overlay_silent"
+        private const val CHANNEL_ID_PILL_HIDDEN = "aura_overlay_pill_hidden"
         private const val ACTION_SHOW = "com.aura.SHOW_OVERLAY"
         const val ACTION_HIDE = "com.aura.HIDE_OVERLAY"
         private const val ACTION_SHOW_AND_LISTEN = "com.aura.SHOW_AND_LISTEN" // For wake word trigger
         private const val ACTION_MINIMIZE = "com.aura.MINIMIZE_OVERLAY"
         private const val ACTION_RESTORE = "com.aura.RESTORE_OVERLAY"
+        const val ACTION_RESTORE_PILL = "com.aura.RESTORE_PILL"
+        const val ACTION_HIDE_PILL = "com.aura.HIDE_PILL"
+        const val ACTION_RESTORE_CARD = "com.aura.RESTORE_CARD"
+        const val ACTION_TOGGLE_COMPACT = "com.aura.TOGGLE_COMPACT"
         const val ACTION_CANCEL_TASK = "com.aura.CANCEL_TASK"
 
         /**
@@ -359,6 +365,23 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         /** True while the overlay is up (shown or minimized) and may own the microphone. */
         fun isVisible(): Boolean = instance?.isOverlayVisible?.value == true
 
+        /** True when the visual Pill has been swiped/hidden while the session remains active. */
+        fun isPillHiddenByUser(): Boolean = ZaraOverlayController.state.value.pillHiddenByUser
+
+        /** Restore the visual Pill without interrupting voice capture, Live session, or tasks. */
+        fun restorePill(context: Context) {
+            val svc = instance
+            if (svc != null) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    svc.setPillVisuallyHidden(false)
+                } else {
+                    Handler(Looper.getMainLooper()).post { instance?.setPillVisuallyHidden(false) }
+                }
+                return
+            }
+            show(context, source = "restore_pill")
+        }
+
         /** True only while an overlay voice loop session is actively holding microphone resources. */
         fun isVoiceSessionActive(): Boolean = instance?.voiceOn == true
 
@@ -379,9 +402,30 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     // Service components
     private var windowManager: WindowManager? = null
 
+    private class OverlayHostLayout(context: Context) : FrameLayout(context) {
+        var latestRawX: Float = 0f
+        var latestRawY: Float = 0f
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            latestRawX = ev.rawX
+            latestRawY = ev.rawY
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
     /** Watches whether the overlay actually reached the screen; cancelled on teardown. */
     private var visibilityProbe: OverlayVisibilityProbe? = null
-    private var overlayView: ComposeView? = null
+    private var overlayView: OverlayHostLayout? = null
+
+    @Volatile private var isDraggingPill = false
+    private var dragStartRawX = 0f
+    private var dragStartRawY = 0f
+    private var dragStartWinX = 0
+    private var dragStartWinY = 0
+    private var lastAppliedPillX = Int.MIN_VALUE
+    private var lastAppliedPillY = Int.MIN_VALUE
+    private var pillHiddenForCapture = false
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     /** Longest a single agent step may go without a tool event before the guard lapses. */
     private val AGENT_DRIVING_MAX_MS = 90_000L
@@ -455,21 +499,46 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         com.aura.aura_ui.presentation.overlay.PausePillOverlay(this)
     }
 
-    /** The report card shown when a run ends or a remote run is paused; see [RemoteRun]. */
+    /** The report/response card shown at a non-blocking spot; see [RemoteRun] and [ZaraOverlayController]. */
     private val reportCard by lazy {
-        com.aura.aura_ui.presentation.overlay.RunReportOverlay(this, this, this) {
-            com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
-        }
+        com.aura.aura_ui.presentation.overlay.RunReportOverlay(
+            context = this,
+            lifecycleOwner = this,
+            savedStateOwner = this,
+            onClose = { com.aura.aura_ui.services.RemoteRun.shared.dismissReport() },
+            onSwipeDismiss = { cardKey, label ->
+                ZaraOverlayController.dismissFloatingCard(cardKey, label)
+                scheduleUndoBannerAutoClear()
+                renderStatusStrip(
+                    runActive = com.aura.aura_ui.services.ControlLockStore.shared.localRunning.value ||
+                        com.aura.aura_ui.services.RemoteRun.shared.active.value,
+                )
+            },
+        )
     }
 
     /** The `ask_user` question card at the top of the screen; see [startHitlObserver]. */
     private val questionCard by lazy {
         com.aura.aura_ui.presentation.overlay.QuestionCardOverlay(
-            this, this, this,
+            context = this,
+            lifecycleOwner = this,
+            savedStateOwner = this,
             onType = { answerByTyping() },
             onSpeak = { answerBySpeaking() },
+            onSwipeHide = { questionId ->
+                // Visual-only swipe dismissal: confirmation stays alive in AskUserBroker.
+                ZaraOverlayController.dismissQuestionCardVisually(questionId)
+                updateNotification(_isOverlayVisible.value)
+                renderStatusStrip(
+                    runActive = com.aura.aura_ui.services.ControlLockStore.shared.localRunning.value ||
+                        com.aura.aura_ui.services.RemoteRun.shared.active.value,
+                )
+            },
         )
     }
+
+    private var floatingCardsJob: Job? = null
+    private var undoClearJob: Job? = null
 
     /** Previous value of the paused flag, so the paused report fires on the edge only. */
     private var pausedWas = false
@@ -1122,7 +1191,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         agentDriving = false
         hitlAwaitingInput = false
         card?.let(com.aura.aura_ui.services.RemoteRun.shared::showOnDeviceReport)
-        if (!keepOverlayHidden) {
+        if (!keepOverlayHidden && !ZaraOverlayController.state.value.pillHiddenByUser) {
             if (_isMinimized.value) {
                 restoreOverlay()
             } else {
@@ -1339,7 +1408,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private fun releaseAgentControl() {
         agentDriving = false
         hitlAwaitingInput = false
-        if (_isMinimized.value) restoreOverlay() else setOverlayTouchable(true)
+        if (!ZaraOverlayController.state.value.pillHiddenByUser) {
+            if (_isMinimized.value) restoreOverlay() else setOverlayTouchable(true)
+        }
     }
 
     /**
@@ -1497,6 +1568,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        ZaraOverlayController.hydrate(applicationContext)
+        ZaraOverlayController.setOrientation(
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE,
+        )
+        ZaraOverlayController.setOverlayServiceActive(true)
 
         // Edge lighting must honour the saved value even when this service starts without
         // MainActivity having run — boot autostart, wake word. The observer's lifetime is
@@ -1583,26 +1659,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         val keyguard = getSystemService(android.app.KeyguardManager::class.java)
         AskUserBroker.shared.isLocked = { keyguard?.isDeviceLocked == true }
         startHitlObserver()
-        serviceScope.launch {
-            // A run that ended with this service down, such as one cancelled by closing AURA, is
-            // over: its card must not appear the next time AURA opens.
-            com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
-            com.aura.aura_ui.services.RemoteRun.shared.report.collect { report ->
-                if (report == null) {
-                    reportCard.hide()
-                } else if (report.onDevice) {
-                    // AURA's own runs show it on the prompt box instead (OverlayContent).
-                    reportCard.hide()
-                } else {
-                    // Compose's recomposer is paused below STARTED, and a remote run can bring
-                    // this service up through ACTION_ATTACH_RUN_SURFACE without showOverlay().
-                    if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                        lifecycleRegistry.currentState = Lifecycle.State.STARTED
-                    }
-                    reportCard.show(report)
-                }
-            }
-        }
+        startFloatingCardsObserver()
 
         // The chat overlay opening or closing changes the strip's answer too — a spoken
         // exchange with no tool call still belongs on screen.
@@ -1615,6 +1672,16 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             }
         }
 
+        // Keep WindowManager layout clamped cleanly when IME, smart-avoidance, or orientation updates arrive.
+        serviceScope.launch {
+            ZaraOverlayController.state
+                .map { Triple(it.imeBottomInsetPx, it.imeRect, it.contentObstacles) to Triple(it.compactMode, it.isLandscape, it.pillHiddenByUser) }
+                .distinctUntilChanged()
+                .collect {
+                    repositionAllOverlaysForEnvironment()
+                }
+        }
+
         // AURA's own windows must not appear in AURA's own screenshots. Perception would
         // give a white pill carrying a Cancel button a som_id on every single screen — and
         // the model could then tap it and cancel its own run.
@@ -1625,6 +1692,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     pausePill.setHiddenForCapture(true)
                     reportCard.setHiddenForCapture(true)
                     questionCard.setHiddenForCapture(true)
+                    val pv = overlayView
+                    if (pv != null && pv.visibility == View.VISIBLE) {
+                        pillHiddenForCapture = true
+                        pv.visibility = View.INVISIBLE
+                    }
                 }
 
                 override fun restoreAfterCapture() {
@@ -1632,6 +1704,13 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     pausePill.setHiddenForCapture(false)
                     reportCard.setHiddenForCapture(false)
                     questionCard.setHiddenForCapture(false)
+                    if (pillHiddenForCapture) {
+                        pillHiddenForCapture = false
+                        val st = ZaraOverlayController.state.value
+                        if (_isOverlayVisible.value && !_isMinimized.value && !st.pillHiddenByUser) {
+                            overlayView?.visibility = View.VISIBLE
+                        }
+                    }
                 }
 
                 // Only the controls: the status strip cannot swallow a gesture.
@@ -1641,6 +1720,13 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             }
 
         Log.i(TAG, "AuraOverlayService created")
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        ZaraOverlayController.setOrientation(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        // Recalculate safe overlay bounds & reposition directly via updateViewLayout without tearing down VoiceLoop.
+        repositionAllOverlaysForEnvironment()
     }
 
     /**
@@ -1698,6 +1784,19 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 wakeCommand = intent.getStringExtra(EXTRA_WAKE_COMMAND),
             )
             ACTION_HIDE -> hideOverlay()
+            ACTION_RESTORE_PILL -> {
+                if (!_isOverlayVisible.value && overlayView == null) {
+                    showOverlay()
+                } else {
+                    setPillVisuallyHidden(false)
+                }
+            }
+            ACTION_HIDE_PILL -> setPillVisuallyHidden(true)
+            ACTION_RESTORE_CARD -> ZaraOverlayController.restoreLastDismissedCard()
+            ACTION_TOGGLE_COMPACT -> {
+                val cur = ZaraOverlayController.state.value.compactMode
+                ZaraOverlayController.setCompactMode(applicationContext, !cur)
+            }
             ACTION_RUN_TASK -> {
                 val task = intent.getStringExtra(EXTRA_TASK_TEXT)?.trim().orEmpty()
                 if (task.isEmpty()) {
@@ -1769,6 +1868,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // Leaving a hook pointing at a dead service would suspend every future capture on
         // windows that no longer exist.
         com.aura.aura_ui.services.OverlayCaptureGate.hook = null
+        detachEnvironmentMonitors()
+        ZaraOverlayController.setOverlayServiceActive(false)
+        ZaraOverlayController.setPillHiddenByUser(false)
         cleanupResources()
         
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
@@ -1811,22 +1913,24 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // after leaving Settings via Home (which never calls restore()) silently does
         // nothing — the user sees the pill but the overlay never reappears.
         if (_isMinimized.value) {
+            ZaraOverlayController.setPillHiddenByUser(false)
             Log.i(TAG, "showOverlay: overlay was minimized — restoring instead of no-op")
             restoreOverlay()
             return
         }
 
-        // Case 2 — genuinely visible: trust the ACTUAL view, not just the flag. A
-        // stale `true` with a null/detached view is a desync; fall through and
-        // recreate rather than early-returning into an invisible overlay.
+        // Case 2 — genuinely visible: trust the ACTUAL view, not just the flag.
         if (_isOverlayVisible.value && overlayView?.isAttachedToWindow == true) {
-            Log.d(TAG, "Overlay already visible")
+            if (ZaraOverlayController.state.value.pillHiddenByUser) {
+                setPillVisuallyHidden(false)
+            } else {
+                repositionAllOverlaysForEnvironment()
+                Log.d(TAG, "Overlay already visible")
+            }
             return
         }
         if (_isOverlayVisible.value) {
             Log.w(TAG, "showOverlay: flag was visible but view is null/detached — recreating")
-            // Light reset only — do NOT call hideOverlay() here: it ends with
-            // stopSelf(), which would tear down the service as we rebuild below.
             overlayView?.let { v -> runCatching { windowManager?.removeView(v) } }
             overlayView = null
             _isOverlayVisible.value = false
@@ -1839,45 +1943,25 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         }
 
         try {
-            // Move lifecycle to STARTED before creating the view
+            ZaraOverlayController.setPillHiddenByUser(false)
+            ZaraOverlayController.setOverlayServiceActive(true)
             lifecycleRegistry.currentState = Lifecycle.State.STARTED
 
-            // Create and configure the overlay view
             overlayView = createOverlayView()
-
-            // Create window params for overlay
             val params = createWindowParams()
 
-            // Add view to window manager.
-            //
-            // A successful addView() does NOT mean the window is on screen. On
-            // MIUI/HyperOS, ColorOS, Funtouch and EMUI a second, private vendor
-            // permission ("Display pop-up windows while running in background")
-            // can suppress the window with no exception and no log — the
-            // long-standing "AURA's bubble never shows on my Redmi" report.
-            // The only way to tell is to watch for a first draw; see
-            // OverlayVisibilityProbe.
             var addViewThrew = false
             try {
                 windowManager?.addView(overlayView, params)
-                // The window is created NOT_TOUCHABLE (see createWindowParams). Opt in
-                // here so the chat/mic UI still receives taps — but via the same guard
-                // as everyone else, so a show() that races a running agent cannot
-                // reinstate the screen-wide touch trap.
                 setOverlayTouchable(true)
-                // Rim glow for the open panel. Same window, same code as the automation
-                // glow — the panel used to draw its own Compose copy inside itself, which
-                // could only hug AURA's own window and read wrong once that window
-                // stopped covering the screen.
                 showEdgeGlow()
             } catch (e: Exception) {
                 addViewThrew = true
                 Log.e(TAG, "addView rejected by WindowManager", e)
             }
-            // OVL_TRACE: a window can be attached, drawn and still show nothing if
-            // the content measured to zero. Report the real post-layout geometry.
             overlayView?.post {
                 val v = overlayView
+                updatePillWindowPosition()
                 Log.w(
                     "OVL_TRACE",
                     "post-layout: size=${v?.width}x${v?.height} vis=${v?.visibility} " +
@@ -1901,29 +1985,17 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 }
             }
 
-            // Move lifecycle to RESUMED
             lifecycleRegistry.currentState = Lifecycle.State.RESUMED
-
-            // Acquire partial wake lock for voice capture
             acquireWakeLock()
-
-            // Warm the on-phone voices so the first spoken turn doesn't pay the model load.
             preloadLocalVoice()
-
-            // Observe MCP device connection state — drives edge glow + Live Alert chip
             startMcpConnectionObserver()
-
+            attachEnvironmentMonitors()
 
             _isOverlayVisible.value = true
             updateNotification(true)
 
-            // Overlay just became visible for real (this path only runs on a fresh
-            // create — already-visible/minimized cases early-return above). Fire the
-            // open cue haptic.
             com.aura.aura_ui.presentation.utils.HapticUtils.performOverlayChimeHaptic(this)
-
             Log.i(TAG, "Overlay shown successfully")
-
         } catch (e: Exception) {
             Log.e(TAG, "Failed to show overlay", e)
             hideOverlay()
@@ -1987,6 +2059,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             mcpConnectionObserverJob?.cancel()
             mcpConnectionObserverJob = null
             isMcpDeviceConnected = false
+            floatingCardsJob?.cancel()
+            floatingCardsJob = null
+            undoClearJob?.cancel()
+            undoClearJob = null
+            detachEnvironmentMonitors()
 
             // Remove edge glow if automation was running
             hideEdgeGlow()
@@ -2012,8 +2089,11 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 lifecycleRegistry.currentState = Lifecycle.State.STARTED
             }
 
+            // Update notification after visibility state changes.
             _isOverlayVisible.value = false
             _isMinimized.value = false
+            ZaraOverlayController.setOverlayServiceActive(false)
+            ZaraOverlayController.setPillHiddenByUser(false)
             updateNotification(false)
 
             Log.i(TAG, "Overlay hidden")
@@ -2167,17 +2247,19 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             // minimize slide-out.
             overlayView?.animate()?.cancel()
 
-            // Smooth fade-in restore
             overlayView?.let { view ->
-                setOverlayTouchable(true)
-                view.alpha = 0f
-                view.translationY = 0f
-                view.visibility = android.view.View.VISIBLE
-                view.animate()
-                    .alpha(1f)
-                    .setDuration(260)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
+                if (!ZaraOverlayController.state.value.pillHiddenByUser) {
+                    setOverlayTouchable(true)
+                    view.alpha = 0f
+                    view.translationY = 0f
+                    view.visibility = android.view.View.VISIBLE
+                    updatePillWindowPosition()
+                    view.animate()
+                        .alpha(1f)
+                        .setDuration(240)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
             }
 
             _isMinimized.value = false
@@ -2196,6 +2278,321 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             Log.e(TAG, "Error restoring overlay", e)
         }
     }
+
+    // ── Movable Pill & Smart Environment Positioning ─────────────────────────
+
+    private fun attachEnvironmentMonitors() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        if (dm != null && displayListener == null) {
+            val listener = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) = Unit
+                override fun onDisplayRemoved(displayId: Int) = Unit
+                override fun onDisplayChanged(displayId: Int) {
+                    if (displayId == Display.DEFAULT_DISPLAY) {
+                        Handler(Looper.getMainLooper()).post {
+                            ZaraOverlayController.setOrientation(
+                                resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE,
+                            )
+                            repositionAllOverlaysForEnvironment()
+                        }
+                    }
+                }
+            }
+            dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+            displayListener = listener
+        }
+        val a11y = AuraAccessibilityService.instance
+        if (a11y != null) {
+            a11y.overlayEnvironmentListener = { fgPkg, imeRect, obstacles ->
+                ZaraOverlayController.updateEnvironment(fgPkg, imeRect, obstacles)
+            }
+            a11y.inspectOverlayEnvironmentNow()
+        }
+    }
+
+    private fun detachEnvironmentMonitors() {
+        displayListener?.let { listener ->
+            runCatching {
+                (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.unregisterDisplayListener(listener)
+            }
+        }
+        displayListener = null
+        AuraAccessibilityService.instance?.let { svc ->
+            if (svc.overlayEnvironmentListener != null) svc.overlayEnvironmentListener = null
+        }
+    }
+
+    private fun pillMarginPx(): Int = (10f * resources.displayMetrics.density).toInt()
+
+    private fun measuredOrEstimatedPillSize(): Pair<Int, Int> {
+        val density = resources.displayMetrics.density
+        val v = overlayView
+        val compact = ZaraOverlayController.state.value.compactMode
+        val w = v?.width?.takeIf { it > 0 }
+            ?: ((if (compact) 168f else 318f) * density).toInt()
+        val h = v?.height?.takeIf { it > 0 }
+            ?: ((if (compact) 54f else 66f) * density).toInt()
+        return w to h
+    }
+
+    private fun currentSafeFrame(withIme: Boolean): ZaraOverlayGeometry.SafeFrame {
+        val (screenW, screenH) = realScreenSize()
+        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(this)
+        val uiState = ZaraOverlayController.state.value
+        val imeBottom = if (withIme) {
+            maxOf(
+                uiState.imeBottomInsetPx,
+                com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(this),
+                uiState.imeRect?.takeIf { it.height > 0 }?.let { (screenH - it.top).coerceAtLeast(0) } ?: 0,
+            )
+        } else {
+            0
+        }
+        val effectiveInsets = sysInsets.copy(bottom = maxOf(sysInsets.bottom, imeBottom))
+        val (viewW, viewH) = measuredOrEstimatedPillSize()
+        return ZaraOverlayGeometry.computeSafeFrame(
+            screenW = screenW,
+            screenH = screenH,
+            systemInsets = effectiveInsets,
+            viewW = viewW,
+            viewH = viewH,
+            marginPx = pillMarginPx(),
+        )
+    }
+
+    private fun updatePillWindowPosition() {
+        if (isDraggingPill) return
+        val v = overlayView ?: return
+        val params = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val (screenW, screenH) = realScreenSize()
+        if (screenW <= 0 || screenH <= 0) return
+        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(this)
+        val (viewW, viewH) = measuredOrEstimatedPillSize()
+        val uiState = ZaraOverlayController.state.value
+        val windowIme = maxOf(
+            uiState.imeBottomInsetPx,
+            com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(this),
+        )
+        val pinMatch = uiState.foregroundPackage != null && uiState.foregroundPackage == uiState.manualPinnedPackage
+        val resolved = ZaraOverlayGeometry.resolvePillPosition(
+            screenW = screenW,
+            screenH = screenH,
+            systemInsets = sysInsets,
+            viewW = viewW,
+            viewH = viewH,
+            marginPx = pillMarginPx(),
+            normX = uiState.activeNormX,
+            normY = uiState.activeNormY,
+            imeBottomInsetPx = windowIme,
+            imeRect = uiState.imeRect,
+            obstacles = uiState.contentObstacles,
+            smartAvoidanceEnabled = uiState.smartAvoidanceEnabled,
+            respectManualPin = pinMatch,
+        )
+        if (params.x != resolved.x || params.y != resolved.y) {
+            params.x = resolved.x
+            params.y = resolved.y
+            lastAppliedPillX = resolved.x
+            lastAppliedPillY = resolved.y
+            runCatching { windowManager?.updateViewLayout(v, params) }
+        }
+    }
+
+    private fun repositionAllOverlaysForEnvironment() {
+        updatePillWindowPosition()
+        questionCard.reposition()
+        reportCard.reposition()
+    }
+
+    private fun startPillDrag() {
+        val v = overlayView ?: return
+        val params = v.layoutParams as? WindowManager.LayoutParams ?: return
+        isDraggingPill = true
+        dragStartRawX = v.latestRawX
+        dragStartRawY = v.latestRawY
+        dragStartWinX = params.x
+        dragStartWinY = params.y
+    }
+
+    private fun stepPillDrag() {
+        if (!isDraggingPill) return
+        val v = overlayView ?: return
+        val params = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val frame = currentSafeFrame(withIme = true)
+        val (newX, newY) = ZaraOverlayGeometry.clampDragPosition(
+            dragStartWinX = dragStartWinX,
+            dragStartWinY = dragStartWinY,
+            dragDeltaX = v.latestRawX - dragStartRawX,
+            dragDeltaY = v.latestRawY - dragStartRawY,
+            frame = frame,
+        )
+        if (params.x != newX || params.y != newY) {
+            params.x = newX
+            params.y = newY
+            lastAppliedPillX = newX
+            lastAppliedPillY = newY
+            runCatching { windowManager?.updateViewLayout(v, params) }
+        }
+    }
+
+    private fun endPillDrag() {
+        if (!isDraggingPill) return
+        isDraggingPill = false
+        val v = overlayView ?: return
+        val params = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val nonImeFrame = currentSafeFrame(withIme = false)
+        val (normX, normY) = ZaraOverlayGeometry.toNormalized(params.x, params.y, nonImeFrame)
+        ZaraOverlayController.commitManualPosition(applicationContext, normX, normY)
+    }
+
+    /**
+     * Hide or show the visual Voice Waveform Pill WITHOUT interrupting the microphone,
+     * Gemini Live WebSocket, speech recognition, TTS playback, or running tasks.
+     */
+    fun setPillVisuallyHidden(hidden: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            Handler(Looper.getMainLooper()).post { setPillVisuallyHidden(hidden) }
+            return
+        }
+        ZaraOverlayController.setPillHiddenByUser(hidden)
+        val view = overlayView ?: return
+        if (hidden) {
+            deactivateTextInput()
+            setOverlayTouchable(false)
+            view.visibility = View.GONE
+            if (!isMcpDeviceConnected) updateNotification(true)
+        } else {
+            _isMinimized.value = false
+            view.alpha = 1f
+            view.visibility = View.VISIBLE
+            updatePillWindowPosition()
+            setOverlayTouchable(true)
+            if (!isMcpDeviceConnected) updateNotification(true)
+        }
+        Log.i(TAG, "Pill visual visibility updated: hidden=$hidden (voiceOn=$voiceOn)")
+    }
+
+    private fun scheduleUndoBannerAutoClear() {
+        undoClearJob?.cancel()
+        undoClearJob = serviceScope.launch {
+            delay(6_500L)
+            if (ZaraOverlayController.state.value.undoCandidate?.isQuestion == false) {
+                ZaraOverlayController.clearUndoCandidate()
+            }
+        }
+    }
+
+    private fun startFloatingCardsObserver() {
+        floatingCardsJob?.cancel()
+        com.aura.aura_ui.services.RemoteRun.shared.dismissReport()
+        floatingCardsJob = serviceScope.launch {
+            combine(
+                com.aura.aura_ui.services.RemoteRun.shared.report,
+                AskUserBroker.shared.pending,
+                AskUserBroker.shared.actionState,
+                conversationViewModel.messages,
+                ZaraOverlayController.state.map {
+                    Triple(it.floatingCardsEnabled, it.dismissedCardKeys, it.dismissedQuestionId)
+                }.distinctUntilChanged(),
+            ) { report, pendingQ, actionState, messages, uiFlags ->
+                FloatingCardInputs(
+                    report = report,
+                    pendingQuestion = pendingQ,
+                    pendingAction = actionState,
+                    messages = messages,
+                    cardsEnabled = uiFlags.first,
+                    dismissedCardKeys = uiFlags.second,
+                    dismissedQuestionId = uiFlags.third,
+                )
+            }.collect { input ->
+                val runActive = com.aura.aura_ui.services.ControlLockStore.shared.localRunning.value ||
+                    com.aura.aura_ui.services.RemoteRun.shared.active.value
+                // If an active top question card is visible, keep RunReportOverlay hidden so cards never stack.
+                val questionCardVisible = input.pendingQuestion != null &&
+                    input.dismissedQuestionId != input.pendingQuestion.id
+                if (questionCardVisible || !input.cardsEnabled || agentDrivingNow) {
+                    reportCard.hide()
+                    renderStatusStrip(runActive = runActive)
+                    return@collect
+                }
+
+                val report = input.report
+                if (report != null) {
+                    val key = "report:${report.outcome.name}:${report.durationMs}:${report.steps}:${report.summary?.hashCode() ?: 0}:${report.markdown?.hashCode() ?: 0}"
+                    if (key !in input.dismissedCardKeys) {
+                        if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                            lifecycleRegistry.currentState = Lifecycle.State.STARTED
+                        }
+                        reportCard.show(report)
+                    } else {
+                        reportCard.hide()
+                    }
+                    renderStatusStrip(runActive = runActive)
+                    return@collect
+                }
+
+                // Surface active prepared message or completed assistant reply while overlay is alive.
+                val activeAction = input.pendingAction?.takeIf {
+                    it.status == com.aura.aura_ui.agent.hitl.PendingActionStatus.PENDING_CONFIRMATION ||
+                        it.status == com.aura.aura_ui.agent.hitl.PendingActionStatus.VERIFYING ||
+                        it.status == com.aura.aura_ui.agent.hitl.PendingActionStatus.COMPLETED
+                }
+                val lastReply = input.messages.lastOrNull { !it.isUser && !it.isStreaming && it.text.isNotBlank() }
+                val payload = when {
+                    activeAction != null && activeAction.messageContent.isNotBlank() -> {
+                        val key = "action:${activeAction.requestId}:${activeAction.status.name}"
+                        FloatingCardPayload.Response(
+                            cardKey = key,
+                            title = if (activeAction.status == com.aura.aura_ui.agent.hitl.PendingActionStatus.COMPLETED) {
+                                "Message Sent"
+                            } else {
+                                "Prepared ${activeAction.targetApp}"
+                            },
+                            badge = activeAction.targetApp,
+                            subtitle = "To ${activeAction.recipient}",
+                            message = buildString {
+                                appendLine(activeAction.messageContent)
+                                if (lastReply != null) {
+                                    appendLine()
+                                    append(lastReply.text)
+                                }
+                            },
+                        )
+                    }
+                    lastReply != null && _isOverlayVisible.value &&
+                        (!_isMinimized.value || ZaraOverlayController.state.value.pillHiddenByUser) -> {
+                        FloatingCardPayload.Response(
+                            cardKey = "msg:${lastReply.id}",
+                            title = "Zara AI",
+                            badge = "Reply",
+                            message = lastReply.text,
+                        )
+                    }
+                    else -> null
+                }
+
+                if (payload != null && payload.cardKey !in input.dismissedCardKeys) {
+                    if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        lifecycleRegistry.currentState = Lifecycle.State.STARTED
+                    }
+                    reportCard.showPayload(payload)
+                } else {
+                    reportCard.hide()
+                }
+                renderStatusStrip(runActive = runActive)
+            }
+        }
+    }
+
+    private data class FloatingCardInputs(
+        val report: com.aura.aura_ui.services.RemoteRun.Report?,
+        val pendingQuestion: PendingQuestion?,
+        val pendingAction: com.aura.aura_ui.agent.hitl.PendingActionRecord?,
+        val messages: List<com.aura.aura_ui.conversation.ConversationMessage>,
+        val cardsEnabled: Boolean,
+        val dismissedCardKeys: Set<String>,
+        val dismissedQuestionId: String?,
+    )
     
     // ── Live Alert pill animation helpers ──────────────────────────────────────
 
@@ -2236,8 +2633,12 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
      * fighting over show/hide.
      */
     private fun renderStatusStrip(runActive: Boolean) {
-        // The question card replaces the strip while a question is up.
-        val allowed = (runActive || _isOverlayVisible.value) && AskUserBroker.shared.pending.value == null
+        val uiState = ZaraOverlayController.state.value
+        val activePending = AskUserBroker.shared.pending.value
+        val activeQuestionOnScreen = activePending != null && uiState.dismissedQuestionId != activePending.id
+        val topCardOccupiesNotchZone = activeQuestionOnScreen || (reportCard.isShowing() && uiState.floatingCardAtTop)
+        // Floating Cards (question / response / report) own the top card band cleanly without overlap.
+        val allowed = (runActive || _isOverlayVisible.value) && !topCardOccupiesNotchZone
         // A pending farewell is always cancelled first: the strip becoming allowed again
         // mid-goodbye must not be torn down a second later by a job from the last one.
         stripFarewell?.cancel()
@@ -2724,42 +3125,58 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private fun startHitlObserver() {
         hitlObserverJob?.cancel()
         hitlObserverJob = serviceScope.launch {
-            var shownFor: String? = null
+            var spokenFor: String? = null
             var notifyJob: Job? = null
-            AskUserBroker.shared.pending.collect { pending ->
-                if (pending == null) {
-                    shownFor = null
-                    hitlAwaitingInput = false
-                    notifyJob?.cancel()
-                    QuestionNotification.cancel(this@AuraOverlayService)
-                    questionCard.hide()
+            combine(
+                AskUserBroker.shared.pending,
+                ZaraOverlayController.state.map { it.dismissedQuestionId }.distinctUntilChanged(),
+            ) { pending, dismissedQId -> pending to dismissedQId }
+                .collect { (pending, dismissedQId) ->
+                    if (pending == null) {
+                        spokenFor = null
+                        hitlAwaitingInput = false
+                        notifyJob?.cancel()
+                        QuestionNotification.cancel(this@AuraOverlayService)
+                        ZaraOverlayController.clearQuestionDismissal()
+                        questionCard.hide()
+                        renderStatusStrip(
+                            runActive = com.aura.aura_ui.services.ControlLockStore.shared.localRunning.value ||
+                                com.aura.aura_ui.services.RemoteRun.shared.active.value,
+                        )
+                        return@collect
+                    }
+
+                    hitlAwaitingInput = true
+                    if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        lifecycleRegistry.currentState = Lifecycle.State.STARTED
+                    }
+
+                    val visuallyHidden = dismissedQId == pending.id
+                    if (visuallyHidden) {
+                        questionCard.hide()
+                    } else {
+                        statusStrip.setEnabled(false)
+                        questionCard.show(pending)
+                    }
+
+                    // Speak and arm notification once per question ID — never repeat on card restore/hide.
+                    if (spokenFor != pending.id) {
+                        spokenFor = pending.id
+                        speakQuestion(pending)
+                        notifyJob?.cancel()
+                        notifyJob = launch {
+                            delay(QUESTION_NOTIFY_DELAY_MS)
+                            if (AskUserBroker.shared.pending.value?.id == pending.id && questionMayBeUnseen()) {
+                                QuestionNotification.show(this@AuraOverlayService, pending)
+                            }
+                        }
+                    }
+
                     renderStatusStrip(
                         runActive = com.aura.aura_ui.services.ControlLockStore.shared.localRunning.value ||
                             com.aura.aura_ui.services.RemoteRun.shared.active.value,
                     )
-                    return@collect
                 }
-                if (shownFor == pending.id) return@collect
-                shownFor = pending.id
-                hitlAwaitingInput = true
-                if (!lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    lifecycleRegistry.currentState = Lifecycle.State.STARTED
-                }
-                statusStrip.setEnabled(false)
-                questionCard.show(pending)
-                speakQuestion(pending)
-                // The fallback for a card the user cannot see; later, so it does not cover a quick answer.
-                // A card on the top layer covers the heads-up, so the notification would only hide
-                // behind it: post it only when the card may be unseen (app-overlay fallback, screen
-                // off or locked).
-                notifyJob?.cancel()
-                notifyJob = launch {
-                    delay(QUESTION_NOTIFY_DELAY_MS)
-                    if (AskUserBroker.shared.pending.value?.id == pending.id && questionMayBeUnseen()) {
-                        QuestionNotification.show(this@AuraOverlayService, pending)
-                    }
-                }
-            }
         }
     }
 
@@ -2798,28 +3215,19 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     }
 
     /**
-     * Create the ComposeView for the overlay
+     * Create the tight WRAP_CONTENT container holding ComposeView, raw display touch tracking,
+     * IME inset updates, and automatic re-clamping whenever Pill size changes.
      */
-    private fun createOverlayView(): ComposeView {
-        return ComposeView(this).apply {
-            // Set lifecycle and state registry owners
+    private fun createOverlayView(): OverlayHostLayout {
+        val host = OverlayHostLayout(this)
+        val compose = ComposeView(this).apply {
             setViewTreeLifecycleOwner(this@AuraOverlayService)
             setViewTreeSavedStateRegistryOwner(this@AuraOverlayService)
-
             setContent {
-                // fillMaxWidth, NOT fillMaxSize. This Box is the ComposeView's root, so
-                // its measured height IS what the window's WRAP_CONTENT height resolves
-                // to. fillMaxSize expands to the full incoming constraint — the display
-                // height — which silently re-inflates the window to full screen: the
-                // panel gets drawn at the TOP of a full-height box (Box aligns TopStart)
-                // and the window swallows every touch on the phone again. Both symptoms
-                // of exactly that, measured on device 2026-08-17.
-                //
-                // Use transparent background - critical for true overlay effect
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color.Transparent)
+                        .wrapContentHeight()
+                        .background(Color.Transparent),
                 ) {
                     AuraUITheme(darkTheme = com.aura.aura_ui.ui.theme.rememberOverlayDark()) {
                         OverlayContent()
@@ -2827,6 +3235,24 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 }
             }
         }
+        host.addView(
+            compose,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        ViewCompat.setOnApplyWindowInsetsListener(host) { _, insets ->
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            ZaraOverlayController.updateWindowImeInset(imeBottom)
+            insets
+        }
+        host.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
+                host.post { updatePillWindowPosition() }
+            }
+        }
+        return host
     }
 
     /**
@@ -2869,6 +3295,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         // onRequestScreenCapture / the Home permission row), where no overlay is
         // on screen to be destroyed.
 
+        val overlayUiState by ZaraOverlayController.state.collectAsState()
+        val pendingQuestion by AskUserBroker.shared.pending.collectAsState()
+
         // Create overlay state
         val overlayState = VoiceAssistantState(
             isVisible = true,
@@ -2892,6 +3321,9 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             isScreenSharing = isSharingScreen,
             runPaused = runPausedState.value,
             report = onDeviceReport,
+            compactPillMode = overlayUiState.compactMode,
+            hiddenQuestionPending = pendingQuestion != null && overlayUiState.dismissedQuestionId == pendingQuestion?.id,
+            undoCardLabel = overlayUiState.undoCandidate?.takeUnless { it.isQuestion }?.label,
         )
 
         // Build 3: when the overlay is at rest (no messages, idle), check for an interrupted run
@@ -2917,6 +3349,18 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 ListeningModeController.getInstance(this@AuraOverlayService).transitionToPassive()
                 hide(this@AuraOverlayService)
             },
+            onHidePill = { setPillVisuallyHidden(true) },
+            onToggleCompact = {
+                ZaraOverlayController.setCompactMode(
+                    applicationContext,
+                    !ZaraOverlayController.state.value.compactMode,
+                )
+            },
+            onPillDragStart = { startPillDrag() },
+            onPillDragStep = { stepPillDrag() },
+            onPillDragEnd = { endPillDrag() },
+            onRestoreHiddenCard = { ZaraOverlayController.restoreLastDismissedCard() },
+            onDismissUndoHint = { ZaraOverlayController.clearUndoCandidate() },
             onMicClick = {
                 // The Zara AI button: starts listening when off/idle, interrupts speech to listen
                 // immediately when speaking, or pauses mic capture cleanly into Standby when already listening.
@@ -3053,7 +3497,7 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     }
 
     /**
-     * Create WindowManager.LayoutParams for the overlay
+     * Create movable WRAP_CONTENT WindowManager.LayoutParams for the Voice Waveform Pill.
      */
     private fun createWindowParams(): WindowManager.LayoutParams {
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -3063,67 +3507,45 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
         }
 
-        // Full display WIDTH so the panel spans edge to edge (MATCH_PARENT is relative to
-        // the app window area and leaves inset gaps). HEIGHT is WRAP_CONTENT on purpose.
-        //
-        // This window used to be the full display height. A screen-sized window has no
-        // "outside", so every touch on the phone either hit this window or — once it was
-        // made NOT_TOUCHABLE — was still stamped FLAG_WINDOW_IS_OBSCURED for the app
-        // underneath, which is what views with setFilterTouchesWhenObscured() reject on.
-        //
-        // Bottom-anchored WRAP_CONTENT makes the window only as tall as the pill + cards +
-        // transcript sheet, so everything above it is genuinely outside this window and
-        // reaches the app behind untouched and unobscured. That is what makes the app
-        // behind scrollable again while the assistant is open.
-        //
-        // It also stops this window covering the top and middle of the screen, which is
-        // where the "an app is blocking the screen" refusals (Google Calendar's save) were
-        // seen. The rim glow — the other full-screen window — is now a trusted
-        // TYPE_ACCESSIBILITY_OVERLAY (see [EdgeGlow]) and does not obscure either. Neither
-        // is verified against the Calendar repro yet, and the "any enabled a11y service
-        // blocks, categorically" explanation is still untested.
-        val (screenW, _) = realScreenSize()
+        val (screenW, screenH) = realScreenSize()
+        val sysInsets = com.aura.aura_ui.accessibility.ScreenGeometry.safeSystemInsetsPx(this)
+        val (estW, estH) = measuredOrEstimatedPillSize()
+        val uiState = ZaraOverlayController.state.value
+        val pinMatch = uiState.foregroundPackage != null && uiState.foregroundPackage == uiState.manualPinnedPackage
+        val resolved = ZaraOverlayGeometry.resolvePillPosition(
+            screenW = screenW,
+            screenH = screenH,
+            systemInsets = sysInsets,
+            viewW = estW,
+            viewH = estH,
+            marginPx = pillMarginPx(),
+            normX = uiState.activeNormX,
+            normY = uiState.activeNormY,
+            imeBottomInsetPx = com.aura.aura_ui.accessibility.ScreenGeometry.imeBottomInsetPx(this),
+            imeRect = uiState.imeRect,
+            obstacles = uiState.contentObstacles,
+            smartAvoidanceEnabled = uiState.smartAvoidanceEnabled,
+            respectManualPin = pinMatch,
+        )
 
         return WindowManager.LayoutParams(
-            screenW, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
-            // FLAG_NOT_FOCUSABLE is critical: without it a screen-sized overlay
-            // steals the input/focus channel from anything beneath, so tapping
-            // the launcher icon fires the launch Intent but MainActivity never
-            // comes to front.
-            //
-            // FLAG_NOT_TOUCHABLE is the DEFAULT here on purpose (device evidence
-            // 2026-08-16). Back when this window was the size of the whole display it
-            // swallowed every touch on the phone while touchable — AURA's injected
-            // gestures AND the user's real finger — and the app underneath looked
-            // frozen. Measured on Swiggy: a window at frame=[0,0][1240,2772] with
-            // inputConfig=NOT_FOCUSABLE (no NOT_TOUCHABLE) sat over the screen for
-            // ~6s and ~10s mid-run. The window is bottom-anchored WRAP_CONTENT now,
-            // so the blast radius is the panel rather than the display, but the pill
-            // still sits exactly where the agent taps bottom-of-screen controls —
-            // opt-out stays the default.
-            //
-            // NOT_TOUCH_MODAL passes through touches landing OUTSIDE the window. That
-            // is now a real area (everything above the panel) rather than the empty
-            // set it was when the window covered the display.
-            //
-            // Touch is now opt-in via [setOverlayTouchable] for the moments the
-            // overlay genuinely needs it (chat, text input, HITL card). Forgetting
-            // to opt in leaves a harmless pass-through overlay; forgetting to opt
-            // OUT — the old default — bricked the phone's touch input.
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-            PixelFormat.TRANSLUCENT
+            PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
-            x = 0; y = 0
-            // ADJUST_NOTHING, not ADJUST_PAN: the content already lifts itself over the
-            // keyboard with imePadding() in VoiceAssistantOverlay. On a bottom-anchored
-            // WRAP_CONTENT window PAN would move the whole window up as well, and the
-            // panel would jump twice the keyboard height.
+            gravity = Gravity.TOP or Gravity.START
+            x = resolved.x
+            y = resolved.y
+            lastAppliedPillX = resolved.x
+            lastAppliedPillY = resolved.y
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
             @Suppress("DEPRECATION")
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
@@ -3183,32 +3605,64 @@ class AuraOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
 
+            val hiddenPillChannel = NotificationChannel(
+                CHANNEL_ID_PILL_HIDDEN,
+                "Zara AI Active (Pill hidden)",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Quick control to restore the hidden Zara Voice Pill without stopping ZARA"
+                setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+
             val notificationManager = getSystemService(NotificationManager::class.java)
             notificationManager?.createNotificationChannel(workingChannel)
             notificationManager?.createNotificationChannel(silentChannel)
+            notificationManager?.createNotificationChannel(hiddenPillChannel)
         }
     }
 
-    /**
-     * Silent placeholder for the overlay foreground service.
-     *
-     * Android requires every FGS to post a notification, but we don't want one
-     * cluttering the shade — the user's Promoted Ongoing chip
-     * (AssistantForegroundService) is already the single authoritative status
-     * surface. This notification posts to an IMPORTANCE_MIN channel, has no
-     * actions and no content intent, so it never renders as a card or heads-up.
-     *
-     * Tapping the launcher icon now reaches MainActivity unobstructed because:
-     *  1. createWindowParams() sets FLAG_NOT_FOCUSABLE — the overlay no longer
-     *     steals the input/focus channel from a freshly-launched activity.
-     *  2. There's no toggle/Hide button on this notification because there's
-     *     no notification card to tap in the first place.
-     *
-     * When AURA is actively working, pushLiveUpdate() / promoteIfSupported()
-     * replace this placeholder with the Live Alert chip on CHANNEL_ID_WORKING
-     * using the same NOTIFICATION_ID, so the swap is atomic.
-     */
     private fun createNotification(): Notification {
+        val uiState = ZaraOverlayController.state.value
+        val hiddenQuestion = uiState.dismissedQuestionId != null && AskUserBroker.shared.pending.value != null
+        if (uiState.pillHiddenByUser || hiddenQuestion) {
+            val restoreIntent = Intent(this, AuraOverlayService::class.java).apply { action = ACTION_RESTORE_PILL }
+            val restorePending = PendingIntent.getService(
+                this, 201, restoreIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val stopIntent = Intent(this, AuraOverlayService::class.java).apply { action = ACTION_HIDE }
+            val stopPending = PendingIntent.getService(
+                this, 202, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val cardIntent = Intent(this, AuraOverlayService::class.java).apply { action = ACTION_RESTORE_CARD }
+            val cardPending = PendingIntent.getService(
+                this, 203, cardIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = NotificationCompat.Builder(this, CHANNEL_ID_PILL_HIDDEN)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(
+                    if (uiState.pillHiddenByUser) "Zara AI running · Voice Pill hidden" else "Zara AI confirmation hidden",
+                )
+                .setContentText(
+                    if (uiState.pillHiddenByUser) "Tap to restore the Voice Pill anytime" else "Tap to show pending confirmation",
+                )
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setContentIntent(if (uiState.pillHiddenByUser) restorePending else cardPending)
+                .addAction(
+                    R.drawable.ic_notification,
+                    if (uiState.pillHiddenByUser) "Show Pill" else "Show Card",
+                    if (uiState.pillHiddenByUser) restorePending else cardPending,
+                )
+                .addAction(R.drawable.ic_notification, "Stop Zara", stopPending)
+            return builder.build()
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID_SILENT)
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)

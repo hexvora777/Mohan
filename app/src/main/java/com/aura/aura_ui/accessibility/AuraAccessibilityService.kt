@@ -547,6 +547,14 @@ class AuraAccessibilityService : AccessibilityService() {
                 feedForegroundApp(eventPackageName, it.text.firstOrNull()?.toString())
             }
 
+            if (overlayEnvironmentListener != null &&
+                (it.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    it.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+                    it.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            ) {
+                scheduleOverlayEnvironmentScan()
+            }
+
             if (!isAuraAppActive) {
                 // Silent - don't spam logs when other apps are in foreground
                 return
@@ -628,8 +636,97 @@ class AuraAccessibilityService : AccessibilityService() {
         // disabled outside RestrictedAppAccessibilityGate, do not leave a full-screen overlay
         // alive above the next app.
         com.aura.aura_ui.overlay.AuraOverlayService.hideIfRunning()
+        overlayEnvironmentListener = null
+        overlayEnvHandler.removeCallbacks(overlayEnvScanRunnable)
         cleanup()
         return super.onUnbind(intent)
+    }
+
+    @Volatile
+    var overlayEnvironmentListener: (
+        (
+            foregroundPackage: String?,
+            imeRect: com.aura.aura_ui.overlay.ZaraOverlayGeometry.RectPx?,
+            obstacles: List<com.aura.aura_ui.overlay.ZaraOverlayGeometry.Obstacle>,
+        ) -> Unit
+    )? = null
+
+    private val overlayEnvHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val overlayEnvScanRunnable = Runnable { inspectOverlayEnvironmentNow() }
+
+    private fun scheduleOverlayEnvironmentScan() {
+        overlayEnvHandler.removeCallbacks(overlayEnvScanRunnable)
+        overlayEnvHandler.postDelayed(overlayEnvScanRunnable, 85L)
+    }
+
+    /** Sample open IME window & foreground app composer bounds without blocking accessibility flow. */
+    fun inspectOverlayEnvironmentNow() {
+        val listener = overlayEnvironmentListener ?: return
+        val ownPkg = packageName
+        var fgPkg: String? = null
+        var imeRect: com.aura.aura_ui.overlay.ZaraOverlayGeometry.RectPx? = null
+        val obstacles = ArrayList<com.aura.aura_ui.overlay.ZaraOverlayGeometry.Obstacle>(6)
+
+        runCatching {
+            val rect = android.graphics.Rect()
+            windows?.forEach { win ->
+                if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    win.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && rect.height() > 60) {
+                        val candidate = com.aura.aura_ui.overlay.ZaraOverlayGeometry.RectPx(
+                            rect.left, rect.top, rect.right, rect.bottom,
+                        )
+                        if (imeRect == null || candidate.height > (imeRect?.height ?: 0)) {
+                            imeRect = candidate
+                        }
+                    }
+                }
+            }
+            val root = rootInActiveWindow
+            val pkg = root?.packageName?.toString()?.takeIf { it.isNotBlank() }
+            if (pkg != null && pkg != ownPkg) {
+                fgPkg = pkg
+                val queue = ArrayDeque<AccessibilityNodeInfo>()
+                queue.add(root)
+                var visited = 0
+                while (queue.isNotEmpty() && visited < 55 && obstacles.size < 6) {
+                    val node = queue.removeFirst()
+                    visited++
+                    val editable = node.isEditable && node.isVisibleToUser
+                    val descLower = (node.contentDescription?.toString() ?: node.text?.toString() ?: "")
+                        .trim().lowercase()
+                    val vidLower = node.viewIdResourceName?.lowercase().orEmpty()
+                    val looksLikeSubmit = !editable && node.isClickable && node.isVisibleToUser && (
+                        descLower == "send" ||
+                            vidLower.endsWith("send") ||
+                            vidLower.contains("entry") ||
+                            vidLower.contains("composer")
+                        )
+                    if (editable || looksLikeSubmit) {
+                        node.getBoundsInScreen(rect)
+                        if (!rect.isEmpty && rect.width() >= 48 && rect.height() >= 36) {
+                            obstacles.add(
+                                com.aura.aura_ui.overlay.ZaraOverlayGeometry.Obstacle(
+                                    rect = com.aura.aura_ui.overlay.ZaraOverlayGeometry.RectPx(
+                                        rect.left, rect.top, rect.right, rect.bottom,
+                                    ),
+                                    kind = if (editable) {
+                                        com.aura.aura_ui.overlay.ZaraOverlayGeometry.ObstacleKind.COMPOSER
+                                    } else {
+                                        com.aura.aura_ui.overlay.ZaraOverlayGeometry.ObstacleKind.ACTION_BUTTON
+                                    },
+                                ),
+                            )
+                        }
+                    }
+                    val childCount = node.childCount.coerceAtMost(12)
+                    for (i in 0 until childCount) {
+                        node.getChild(i)?.let { queue.add(it) }
+                    }
+                }
+            }
+        }
+        listener(fgPkg, imeRect, obstacles)
     }
 
     @RequiresApi(Build.VERSION_CODES.LOLLIPOP)

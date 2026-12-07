@@ -142,6 +142,10 @@ fun AuraHomeScreen(
     val name = remember { PersonaOwner.get(context) }
     val tamilPrimary = remember { com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(context) }
     val orbEnabled by com.aura.aura_ui.zara.ZaraConfigStore.orbEnabled.collectAsState()
+    val overlayUiState by com.aura.aura_ui.overlay.ZaraOverlayController.state.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        com.aura.aura_ui.overlay.ZaraOverlayController.hydrate(context)
+    }
     val greeting = remember(tamilPrimary) {
         val hr = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         if (tamilPrimary) {
@@ -266,6 +270,22 @@ fun AuraHomeScreen(
                         }
 
                         Column {
+                            if (overlayUiState.overlayServiceActive &&
+                                (overlayUiState.pillHiddenByUser || overlayUiState.undoCandidate != null)
+                            ) {
+                                RestoreOverlayBanner(
+                                    cs = cs,
+                                    pillHidden = overlayUiState.pillHiddenByUser,
+                                    onRestorePill = {
+                                        com.aura.aura_ui.overlay.AuraOverlayService.restorePill(context)
+                                    },
+                                    onRestoreCard = {
+                                        com.aura.aura_ui.overlay.ZaraOverlayController.restoreLastDismissedCard()
+                                    },
+                                    hasDismissedCard = overlayUiState.undoCandidate != null,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                            }
                             TalkPill(cs = cs, fit = fit, tamilPrimary = tamilPrimary, onClick = { onStartChat(null) })
                             Spacer(Modifier.height(14.dp))
                             AiDisclaimer(smallText = true)
@@ -429,6 +449,63 @@ private fun TalkPill(cs: CapsuleScheme, fit: Float, tamilPrimary: Boolean = true
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = cs.onCapsule,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RestoreOverlayBanner(
+    cs: CapsuleScheme,
+    pillHidden: Boolean,
+    hasDismissedCard: Boolean,
+    onRestorePill: () -> Unit,
+    onRestoreCard: () -> Unit,
+) {
+    Surface(
+        shape = Capsule.ShapeCard,
+        color = cs.card,
+        border = androidx.compose.foundation.BorderStroke(1.dp, cs.ink.copy(alpha = 0.14f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = if (pillHidden) "Zara Voice Pill hidden (AI active)" else "Floating card dismissed",
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = cs.ink,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasDismissedCard) {
+                Surface(
+                    onClick = onRestoreCard,
+                    shape = Capsule.ShapePill,
+                    color = cs.canvas,
+                ) {
+                    Text(
+                        "Show Card",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = cs.ink,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            if (pillHidden) {
+                Surface(
+                    onClick = onRestorePill,
+                    shape = Capsule.ShapePill,
+                    color = cs.capsule,
+                ) {
+                    Text(
+                        "Restore Pill",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = cs.onCapsule,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
     }

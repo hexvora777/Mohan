@@ -2,86 +2,70 @@ package com.aura.aura_ui.presentation.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.snapshots.SnapshotStateList
-import com.aura.aura_ui.agent.hitl.AskUserBroker
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import com.aura.aura_ui.R
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aura.aura_ui.conversation.AgentStep
-import com.aura.aura_ui.conversation.AgentStepStatus
+import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.conversation.ConversationMessage
 import com.aura.aura_ui.conversation.ConversationPhase
 import com.aura.aura_ui.presentation.components.*
+import com.aura.aura_ui.presentation.overlay.SwipeableFloatingCard
 import com.aura.aura_ui.presentation.utils.AuraHapticType
 import com.aura.aura_ui.presentation.utils.rememberHapticFeedback
 import com.aura.aura_ui.ui.theme.*
-import kotlin.math.roundToInt
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.hypot
 
 // ============================================================================
 // AURA VOICE ASSISTANT OVERLAY UI
@@ -189,8 +173,14 @@ data class VoiceAssistantState(
     val isScreenSharing: Boolean = false,
     /** An on-device run is paused: Resume and Cancel sit on the prompt box (the run controls window hides). */
     val runPaused: Boolean = false,
-    /** How AURA's last task went, shown above the prompt box until closed or the next task. */
+    /** How AURA's last task went, shown via RunReportOverlay so the Pill stays compact & movable. */
     val report: com.aura.aura_ui.services.RemoteRun.Report? = null,
+    /** Sleek compact footprint mode for the movable Voice Waveform Pill. */
+    val compactPillMode: Boolean = false,
+    /** True when an active ask_user confirmation card is visually hidden and waiting to be reopened. */
+    val hiddenQuestionPending: Boolean = false,
+    /** Non-null briefly after user swipes away a response/report card so Undo can restore it. */
+    val undoCardLabel: String? = null,
 )
 
 /**
@@ -198,6 +188,13 @@ data class VoiceAssistantState(
  */
 data class VoiceAssistantCallbacks(
     val onDismiss: () -> Unit = {},
+    val onHidePill: () -> Unit = {},
+    val onToggleCompact: () -> Unit = {},
+    val onPillDragStart: () -> Unit = {},
+    val onPillDragStep: () -> Unit = {},
+    val onPillDragEnd: () -> Unit = {},
+    val onRestoreHiddenCard: () -> Unit = {},
+    val onDismissUndoHint: () -> Unit = {},
     val onMicClick: () -> Unit = {},
     val onSettingsClick: () -> Unit = {},
     val onTextSubmit: (String) -> Unit = {},
@@ -226,8 +223,9 @@ data class VoiceAssistantCallbacks(
 )
 
 /**
- * Main Voice Assistant Overlay Composable
- * Displays a Google Assistant-style floating overlay
+ * Main Voice Assistant Overlay Composable.
+ * Renders the movable, compact-capable Voice Waveform Pill and auxiliary restore/resume chips
+ * inside a tight WRAP_CONTENT WindowManager host so underlying apps remain unobstructed.
  */
 @Composable
 fun VoiceAssistantOverlay(
@@ -237,84 +235,84 @@ fun VoiceAssistantOverlay(
 ) {
     val density = LocalDensity.current
     val colors = rememberOverlayColors()
+    val config = LocalConfiguration.current
+    val maxPillWidthDp = remember(config.screenWidthDp) {
+        (config.screenWidthDp - 24).coerceIn(220, 326).dp
+    }
 
-    // Open animation — an elastic, physics-based rise (spring → 60fps) with a slight
-    // scale-up + overshoot so it feels alive rather than a slide/PPT transition. Fires in
-    // step with the open haptic. Fade is a quick, separate curve so the
-    // content doesn't ghost during the bounce.
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { entered = true }
     val rise by animateFloatAsState(
         targetValue = if (entered) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.58f, stiffness = 240f),
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 280f),
         label = "overlayRise",
     )
     val fade by animateFloatAsState(
         targetValue = if (entered) 1f else 0f,
-        animationSpec = tween(durationMillis = 420, easing = LinearOutSlowInEasing),
+        animationSpec = tween(durationMillis = 280, easing = LinearOutSlowInEasing),
         label = "overlayFade",
     )
-    val riseTranslation = with(density) { (1f - rise) * 96.dp.toPx() }
-    val openScale = 0.88f + 0.12f * rise
+    val riseTranslation = with(density) { (1f - rise) * 42.dp.toPx() }
+    val openScale = 0.92f + 0.08f * rise
 
     AnimatedVisibility(
         visible = state.isVisible,
-        enter = fadeIn(animationSpec = tween(300)),
-        exit = fadeOut(animationSpec = tween(300)),
-        modifier = modifier
+        enter = fadeIn(animationSpec = tween(220)),
+        exit = fadeOut(animationSpec = tween(220)),
+        modifier = modifier,
     ) {
-        // The host window is bottom-anchored and WRAP_CONTENT (see
-        // AuraOverlayService.createWindowParams). Nothing here may claim the full screen
-        // height: anything that does re-inflates the window to full screen and brings back
-        // the dead background it was shrunk to avoid. Hence fillMaxWidth (not fillMaxSize)
-        // here, and matchParentSize on the rim glow.
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                // CRITICAL: imePadding() moves content up when keyboard appears
-                .imePadding()
+                .wrapContentSize()
+                .widthIn(max = maxPillWidthDp),
         ) {
-            // The brand rim glow is NOT drawn here. It used to be a Compose copy
-            // (AuraEdgeGlow) hand-matched to the automation glow, which meant two
-            // implementations drifting apart — and once this window stopped covering the
-            // screen it could only hug the panel, which read wrong. There is now one
-            // implementation, in its own full-screen pass-through window:
-            // AuraOverlayService.showEdgeGlow() → [com.aura.aura_ui.overlay.EdgeGlow].
-
-            // Content Column — elastic spring rise + scale on open.
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .wrapContentSize()
                     .graphicsLayer {
                         alpha = fade
                         translationY = riseTranslation
                         scaleX = openScale
                         scaleY = openScale
-                        transformOrigin = TransformOrigin(0.5f, 1f)
+                        transformOrigin = TransformOrigin(0.5f, 0.5f)
                     },
-                verticalArrangement = Arrangement.Bottom
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // A pending ask_user question is shown on the card at the top of the screen
-                // (QuestionCardOverlay); here it only forces the pill into text mode, so "Type"
-                // on that card has a field to focus.
                 val pendingQuestion by AskUserBroker.shared.pending.collectAsState()
 
-                // The report card sits on the prompt box, so the AURA button and the text field
-                // stay in reach after a task.
-                state.report?.let { report ->
-                    com.aura.aura_ui.presentation.overlay.RunReportCard(report, callbacks.onReportClose)
-                    Spacer(modifier = Modifier.height(4.dp))
+                if (state.hiddenQuestionPending) {
+                    RestorePillChip(
+                        label = "Confirmation hidden",
+                        actionLabel = "Show",
+                        colors = colors,
+                        onAction = callbacks.onRestoreHiddenCard,
+                        onDismiss = null,
+                    )
+                } else if (!state.undoCardLabel.isNullOrBlank()) {
+                    RestorePillChip(
+                        label = "${state.undoCardLabel} dismissed",
+                        actionLabel = "Undo",
+                        colors = colors,
+                        onAction = callbacks.onRestoreHiddenCard,
+                        onDismiss = callbacks.onDismissUndoHint,
+                    )
                 }
 
-                // Resume chip — floats just above the pill when an interrupted run is offered.
+                // Resume chip — swipe left/right or tap X to dismiss without stopping anything else.
                 state.resumeOffer?.let { offer ->
-                    ResumeChip(
-                        offer = offer,
-                        colors = colors,
-                        onResumeClick = callbacks.onResumeClick,
-                        onResumeDismiss = callbacks.onResumeDismiss,
-                        modifier = Modifier.padding(horizontal = 20.dp)
-                    )
+                    SwipeableFloatingCard(
+                        cardKey = "resume:${offer.ledgerId}",
+                        onSwipeDismiss = { callbacks.onResumeDismiss() },
+                    ) {
+                        ResumeChip(
+                            offer = offer,
+                            colors = colors,
+                            onResumeClick = callbacks.onResumeClick,
+                            onResumeDismiss = callbacks.onResumeDismiss,
+                            modifier = Modifier.width(maxPillWidthDp),
+                        )
+                    }
                 }
 
                 if (state.runPaused) {
@@ -323,60 +321,95 @@ fun VoiceAssistantOverlay(
 
                 val wave = showsWave(state, pendingQuestion != null)
                 val orbEnabled by com.aura.aura_ui.zara.ZaraConfigStore.orbEnabled.collectAsState()
-                if (orbEnabled && wave) {
-                    val orbPhase = when {
-                        state.isResponding -> ConversationPhase.RESPONDING
-                        state.isProcessing -> ConversationPhase.THINKING
-                        state.isListening -> ConversationPhase.LISTENING
-                        else -> ConversationPhase.IDLE
-                    }
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        com.aura.aura_ui.zara.ZaraOrbVisualizer(
-                            phase = orbPhase,
-                            amplitude = state.audioAmplitude,
-                            modifier = Modifier.size(64.dp).clip(CircleShape),
-                        )
-                    }
+                if (orbEnabled && wave && !state.compactPillMode) {
+                    com.aura.aura_ui.zara.ZaraOrbVisualizer(
+                        phase = when {
+                            state.isResponding -> ConversationPhase.RESPONDING
+                            state.isProcessing -> ConversationPhase.THINKING
+                            state.isListening -> ConversationPhase.LISTENING
+                            else -> ConversationPhase.IDLE
+                        },
+                        amplitude = state.audioAmplitude,
+                        modifier = Modifier.size(56.dp).clip(CircleShape),
+                    )
                 }
-                AuraButtonTip(text = if (wave) "Tap to type" else "Tap to talk", key = wave)
+                if (!state.compactPillMode) {
+                    AuraButtonTip(text = if (wave) "Tap to type" else "Tap to talk", key = wave)
+                }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Swipe down on the pill to close. Tapping the empty space above no
-                // longer dismisses — that space is outside the window now and belongs to
-                // the app behind — so the gesture lives here instead. The transcript
-                // sheet owns its own vertical drag (expand/collapse), so putting this on
-                // the pill keeps the two from competing for the same pointer.
-                var pillDragDy by remember { mutableFloatStateOf(0f) }
-                val dismissThresholdPx = with(density) { 72.dp.toPx() }
-
-                // Input Bar (Compact Floating Pill)
+                // Movable Voice Waveform Pill:
+                // - Tap triggers existing mic / text / compact / close actions
+                // - Long-press + drag smoothly repositions WindowManager overlay anywhere in safe area
+                // - Quick horizontal or downward swipe temporarily hides visual Pill without stopping ZARA
                 InputBar(
                     state = state,
                     colors = colors,
+                    standardWidth = maxPillWidthDp,
                     onMicClick = callbacks.onMicClick,
                     onTextSubmit = callbacks.onTextSubmit,
                     onDismiss = callbacks.onDismiss,
+                    onHidePill = callbacks.onHidePill,
+                    onToggleCompact = callbacks.onToggleCompact,
+                    onPillDragStart = callbacks.onPillDragStart,
+                    onPillDragStep = callbacks.onPillDragStep,
+                    onPillDragEnd = callbacks.onPillDragEnd,
                     onSettingsClick = callbacks.onSettingsClick,
                     onInputActivate = callbacks.onInputActivate,
                     onInputDeactivate = callbacks.onInputDeactivate,
                     questionPending = pendingQuestion != null,
-                    modifier = Modifier
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
-                        .pointerInput(Unit) {
-                            detectVerticalDragGestures(
-                                onDragStart = { pillDragDy = 0f },
-                                onDragCancel = { pillDragDy = 0f },
-                                onDragEnd = {
-                                    if (pillDragDy > dismissThresholdPx) callbacks.onDismiss()
-                                    pillDragDy = 0f
-                                },
-                            ) { _, dragAmount -> pillDragDy += dragAmount }
-                        }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RestorePillChip(
+    label: String,
+    actionLabel: String,
+    colors: OverlayColorScheme,
+    onAction: () -> Unit,
+    onDismiss: (() -> Unit)?,
+) {
+    Surface(
+        shape = Mono.ShapePill,
+        color = colors.surface.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, colors.edge),
+        shadowElevation = 6.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Surface(
+                onClick = onAction,
+                shape = Mono.ShapePill,
+                color = colors.accentBlue,
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.onAccent,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+            if (onDismiss != null) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Dismiss notice",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
             }
         }
     }
@@ -468,7 +501,7 @@ private fun showsWave(state: VoiceAssistantState, questionPending: Boolean): Boo
 @Composable
 private fun PausedRunControls(onResume: () -> Unit, onCancel: () -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+        modifier = Modifier.wrapContentWidth().padding(bottom = 4.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -497,13 +530,6 @@ private fun RunControlButton(icon: ImageVector, label: String, fill: Color, onCl
     }
 }
 
-/**
- * A small bubble over the AURA button saying what a tap does now ("Tap to type" in a voice
- * conversation, "Tap to talk" otherwise). Shows for a few seconds when the prompt box opens and
- * when [key] (the mode) changes.
- * - Contract: its end padding lines the caret up with the AURA button: the pill's 16 dp margin,
- *   its 10 dp inner padding and half the 48 dp button. Change together: `InputBar`.
- */
 @Composable
 private fun AuraButtonTip(text: String, key: Any) {
     var shown by remember { mutableStateOf(false) }
@@ -516,9 +542,9 @@ private fun AuraButtonTip(text: String, key: Any) {
         visible = shown,
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(220)),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.wrapContentWidth(),
     ) {
-        Column(horizontalAlignment = Alignment.End, modifier = Modifier.fillMaxWidth().padding(end = 16.dp)) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.wrapContentWidth()) {
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -528,10 +554,8 @@ private fun AuraButtonTip(text: String, key: Any) {
                     .background(Color(0xFF0B0B0C))
                     .padding(horizontal = 12.dp, vertical = 7.dp),
             )
-            // The caret: a small rotated square under the bubble, over the button's centre.
             Box(
                 modifier = Modifier
-                    .padding(end = (10 + 24 - 6).dp)
                     .offset(y = (-5).dp)
                     .size(10.dp)
                     .graphicsLayer { rotationZ = 45f }
@@ -550,9 +574,15 @@ private const val TIP_MS = 3_500L
 private fun InputBar(
     state: VoiceAssistantState,
     colors: OverlayColorScheme,
+    standardWidth: androidx.compose.ui.unit.Dp,
     onMicClick: () -> Unit,
     onTextSubmit: (String) -> Unit,
     onDismiss: () -> Unit,
+    onHidePill: () -> Unit,
+    onToggleCompact: () -> Unit,
+    onPillDragStart: () -> Unit,
+    onPillDragStep: () -> Unit,
+    onPillDragEnd: () -> Unit,
     onSettingsClick: () -> Unit,
     onInputActivate: () -> Unit = {},
     onInputDeactivate: () -> Unit = {},
@@ -565,224 +595,441 @@ private fun InputBar(
 ) {
     var textInput by remember { mutableStateOf("") }
     val hapticFeedback = rememberHapticFeedback()
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
 
-    // Mic button animation
-    val infiniteTransition = rememberInfiniteTransition(label = "mic_glow")
-    val glowAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.4f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "glow"
-    )
-    
-    // A pending ask_user question BEATS the waveform, always.
-    //
-    // This was the "I can't type anything into the Other field" bug. ask_user fires *during* a
-    // task, and in a Live session that means isGeminiLiveSession && isProcessing — so showWave was
-    // true and the pill rendered a waveform INSTEAD of the TextField. Tapping "Other…" flipped the
-    // window focusable and set inputActive, but the focusRequester it targets lives inside the
-    // TextField branch, which was never composed. There was literally nothing on screen to type
-    // into, deterministically, in exactly the situation where the answer is needed most.
+    val swipeOffsetX = remember { Animatable(0f) }
+    val swipeOffsetY = remember { Animatable(0f) }
+    var isDraggingWindow by remember { mutableStateOf(false) }
+    var pillWidthPx by remember { mutableFloatStateOf(0f) }
+
+    val dragStartLatest by rememberUpdatedState(onPillDragStart)
+    val dragStepLatest by rememberUpdatedState(onPillDragStep)
+    val dragEndLatest by rememberUpdatedState(onPillDragEnd)
+    val hidePillLatest by rememberUpdatedState(onHidePill)
+
+    val swipeThresholdPx = with(density) { 64.dp.toPx() }
+    val velocityThresholdPx = 800f
+
     val showWave = showsWave(state, questionPending)
+    val rimColor by animateColorAsState(
+        targetValue = if (isDraggingWindow) colors.accentBlue else colors.edge,
+        label = "pillRimColor",
+    )
+
+    val pillGestureModifier = Modifier
+        .onSizeChanged { if (it.width > 0) pillWidthPx = it.width.toFloat() }
+        .graphicsLayer {
+            translationX = swipeOffsetX.value
+            translationY = swipeOffsetY.value
+            val dist = hypot(swipeOffsetX.value, swipeOffsetY.value)
+            val norm = (pillWidthPx.coerceAtLeast(320f) * 0.9f)
+            alpha = if (isDraggingWindow) 0.96f else (1f - dist / norm).coerceIn(0.25f, 1f)
+        }
+        .pointerInput(state.inputActive, state.compactPillMode) {
+            val touchSlop = viewConfiguration.touchSlop
+            val snapSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 460f)
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val lpResult = awaitLongPressOrCancellation(down.id)
+                if (lpResult == null) {
+                    // Pointer either moved beyond slop before long-press timeout (quick swipe), or went up (tap).
+                    // Check if pointer is still pressed and already moving as a quick swipe-to-hide.
+                    if (!state.inputActive) {
+                        var activeId = down.id
+                        val tracker = VelocityTracker()
+                        tracker.addPosition(down.uptimeMillis, down.position)
+                        var swiping = false
+                        var dx = 0f
+                        var dy = 0f
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == activeId }
+                                ?: event.changes.firstOrNull()
+                                ?: break
+                            activeId = change.id
+                            if (!change.pressed) {
+                                if (swiping) {
+                                    change.consume()
+                                    val v = tracker.calculateVelocity()
+                                    val hideHoriz = abs(dx) >= swipeThresholdPx ||
+                                        (abs(dx) >= touchSlop * 2f && abs(v.x) >= velocityThresholdPx)
+                                    val hideDown = dy >= swipeThresholdPx ||
+                                        (dy >= touchSlop * 2f && v.y >= velocityThresholdPx)
+                                    if (hideHoriz || hideDown) {
+                                        val targetX = if (hideHoriz && abs(dx) >= abs(dy)) {
+                                            if (dx >= 0f) pillWidthPx.coerceAtLeast(420f) else -pillWidthPx.coerceAtLeast(420f)
+                                        } else {
+                                            dx
+                                        }
+                                        val targetY = if (hideDown && abs(dy) > abs(dx)) swipeThresholdPx * 2.4f else dy
+                                        scope.launch {
+                                            launch { swipeOffsetX.animateTo(targetX, tween(140)) }
+                                            launch { swipeOffsetY.animateTo(targetY, tween(140)) }
+                                        }.invokeOnCompletion {
+                                            hidePillLatest()
+                                            scope.launch {
+                                                swipeOffsetX.snapTo(0f)
+                                                swipeOffsetY.snapTo(0f)
+                                            }
+                                        }
+                                    } else {
+                                        scope.launch {
+                                            launch { swipeOffsetX.animateTo(0f, snapSpring) }
+                                            launch { swipeOffsetY.animateTo(0f, snapSpring) }
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                            val step = change.positionChange()
+                            dx += step.x
+                            dy += step.y
+                            if (!swiping && (abs(dx) > touchSlop * 1.4f || dy > touchSlop * 1.4f)) {
+                                // Require clear horizontal or downward pull so taps never trigger swipe.
+                                if (abs(dx) >= abs(dy) || dy > 0f) {
+                                    swiping = true
+                                } else {
+                                    break
+                                }
+                            }
+                            if (swiping) {
+                                change.consume()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                val snapX = dx
+                                val snapY = dy.coerceAtLeast(0f)
+                                scope.launch {
+                                    swipeOffsetX.snapTo(snapX)
+                                    swipeOffsetY.snapTo(snapY)
+                                }
+                            }
+                        }
+                    }
+                    return@awaitEachGesture
+                }
+
+                // Long-press fired cleanly -> Window drag-and-drop mode!
+                isDraggingWindow = true
+                hapticFeedback(AuraHapticType.MEDIUM)
+                dragStartLatest()
+                lpResult.consume()
+                var activeId = lpResult.id
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == activeId }
+                            ?: event.changes.firstOrNull()
+                            ?: break
+                        activeId = change.id
+                        change.consume()
+                        if (!change.pressed) break
+                        if (change.positionChange() != Offset.Zero) {
+                            dragStepLatest()
+                        }
+                    }
+                } finally {
+                    isDraggingWindow = false
+                    dragEndLatest()
+                }
+            }
+        }
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .then(
+                if (state.compactPillMode) {
+                    Modifier.wrapContentWidth()
+                } else {
+                    Modifier.width(standardWidth)
+                },
+            )
+            .animateContentSize()
+            .then(pillGestureModifier),
         shape = RoundedCornerShape(percent = 50),
         color = colors.inputBarBackground,
-        border = BorderStroke(1.dp, colors.edge),
-        shadowElevation = 8.dp
+        border = BorderStroke(if (isDraggingWindow) 1.6.dp else 1.dp, rimColor),
+        shadowElevation = if (isDraggingWindow) 14.dp else 8.dp,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // The screen-share action is intentionally hidden because AURA now reads the
-            // screen through AccessibilityService.takeScreenshot(). Keep this leading slot
-            // useful: it is the direct escape hatch for dismissing the chat pill.
-            IconButton(
-                onClick = {
-                    hapticFeedback(AuraHapticType.LIGHT)
-                    onDismiss()
-                },
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(colors.iconBackground)
+        if (state.compactPillMode) {
+            Row(
+                modifier = Modifier.padding(start = 8.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Close chat",
-                    tint = colors.textSecondary,
-                    modifier = Modifier.size(20.dp)
+                    imageVector = Icons.Default.DragIndicator,
+                    contentDescription = "Long press and drag to move pill",
+                    tint = colors.textTertiary,
+                    modifier = Modifier.size(16.dp),
                 )
-            }
-
-            // Voice waveform or text input field
-            if (showWave) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    VoiceWaveformVisualizer(
-                        // The user's voice only: AURA's playback must not move it.
-                        amplitude = if (state.isListening) state.audioAmplitude else 0f,
-                        ink = colors.textPrimary,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    // Phase verb shown beneath the waveform.
-                    // LISTENING with no transcript → empty: the waveform animation already
-                    // communicates listening state; showing "Listening" alongside the mic
-                    // button is redundant and the user explicitly doesn't want it.
-                    val overlayCtx = androidx.compose.ui.platform.LocalContext.current
-                    val tamilUi = remember(overlayCtx) {
-                        com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(overlayCtx)
-                    }
-                    val phaseLabel = when {
-                        state.isListening && state.partialTranscript.isNotBlank() ->
-                            state.partialTranscript
-                        state.isListening -> ""
-                        state.isProcessing -> "Thinking…"
-                        state.isResponding -> "Speaking..."
-                        else -> if (tamilUi) "Standby — \"Hey Zara\" / \"Hey AURA\" சொல்லுங்கள்" else "Standby — Say \"Hey Zara\" / \"Hey AURA\""
-                    }
-                    if (phaseLabel.isNotBlank()) {
-                        Text(
-                            text = phaseLabel,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (state.isListening && state.partialTranscript.isNotBlank())
-                                colors.textPrimary
-                            else
-                                colors.textSecondary,
-                            maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-            } else {
-                val focusRequester = remember { FocusRequester() }
-                val keyboard = LocalSoftwareKeyboardController.current
-                // The host overlay window is FLAG_NOT_FOCUSABLE by default, so the IME
-                // can't attach until the input is activated. Once the service flips the
-                // window focusable (state.inputActive), request focus + show the keyboard.
-                LaunchedEffect(state.inputActive) {
-                    if (state.inputActive) {
-                        runCatching { focusRequester.requestFocus() }
-                        keyboard?.show()
-                    }
-                }
-                Box(modifier = Modifier.weight(1f)) {
-                    TextField(
-                        value = textInput,
-                        onValueChange = { textInput = it },
-                        placeholder = {
-                            Text(
-                                text = "Ask anything",
-                                color = colors.textSecondary,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                            )
+                Box(
+                    modifier = Modifier
+                        .width(56.dp)
+                        .height(30.dp)
+                        .clickable {
+                            hapticFeedback(AuraHapticType.LIGHT)
+                            onToggleCompact()
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { if (!it.isFocused && state.inputActive) onInputDeactivate() },
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                            disabledContainerColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                            cursorColor = colors.accentBlue,
-                            focusedTextColor = colors.textPrimary,
-                            unfocusedTextColor = colors.textPrimary
-                        ),
-                        textStyle = MaterialTheme.typography.bodyMedium,
-                        singleLine = true,
-                        // Enter sends and puts the keyboard away, like the send button.
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(
-                            onSend = {
-                                if (textInput.isNotBlank()) {
-                                    onTextSubmit(textInput)
-                                    textInput = ""
-                                }
-                                onInputDeactivate()
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (showWave) {
+                        VoiceWaveformVisualizer(
+                            amplitude = if (state.isListening) state.audioAmplitude else 0f,
+                            ink = colors.textPrimary,
+                            modifier = Modifier.fillMaxWidth().height(28.dp),
+                        )
+                    } else {
+                        Text(
+                            text = when {
+                                state.isProcessing -> "Thinking"
+                                state.isResponding -> "Speaking"
+                                else -> "Zara"
                             },
-                        ),
-                    )
-                    // Tap-to-activate scrim — present only until the window is focusable.
-                    // Touches reach views even in a FLAG_NOT_FOCUSABLE window, so this
-                    // fires reliably where the TextField's own focus request cannot.
-                    if (!state.inputActive) {
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                ) { onInputActivate() }
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            color = colors.textSecondary,
+                            maxLines = 1,
                         )
                     }
                 }
-            }
-            
-            // The AURA button: the white mark on an ink round with a white ring. The mark is drawn
-            // white (AuraLogoAvatar), so the round must stay dark or the button reads empty.
-            // Tap to talk; tap again while listening to stop.
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF0B0B0C))
-                    .border(1.5.dp, Color.White.copy(alpha = if (state.isListening) 0.9f else 0.35f), CircleShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {
-                        if (state.isGeminiLiveSession || state.isListening) {
-                            hapticFeedback(AuraHapticType.RECORDING_STOP)
-                        } else {
-                            hapticFeedback(AuraHapticType.RECORDING_START)
-                        }
-                        onMicClick()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                AuraLogoAvatar(size = 34.dp)
-            }
-            
-            // Send button (shown when text is entered)
-            AnimatedVisibility(visible = textInput.isNotBlank()) {
                 IconButton(
                     onClick = {
-                        hapticFeedback(AuraHapticType.MEDIUM)
-                        onTextSubmit(textInput)
-                        textInput = ""
-                        // Restore the non-focusable overlay window + hide the IME.
-                        onInputDeactivate()
+                        hapticFeedback(AuraHapticType.LIGHT)
+                        onToggleCompact()
                     },
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(colors.iconBackground)
+                        .semantics { contentDescription = "Expand voice pill" },
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.OpenInFull,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+                Box(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .background(colors.accentBlue)
+                        .background(Color(0xFF0B0B0C))
+                        .border(1.5.dp, Color.White.copy(alpha = if (state.isListening) 0.9f else 0.35f), CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            if (state.isGeminiLiveSession || state.isListening) {
+                                hapticFeedback(AuraHapticType.RECORDING_STOP)
+                            } else {
+                                hapticFeedback(AuraHapticType.RECORDING_START)
+                            }
+                            onMicClick()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AuraLogoAvatar(size = 28.dp)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DragIndicator,
+                    contentDescription = "Long press and drag to move pill",
+                    tint = colors.textTertiary,
+                    modifier = Modifier.size(15.dp),
+                )
+                IconButton(
+                    onClick = {
+                        hapticFeedback(AuraHapticType.LIGHT)
+                        onDismiss()
+                    },
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(colors.iconBackground),
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send",
-                        tint = colors.onAccent,
-                        modifier = Modifier.size(20.dp)
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Stop and close Zara",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(17.dp),
                     )
+                }
+
+                // Voice waveform or text input field
+                if (showWave) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        VoiceWaveformVisualizer(
+                            amplitude = if (state.isListening) state.audioAmplitude else 0f,
+                            ink = colors.textPrimary,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        val overlayCtx = LocalContext.current
+                        val tamilUi = remember(overlayCtx) {
+                            com.aura.aura_ui.zara.ZaraConfigStore.isTamilPrimary(overlayCtx)
+                        }
+                        val phaseLabel = when {
+                            state.isListening && state.partialTranscript.isNotBlank() ->
+                                state.partialTranscript
+                            state.isListening -> ""
+                            state.isProcessing -> "Thinking…"
+                            state.isResponding -> "Speaking..."
+                            else -> if (tamilUi) "Standby — \"Hey Zara\" சொல்லுங்கள்" else "Standby — Say \"Hey Zara\""
+                        }
+                        if (phaseLabel.isNotBlank()) {
+                            Text(
+                                text = phaseLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (state.isListening && state.partialTranscript.isNotBlank()) {
+                                    colors.textPrimary
+                                } else {
+                                    colors.textSecondary
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                } else {
+                    val focusRequester = remember { FocusRequester() }
+                    val keyboard = LocalSoftwareKeyboardController.current
+                    LaunchedEffect(state.inputActive) {
+                        if (state.inputActive) {
+                            runCatching { focusRequester.requestFocus() }
+                            keyboard?.show()
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        TextField(
+                            value = textInput,
+                            onValueChange = { textInput = it },
+                            placeholder = {
+                                Text(
+                                    text = "Ask anything",
+                                    color = colors.textSecondary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { if (!it.isFocused && state.inputActive) onInputDeactivate() },
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                disabledContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent,
+                                cursorColor = colors.accentBlue,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary,
+                            ),
+                            textStyle = MaterialTheme.typography.bodyMedium,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (textInput.isNotBlank()) {
+                                        onTextSubmit(textInput)
+                                        textInput = ""
+                                    }
+                                    onInputDeactivate()
+                                },
+                            ),
+                        )
+                        if (!state.inputActive) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { onInputActivate() },
+                            )
+                        }
+                    }
+                }
+
+                // Compact button (shrink visual footprint without stopping voice or AI)
+                IconButton(
+                    onClick = {
+                        hapticFeedback(AuraHapticType.LIGHT)
+                        onToggleCompact()
+                    },
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(colors.iconBackground)
+                        .semantics { contentDescription = "Compact voice pill" },
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CloseFullscreen,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+
+                // The AURA button
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF0B0B0C))
+                        .border(1.5.dp, Color.White.copy(alpha = if (state.isListening) 0.9f else 0.35f), CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            if (state.isGeminiLiveSession || state.isListening) {
+                                hapticFeedback(AuraHapticType.RECORDING_STOP)
+                            } else {
+                                hapticFeedback(AuraHapticType.RECORDING_START)
+                            }
+                            onMicClick()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AuraLogoAvatar(size = 31.dp)
+                }
+
+                // Send button (shown when text is entered)
+                AnimatedVisibility(visible = textInput.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            hapticFeedback(AuraHapticType.MEDIUM)
+                            onTextSubmit(textInput)
+                            textInput = ""
+                            onInputDeactivate()
+                        },
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colors.accentBlue),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Send",
+                            tint = colors.onAccent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
