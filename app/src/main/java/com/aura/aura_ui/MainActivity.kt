@@ -475,7 +475,13 @@ class MainActivity : FragmentActivity() {
         // Both callers (Talk to AURA pill, the chat screen's voice button) mean "start talking",
         // so the voice loop (Gemini Live when that is the configured voice) starts with the overlay.
         if (seedCommand == null) {
-            com.aura.aura_ui.overlay.AuraOverlayService.showAndListen(this, source = "home_talk")
+            if (com.aura.aura_ui.overlay.AuraOverlayService.isVisible() &&
+                com.aura.aura_ui.overlay.AuraOverlayService.isPillHiddenByUser()
+            ) {
+                com.aura.aura_ui.overlay.AuraOverlayService.restorePill(this)
+            } else {
+                com.aura.aura_ui.overlay.AuraOverlayService.showAndListen(this, source = "home_talk")
+            }
         } else {
             val runIntent = Intent(this, com.aura.aura_ui.overlay.AuraOverlayService::class.java).apply {
                 action = com.aura.aura_ui.overlay.AuraOverlayService.ACTION_RUN_TASK

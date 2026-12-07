@@ -28,10 +28,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import com.aura.aura_ui.overlay.ZaraOverlayController
 import com.aura.aura_ui.presentation.components.AuraDivider
 import com.aura.aura_ui.presentation.components.AuraPage
 import com.aura.aura_ui.presentation.components.AuraRow
 import com.aura.aura_ui.presentation.components.AuraSection
+import com.aura.aura_ui.presentation.components.AuraSwitch
 import com.aura.aura_ui.ui.theme.AccentChoice
 import com.aura.aura_ui.ui.theme.AppearanceStore
 import com.aura.aura_ui.ui.theme.AuraShape
@@ -83,6 +85,47 @@ fun AppearanceScreen() {
                     }
                 }
             }
+        }
+        val overlayUi by ZaraOverlayController.state.collectAsState()
+        AuraSection(title = "Floating overlay") {
+            AuraRow(
+                title = "Compact voice pill",
+                subtitle = "Smaller floating waveform capsule over apps",
+                trailing = {
+                    AuraSwitch(
+                        checked = overlayUi.compactMode,
+                        onCheckedChange = { ZaraOverlayController.setCompactMode(context, it) },
+                    )
+                },
+            )
+            AuraDivider(16.dp)
+            AuraRow(
+                title = "Floating response cards",
+                subtitle = "Show swipe-dismissible cards for replies and prepared messages",
+                trailing = {
+                    AuraSwitch(
+                        checked = overlayUi.floatingCardsEnabled,
+                        onCheckedChange = { ZaraOverlayController.setFloatingCardsEnabled(context, it) },
+                    )
+                },
+            )
+            AuraDivider(16.dp)
+            AuraRow(
+                title = "Smart keyboard & composer avoidance",
+                subtitle = "Nudge the pill clear of open keyboards and chat input bars",
+                trailing = {
+                    AuraSwitch(
+                        checked = overlayUi.smartAvoidanceEnabled,
+                        onCheckedChange = { ZaraOverlayController.setSmartAvoidanceEnabled(context, it) },
+                    )
+                },
+            )
+            AuraDivider(16.dp)
+            AuraRow(
+                title = "Reset pill position",
+                subtitle = "Restore default portrait and landscape coordinates",
+                onClick = { ZaraOverlayController.resetPositions(context) },
+            )
         }
     }
 }

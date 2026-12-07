@@ -2,6 +2,7 @@ package com.aura.aura_ui.presentation.overlay
 
 import android.content.Context
 import android.graphics.PixelFormat
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -25,12 +26,20 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.UnfoldLess
+import androidx.compose.material.icons.outlined.UnfoldMore
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,7 +47,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -54,52 +64,116 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.aura.aura_ui.accessibility.ScreenGeometry
+import com.aura.aura_ui.overlay.ZaraOverlayController
+import com.aura.aura_ui.overlay.ZaraOverlayGeometry
 import com.aura.aura_ui.services.OverlayEvasion
-import com.aura.aura_ui.services.PausePillBehavior
 import com.aura.aura_ui.services.RemoteRun
 import com.aura.aura_ui.services.RemoteRun.Outcome
 import com.aura.aura_ui.ui.theme.Mono
 import com.aura.aura_ui.presentation.overlay.ReportMarkdown.Block
 
+/** Unified visual payload rendered in [RunReportOverlay] (run reports & AI/prepared-message cards). */
+sealed interface FloatingCardPayload {
+    val cardKey: String
+
+    data class Report(
+        override val cardKey: String,
+        val report: RemoteRun.Report,
+    ) : FloatingCardPayload
+
+    data class Response(
+        override val cardKey: String,
+        val title: String,
+        val badge: String,
+        val message: String,
+        val subtitle: String? = null,
+    ) : FloatingCardPayload
+}
+
 /**
- * The run report card: how a run ended (done, partial, failed, stopped, paused, or a remote client
- * went quiet), with its markdown report or, without one, the last steps.
+ * Floating Card window (`RunReportOverlay`): renders both task reports (`RemoteRun.Report`) and
+ * ZARA's typed/AI response or prepared-message previews cleanly above screen content.
  *
- * - Contract: [show] replaces whatever is up; [hide] is idempotent. Main thread only.
- * - Why its window sits above the run controls: while paused, Resume and Cancel must stay
- *   reachable under the card.
- * - Why not `FLAG_NOT_TOUCHABLE`: it scrolls and has a close button. `RemoteRun` clears the
- *   report on a client's next tool call and `AuraAgent.runSpike` when a run starts, so it is never
- *   on screen while anything taps.
+ * - Supports left/right horizontal swipe-to-dismiss without affecting task execution, history,
+ *   voice playback, or pending confirmations.
+ * - Supports Compact / Expanded scrollable modes, safe system-bar & cutout clearance, IME/keyboard
+ *   avoidance, and user-adjustable Top / Bottom placement.
  */
 class RunReportOverlay(
     private val context: Context,
     private val lifecycleOwner: LifecycleOwner,
     private val savedStateOwner: SavedStateRegistryOwner,
     private val onClose: () -> Unit,
+    private val onSwipeDismiss: (cardKey: String, label: String) -> Unit = { _, _ -> },
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var view: ComposeView? = null
+    private var activeKey: String? = null
 
     fun show(report: RemoteRun.Report) {
+        val key = "report:${report.outcome.name}:${report.durationMs}:${report.steps}:${report.summary?.hashCode() ?: 0}:${report.markdown?.hashCode() ?: 0}"
+        showPayload(FloatingCardPayload.Report(cardKey = key, report = report))
+    }
+
+    fun showPayload(payload: FloatingCardPayload) {
+        if (activeKey == payload.cardKey && view != null) return
         hide()
         if (!Settings.canDrawOverlays(context)) {
-            Log.e(TAG, "Cannot show run report — overlay permission missing")
+            Log.e(TAG, "Cannot show floating card — overlay permission missing")
             return
         }
+        ZaraOverlayController.hydrate(context)
         val compose = ComposeView(context).apply {
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(savedStateOwner)
-            setContent { RunReportCard(report, onClose) }
+            setContent {
+                FloatingPayloadCard(
+                    payload = payload,
+                    onClose = {
+                        val label = when (payload) {
+                            is FloatingCardPayload.Report -> statusOf(payload.report.outcome).title
+                            is FloatingCardPayload.Response -> payload.title
+                        }
+                        onSwipeDismiss(payload.cardKey, label)
+                        if (payload is FloatingCardPayload.Report) onClose() else hide()
+                    },
+                    onSwipeDismiss = {
+                        val label = when (payload) {
+                            is FloatingCardPayload.Report -> statusOf(payload.report.outcome).title
+                            is FloatingCardPayload.Response -> payload.title
+                        }
+                        onSwipeDismiss(payload.cardKey, label)
+                        hide()
+                    },
+                    onTogglePlacement = {
+                        val next = !ZaraOverlayController.state.value.floatingCardAtTop
+                        ZaraOverlayController.setFloatingCardAtTop(context, next)
+                        reposition()
+                    },
+                )
+            }
         }
         runCatching { windowManager.addView(compose, layoutParams()) }
-            .onSuccess { view = compose }
-            .onFailure { Log.e(TAG, "Run report rejected by WindowManager: ${it.message}") }
+            .onSuccess {
+                view = compose
+                activeKey = payload.cardKey
+            }
+            .onFailure { Log.e(TAG, "Floating card rejected by WindowManager: ${it.message}") }
     }
+
+    /** Re-apply safe placement after orientation, cutout, or IME/keyboard changes without teardown. */
+    fun reposition() {
+        val v = view ?: return
+        runCatching { windowManager.updateViewLayout(v, layoutParams()) }
+    }
+
+    fun isShowing(): Boolean = view != null && view?.visibility == View.VISIBLE
 
     fun hide() {
         view?.let { runCatching { windowManager.removeView(it) } }
         view = null
+        activeKey = null
     }
 
     /** Where the card is in display pixels, or null when it is not visibly on screen. */
@@ -118,8 +192,15 @@ class RunReportOverlay(
     private fun layoutParams(): WindowManager.LayoutParams {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
-        val navId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        val nav = if (navId > 0) context.resources.getDimensionPixelSize(navId) else 0
+        val insets = ScreenGeometry.safeSystemInsetsPx(context)
+        val (_, screenH) = ScreenGeometry.realSizePx(context)
+        val uiState = ZaraOverlayController.state.value
+        val placeAtTop = uiState.floatingCardAtTop
+        val imeHeight = maxOf(
+            uiState.imeBottomInsetPx,
+            uiState.imeRect?.takeIf { it.height > 0 }?.let { (screenH - it.top).coerceAtLeast(0) } ?: 0,
+        )
+        val extraImeClearancePx = (imeHeight - insets.bottom).coerceAtLeast(0)
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -127,16 +208,18 @@ class RunReportOverlay(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.BOTTOM
-            // Change together: PausePillOverlay.layoutParams — this clears its buttons.
-            y = PausePillBehavior.bottomMarginPx(nav, dp(PausePillOverlay.MIN_BOTTOM_MARGIN_DP)) +
-                dp(PausePillOverlay.BUTTON_DP) + dp(CONTROLS_GAP_DP)
+            gravity = (if (placeAtTop) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL
+            y = if (placeAtTop) dp(TOP_MARGIN_DP) else extraImeClearancePx + dp(BOTTOM_CLEARANCE_DP)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+            }
         }
     }
 
     private companion object {
         const val TAG = "RunReportOverlay"
-        const val CONTROLS_GAP_DP = 12
+        const val TOP_MARGIN_DP = 10
+        const val BOTTOM_CLEARANCE_DP = 84
     }
 }
 
@@ -160,16 +243,145 @@ private fun statusOf(outcome: Outcome): Status = when (outcome) {
 }
 
 @Composable
-internal fun RunReportCard(report: RemoteRun.Report, onClose: () -> Unit) {
-    val status = statusOf(report.outcome)
-    val blocks = remember(report.markdown) { report.markdown?.let(ReportMarkdown::parse).orEmpty() }
-    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.62f).dp
-    val enter = remember { MutableTransitionState(false).apply { targetState = true } }
+private fun FloatingPayloadCard(
+    payload: FloatingCardPayload,
+    onClose: () -> Unit,
+    onSwipeDismiss: () -> Unit,
+    onTogglePlacement: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val density = LocalDensity.current
+    val uiState by ZaraOverlayController.state.collectAsState()
+    val expanded = uiState.floatingCardExpanded
+    val (_, screenH) = remember(ctx, uiState.isLandscape) { ScreenGeometry.realSizePx(ctx) }
+    val sysInsets = remember(ctx, uiState.isLandscape) { ScreenGeometry.safeSystemInsetsPx(ctx) }
+    val desiredFraction = if (expanded) 0.56f else 0.29f
+    val maxCardHeightPx = remember(screenH, sysInsets, uiState.imeBottomInsetPx, uiState.imeRect, expanded) {
+        ZaraOverlayGeometry.maxFloatingCardHeightPx(
+            screenH = screenH,
+            systemInsets = sysInsets,
+            imeBottomInsetPx = uiState.imeBottomInsetPx,
+            imeRect = uiState.imeRect,
+            marginPx = with(density) { 24.dp.roundToPx() },
+            desiredFraction = desiredFraction,
+        )
+    }
+    val maxHeight = with(density) { maxCardHeightPx.toDp() }.coerceAtLeast(136.dp)
 
+    val enter = remember(payload.cardKey) { MutableTransitionState(false).apply { targetState = true } }
     AnimatedVisibility(
         visibleState = enter,
-        enter = fadeIn() + slideInVertically { it / 3 },
+        enter = fadeIn() + slideInVertically { if (uiState.floatingCardAtTop) -it / 3 else it / 3 },
     ) {
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            SwipeableFloatingCard(
+                cardKey = payload.cardKey,
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth(),
+                onSwipeDismiss = { onSwipeDismiss() },
+            ) {
+                when (payload) {
+                    is FloatingCardPayload.Report -> {
+                        val report = payload.report
+                        val status = statusOf(report.outcome)
+                        val blocks = remember(report.markdown) { report.markdown?.let(ReportMarkdown::parse).orEmpty() }
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = maxHeight)
+                                .shadow(18.dp, Mono.ShapeCard)
+                                .clip(Mono.ShapeCard)
+                                .background(Ui.card)
+                                .border(1.dp, Ui.outline, Mono.ShapeCard),
+                        ) {
+                            Header(
+                                status = status,
+                                expanded = expanded,
+                                onToggleExpand = { ZaraOverlayController.setFloatingCardExpanded(ctx, !expanded) },
+                                onTogglePlacement = onTogglePlacement,
+                                onClose = onClose,
+                            )
+                            MetaRow(report)
+                            Column(
+                                Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                report.summary?.let { Paragraph(it, lead = true) }
+                                if (blocks.isNotEmpty()) {
+                                    blocks.forEach { BlockView(it) }
+                                } else if (report.recent.isNotEmpty()) {
+                                    Heading(if (report.outcome == Outcome.PAUSED) "So far" else "What happened", level = 3)
+                                    report.recent.forEach { Bullet("•", it) }
+                                }
+                                footnoteFor(report)?.let {
+                                    Text(it, color = Ui.textSecondary, fontSize = 12.sp, lineHeight = 16.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    is FloatingCardPayload.Response -> {
+                        val blocks = remember(payload.message) { ReportMarkdown.parse(payload.message) }
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = maxHeight)
+                                .shadow(18.dp, Mono.ShapeCard)
+                                .clip(Mono.ShapeCard)
+                                .background(Ui.card)
+                                .border(1.dp, Ui.outline, Mono.ShapeCard),
+                        ) {
+                            Header(
+                                status = Status(title = payload.title, badge = payload.badge, dot = Mono.ToggleGreen),
+                                expanded = expanded,
+                                onToggleExpand = { ZaraOverlayController.setFloatingCardExpanded(ctx, !expanded) },
+                                onTogglePlacement = onTogglePlacement,
+                                onClose = onClose,
+                            )
+                            if (!payload.subtitle.isNullOrBlank()) {
+                                Text(
+                                    payload.subtitle,
+                                    color = Ui.textSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 4.dp),
+                                )
+                            } else {
+                                Spacer(Modifier.size(6.dp))
+                            }
+                            Column(
+                                Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (blocks.isNotEmpty()) {
+                                    blocks.forEach { BlockView(it) }
+                                } else {
+                                    Paragraph(payload.message, lead = true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RunReportCard(report: RemoteRun.Report, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val key = remember(report) { "inline:${report.outcome.name}:${report.durationMs}:${report.steps}:${report.summary?.hashCode() ?: 0}" }
+    SwipeableFloatingCard(cardKey = key, onSwipeDismiss = { onClose() }) {
+        val status = statusOf(report.outcome)
+        val blocks = remember(report.markdown) { report.markdown?.let(ReportMarkdown::parse).orEmpty() }
+        val maxHeight = 260.dp
         Column(
             Modifier
                 .padding(horizontal = 12.dp)
@@ -180,7 +392,13 @@ internal fun RunReportCard(report: RemoteRun.Report, onClose: () -> Unit) {
                 .background(Ui.card)
                 .border(1.dp, Ui.outline, Mono.ShapeCard),
         ) {
-            Header(status, onClose)
+            Header(
+                status = status,
+                expanded = true,
+                onToggleExpand = null,
+                onTogglePlacement = { ZaraOverlayController.setFloatingCardAtTop(ctx, !ZaraOverlayController.state.value.floatingCardAtTop) },
+                onClose = onClose,
+            )
             MetaRow(report)
             Column(
                 Modifier
@@ -229,9 +447,15 @@ private fun metaParts(report: RemoteRun.Report): List<String> = listOfNotNull(
 )
 
 @Composable
-private fun Header(status: Status, onClose: () -> Unit) {
+private fun Header(
+    status: Status,
+    expanded: Boolean,
+    onToggleExpand: (() -> Unit)?,
+    onTogglePlacement: () -> Unit,
+    onClose: () -> Unit,
+) {
     Row(
-        Modifier.padding(start = 20.dp, end = 12.dp, top = 16.dp),
+        Modifier.padding(start = 18.dp, end = 12.dp, top = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -249,7 +473,7 @@ private fun Header(status: Status, onClose: () -> Unit) {
         Text(
             status.title,
             color = Ui.textPrimary,
-            fontSize = 18.sp,
+            fontSize = 17.sp,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.weight(1f),
             maxLines = 1,
@@ -257,7 +481,38 @@ private fun Header(status: Status, onClose: () -> Unit) {
         )
         Box(
             Modifier
-                .size(36.dp)
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(Ui.chip)
+                .clickable(onClick = onTogglePlacement)
+                .semantics { contentDescription = "Move card top or bottom" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Outlined.SwapVert, contentDescription = null, tint = Ui.textSecondary, modifier = Modifier.size(16.dp))
+        }
+        if (onToggleExpand != null) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(Ui.chip)
+                    .clickable(onClick = onToggleExpand)
+                    .semantics { contentDescription = if (expanded) "Compact card" else "Expand card" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    if (expanded) Icons.Outlined.UnfoldLess else Icons.Outlined.UnfoldMore,
+                    contentDescription = null,
+                    tint = Ui.textSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        Box(
+            Modifier
+                .size(32.dp)
                 .clip(CircleShape)
                 .background(Ui.chip)
                 .clickable(onClick = onClose)
