@@ -36,6 +36,7 @@ enum class ZaraIntent {
     TIME_DATE,
     CREATOR_IDENTITY,
     NAVIGATION,
+    DOWNLOAD_FILE,
     SCREEN_AUTOMATION,
     STANDBY,
     GREETING_THANKS,
@@ -1157,6 +1158,25 @@ object VoiceIntelligenceEngine {
             }
         }
 
+        // 9b. Universal File / Document / Question Paper Download (including "Chrome poi <X> download pannu")
+        if (containsAny(lower, "download", "question paper", "question papers", "previous year paper", "டவுன்லோட்", "பதிவிறக்கு", "பதிவிறக்கம்")) {
+            val q = extractDownloadQuery(rawClause)
+            return sub(
+                order,
+                rawClause,
+                lower,
+                ZaraIntent.DOWNLOAD_FILE,
+                "download_file",
+                ExtractedEntities(
+                    targetApplication = detectKnownApp(lower),
+                    searchQuery = q,
+                ),
+                clarificationRequired = q.isNullOrBlank(),
+                clarificationReason = if (q.isNullOrBlank()) "missing_download_query" else null,
+                confidence = 0.96f,
+            )
+        }
+
         // 10. Simple App Launch ("Settings open pannu", "Play Store open pannu", "Open Chrome", or bare "Open pannu")
         val isFileOpenRequest = containsAny(lower, "pdf", "file", "files", "document", "doc", "resume", "photo", "screenshot", "image", "invoice") &&
             !containsAny(lower, "google files", "files app")
@@ -1605,6 +1625,20 @@ object VoiceIntelligenceEngine {
             .trim()
         return cleaned.takeIf { it.length in 2..40 }
     }
+
+    private fun extractDownloadQuery(rawClause: String): String? =
+        stripPoliteRequestFillers(rawClause)
+            .replace(
+                Regex(
+                    "(?i)\\b(?:chrome|google|browser|poi|poyi|poittu|open|panni|pannu|panna|pannunga|download|pdf|file|files|in|on|from|into|the|a|an)\\b",
+                ),
+                " ",
+            )
+            .replace(Regex("(?:டவுன்லோட்|பதிவிறக்கு|பதிவிறக்கம்|குரோம்|போய்|பண்ணு|ஓபன்)"), " ")
+            .replace(Regex("\\s*[,.!?]+\\s*"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .takeIf { it.length >= 2 }
 
     private fun extractWebSearchQuery(rawClause: String): String? =
         stripPoliteRequestFillers(rawClause)

@@ -302,11 +302,75 @@ class Phase1RepairVerificationTest {
             "zara_open_settings",
             "zara_find_contacts",
             "zara_notifications_summary",
+            "search_download_sources",
+            "inspect_download_link",
+            "start_file_download",
+            "get_download_status",
+            "list_downloaded_files",
+            "open_downloaded_file",
+            "cancel_download",
+            "retry_download",
         )
         assertTrue(
             "Missing unified Gemini tools: ${requiredUnified - registeredNames}",
             registeredNames.containsAll(requiredUnified),
         )
+
+        // AppFilesBridge must search Downloads cleanly without throwing Photos & media permission errors,
+        // while still blocking arbitrary foreign content providers (contacts/SMS).
+        val filesBridge = com.aura.aura_ui.mcp.bridge.AppFilesBridge(app)
+        val docRes = runBlocking { filesBridge.findFiles("NEET", "document", 10) }
+        assertEquals(com.aura.mcp.bridge.FileSearchResult.STATUS_OK, docRes.status)
+        val deniedOpen = filesBridge.openFile("content://com.android.contacts/contacts/1")
+        assertFalse(deniedOpen.success)
+
+        // Call Assistant platform audit, persistent encrypted summary store, and Telecom manifest entries work cleanly
+        val callCaps = com.aura.aura_ui.zara.call.CallAudioCapabilityProbe.inspect(app)
+        assertFalse(
+            "Standard user APK on Android 16 must not falsely report privileged CAPTURE_AUDIO_OUTPUT",
+            callCaps.supportsTrueCellularUplinkInjection,
+        )
+        assertTrue(callCaps.limitationSummary.contains("Android"))
+
+        com.aura.aura_ui.zara.call.ZaraCallConfigStore.update(app) {
+            it.copy(
+                callMode = com.aura.aura_ui.zara.call.CallHandlingMode.BOTH_ALL_INCOMING,
+                adaptiveLanguage = true,
+                answerDelaySeconds = 4,
+            )
+        }
+        val reloadedCallCfg = com.aura.aura_ui.zara.call.ZaraCallConfigStore.get(app)
+        assertEquals(com.aura.aura_ui.zara.call.CallHandlingMode.BOTH_ALL_INCOMING, reloadedCallCfg.callMode)
+        assertEquals(4, reloadedCallCfg.answerDelaySeconds)
+
+        com.aura.aura_ui.zara.call.ZaraCallHistoryStore.clearAllHistory(app)
+        com.aura.aura_ui.zara.call.ZaraCallHistoryStore.saveRecord(
+            app,
+            com.aura.aura_ui.zara.call.CallSummaryRecord(
+                callId = "test_call_1",
+                callerName = "Monisha",
+                callerNumberMasked = "***1111",
+                callerIdentityConfidence = "Exact Contact Match",
+                direction = "INCOMING",
+                detectedLanguage = "Tamil",
+                purpose = "Callback request",
+                urgency = "Normal",
+                summary = "Asked Mohan to call back in the evening. OTP 994422.",
+                messageCaptured = "Call back in the evening",
+                callbackRequested = "evening",
+                aiHandlingStatus = "Handled by ZARA AI",
+                audioPathMode = callCaps.audioPathMode.title,
+                durationSeconds = 42,
+                startedAtMs = 1_000L,
+                endedAtMs = 43_000L,
+            ),
+            saveTranscript = false,
+        )
+        val savedHist = com.aura.aura_ui.zara.call.ZaraCallHistoryStore.list(app)
+        assertEquals(1, savedHist.size)
+        assertFalse(savedHist[0].summary.contains("994422"))
+        com.aura.aura_ui.zara.call.ZaraCallHistoryStore.clearAllHistory(app)
+        assertTrue(com.aura.aura_ui.zara.call.ZaraCallHistoryStore.list(app).isEmpty())
 
         // Default approvalMode allows direct owner-dictated sends without extra confirmation.
         assertEquals(

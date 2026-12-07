@@ -30,6 +30,7 @@ import com.aura.aura_ui.accessibility.ScreenGeometry
 import com.aura.aura_ui.accessibility.UIElementData
 import com.aura.aura_ui.accessibility.UITreeExtractor
 import com.aura.aura_ui.agentcore.NativeTool
+import com.aura.aura_ui.agentcore.Origin
 import com.aura.aura_ui.agentcore.SecretPatterns
 import com.aura.aura_ui.agentcore.SourceResult
 import com.aura.aura_ui.agentcore.ToolHub
@@ -52,10 +53,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
@@ -360,8 +365,12 @@ object ZaraTamilCommandEngine {
 
     /** Expose Zara's native device, YouTube, WhatsApp, and contact tools inside AURA AgentCore. */
     fun zaraTools(app: Context): List<NativeTool> {
-        fun spec(descriptor: ToolDescriptor, risk: ToolRisk = ToolRisk.ACT) =
-            ToolSpec(descriptor, risk, ToolOrigin.NATIVE, ToolHub.CORE, resultOrigin = null)
+        fun spec(
+            descriptor: ToolDescriptor,
+            risk: ToolRisk = ToolRisk.ACT,
+            egress: Boolean = false,
+            resultOrigin: Origin? = null,
+        ) = ToolSpec(descriptor, risk, ToolOrigin.NATIVE, ToolHub.CORE, resultOrigin = resultOrigin, egress = egress)
 
         fun JsonObject.str(k: String): String = this[k]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
 
@@ -938,6 +947,315 @@ object ZaraTamilCommandEngine {
                     SourceResult("Deleted note '$target'.")
                 } else {
                     SourceResult("No saved note found matching '$target'.", isError = true)
+                }
+            },
+            // --- Universal Download Engine (8 Gemini-callable tools) ---
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "search_download_sources",
+                        description = "Search the web and extract direct downloadable file links (PDF, question papers, images, documents) without needing Accessibility or storage permissions.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("query", "What document/file to search for (e.g. 'NEET 2024 question paper pdf')", ToolParameterType.String),
+                        ),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("file_type", "Preferred extension filter: pdf | doc | image | zip | any (default pdf)", ToolParameterType.String),
+                        ),
+                    ),
+                    risk = ToolRisk.READ,
+                    egress = true,
+                    resultOrigin = Origin.WEB,
+                ),
+            ) { args, _ ->
+                val query = args.str("query")
+                val fileType = args.str("file_type").ifBlank { "pdf" }
+                if (query.isBlank()) {
+                    SourceResult("query is required.", isError = true)
+                } else {
+                    val links = WebDownloadDiscovery.searchDownloadSources(app, query, fileType)
+                    val payload = buildJsonObject {
+                        put("status", if (links.isEmpty()) "no_results" else "ok")
+                        put("count", links.size)
+                        put(
+                            "candidates",
+                            buildJsonArray {
+                                links.forEach { link ->
+                                    add(
+                                        buildJsonObject {
+                                            put("url", link.url)
+                                            put("title", link.title)
+                                            put("extension", link.extension)
+                                            put("isTrustedOfficial", link.isTrustedOfficial)
+                                            put("score", link.score)
+                                            put("sourcePage", link.sourcePage)
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                        put(
+                            "next_step",
+                            if (links.isEmpty()) {
+                                "Broaden query or ask the user if they have a specific website URL."
+                            } else {
+                                "Inspect a promising candidate URL with inspect_download_link, or pass a verified direct PDF URL to start_file_download."
+                            },
+                        )
+                    }
+                    SourceResult(payload.toString())
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "inspect_download_link",
+                        description = "Inspect a candidate URL via HEAD/GET to verify direct downloadable file headers (MIME type, size, filename), detect login/CAPTCHA barriers, and extract embedded PDF links from HTML pages.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("url", "Candidate http/https URL to inspect", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                    risk = ToolRisk.READ,
+                    egress = true,
+                    resultOrigin = Origin.WEB,
+                ),
+            ) { args, _ ->
+                val url = args.str("url")
+                if (url.isBlank()) {
+                    SourceResult("url is required.", isError = true)
+                } else {
+                    val info = WebDownloadDiscovery.inspectLink(url)
+                    val payload = buildJsonObject {
+                        put("ok", info.ok)
+                        put("originalUrl", info.originalUrl)
+                        put("finalUrl", info.finalUrl)
+                        put("httpStatus", info.httpStatus)
+                        put("mimeType", info.mimeType)
+                        put("contentLength", info.contentLength)
+                        put("suggestedFilename", info.suggestedFilename)
+                        put("isDirectDownloadable", info.isDirectDownloadable)
+                        put("requiresAuthOrLogin", info.requiresAuthOrLogin)
+                        put("requiresCaptchaOrHuman", info.requiresCaptchaOrHuman)
+                        info.errorCode?.let { put("errorCode", it) }
+                        info.errorMessage?.let { put("errorMessage", it) }
+                        put(
+                            "embeddedDownloadLinks",
+                            buildJsonArray {
+                                info.embeddedDownloadLinks.take(8).forEach { link ->
+                                    add(
+                                        buildJsonObject {
+                                            put("url", link.url)
+                                            put("title", link.title)
+                                            put("extension", link.extension)
+                                            put("isTrustedOfficial", link.isTrustedOfficial)
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    SourceResult(payload.toString(), isError = !info.ok && info.embeddedDownloadLinks.isEmpty())
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "start_file_download",
+                        description = "Download a verified file URL directly to the device Downloads folder via Android DownloadManager and verify completion, byte count, and file magic bytes (e.g. %PDF-). Needs no Accessibility or storage permission.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("url", "Direct download URL or page with embedded download link", ToolParameterType.String),
+                        ),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("filename", "Optional clean filename with extension (e.g. NEET_2024_Question_Paper.pdf)", ToolParameterType.String),
+                            ToolParameterDescriptor("original_request", "Short summary of user's request for tracking", ToolParameterType.String),
+                        ),
+                    ),
+                    risk = ToolRisk.ACT,
+                    egress = true,
+                    resultOrigin = Origin.WEB,
+                ),
+            ) { args, _ ->
+                val url = args.str("url")
+                val fname = args.str("filename").ifBlank { null }
+                val reqDesc = args.str("original_request").ifBlank { "Zara Download" }
+                if (url.isBlank()) {
+                    SourceResult("url is required.", isError = true)
+                } else {
+                    val task = ZaraDownloadTaskManager.get(app).downloadWithAndroidDownloadManager(
+                        context = app,
+                        url = url,
+                        requestedFilename = fname,
+                        originalRequest = reqDesc,
+                    )
+                    val payload = buildJsonObject {
+                        put("taskId", task.taskId)
+                        put("state", task.state.name)
+                        put("filename", task.filename)
+                        put("mimeType", task.mimeType)
+                        put("method", task.method.name)
+                        put("bytesDownloaded", task.bytesDownloaded)
+                        put("totalBytes", task.totalBytes)
+                        task.destinationUri?.let { put("destinationUri", it) }
+                        task.localFilePath?.let { put("localFilePath", it) }
+                        task.verificationResult?.let { put("verificationResult", it) }
+                        task.errorDetails?.let { put("errorDetails", it) }
+                    }
+                    val err = task.state in setOf(
+                        DownloadTaskState.FAILED,
+                        DownloadTaskState.PERMISSION_REQUIRED,
+                        DownloadTaskState.AUTHENTICATION_REQUIRED,
+                    )
+                    SourceResult(payload.toString(), isError = err)
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "get_download_status",
+                        description = "Check real live progress, verification result, and saved path of an active or recent download task by taskId, filename, or URL.",
+                        requiredParameters = emptyList(),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("target", "taskId, filename substring, or URL (omit for latest tasks)", ToolParameterType.String),
+                        ),
+                    ),
+                    risk = ToolRisk.READ,
+                ),
+            ) { args, _ ->
+                val target = args.str("target").ifBlank { null }
+                val mgr = ZaraDownloadTaskManager.get(app)
+                val task = if (target != null) mgr.syncAndGetStatus(app, target) else mgr.syncAndGetStatus(app, null)
+                if (task == null) {
+                    SourceResult("No download task found matching '${target.orEmpty()}'.")
+                } else {
+                    val payload = buildJsonObject {
+                        put("taskId", task.taskId)
+                        put("state", task.state.name)
+                        put("filename", task.filename)
+                        put("mimeType", task.mimeType)
+                        put("bytesDownloaded", task.bytesDownloaded)
+                        put("totalBytes", task.totalBytes)
+                        task.destinationUri?.let { put("destinationUri", it) }
+                        task.localFilePath?.let { put("localFilePath", it) }
+                        task.verificationResult?.let { put("verificationResult", it) }
+                        task.errorDetails?.let { put("errorDetails", it) }
+                    }
+                    SourceResult(payload.toString())
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "list_downloaded_files",
+                        description = "List verified Zara downloads and MediaStore Downloads on the phone without requiring Photos & media or All-files storage permission.",
+                        requiredParameters = emptyList(),
+                        optionalParameters = listOf(
+                            ToolParameterDescriptor("query", "Optional filename or topic substring (e.g. 'NEET')", ToolParameterType.String),
+                            ToolParameterDescriptor("limit", "Maximum entries to return (default 15)", ToolParameterType.Integer),
+                        ),
+                    ),
+                    risk = ToolRisk.READ,
+                ),
+            ) { args, _ ->
+                val query = args.str("query").ifBlank { null }
+                val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 30)
+                val items = ZaraDownloadTaskManager.get(app).listDownloadsAndMediaStore(app, query, limit)
+                val payload = buildJsonObject {
+                    put("status", "ok")
+                    put("count", items.size)
+                    put(
+                        "files",
+                        buildJsonArray {
+                            items.forEach { t ->
+                                add(
+                                    buildJsonObject {
+                                        put("taskId", t.taskId)
+                                        put("filename", t.filename)
+                                        put("state", t.state.name)
+                                        put("mimeType", t.mimeType)
+                                        put("bytesDownloaded", t.bytesDownloaded)
+                                        t.destinationUri?.let { put("destinationUri", it) }
+                                        t.localFilePath?.let { put("localFilePath", it) }
+                                        t.verificationResult?.let { put("verificationResult", it) }
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+                SourceResult(payload.toString())
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "open_downloaded_file",
+                        description = "Open a verified downloaded file (PDF, image, document) in the device's viewer app by taskId, filename, or content URI.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("target", "taskId, filename substring, or content URI", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                ),
+            ) { args, _ ->
+                val target = args.str("target")
+                if (target.isBlank()) {
+                    SourceResult("target is required.", isError = true)
+                } else {
+                    val (ok, msg) = ZaraDownloadTaskManager.get(app).openDownloadedFile(app, target)
+                    SourceResult(msg, isError = !ok)
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "cancel_download",
+                        description = "Cancel an active or queued download task by taskId, filename, or URL.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("target", "taskId, filename substring, or URL", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                ),
+            ) { args, _ ->
+                val target = args.str("target")
+                val cancelled = ZaraDownloadTaskManager.get(app).cancelTask(app, target.ifBlank { null })
+                if (cancelled == null) {
+                    SourceResult("No download task found matching '$target'.", isError = true)
+                } else {
+                    SourceResult("Cancelled download '${cancelled.filename}' (taskId=${cancelled.taskId}).")
+                }
+            },
+            NativeTool(
+                spec(
+                    ToolDescriptor(
+                        name = "retry_download",
+                        description = "Retry a failed, interrupted, or cancelled download task by taskId, filename, or URL.",
+                        requiredParameters = listOf(
+                            ToolParameterDescriptor("target", "taskId, filename substring, or URL", ToolParameterType.String),
+                        ),
+                        optionalParameters = emptyList(),
+                    ),
+                    risk = ToolRisk.ACT,
+                    egress = true,
+                    resultOrigin = Origin.WEB,
+                ),
+            ) { args, _ ->
+                val target = args.str("target")
+                val retried = ZaraDownloadTaskManager.get(app).retryTask(app, target.ifBlank { null })
+                if (retried == null) {
+                    SourceResult("No download task found matching '$target'.", isError = true)
+                } else {
+                    val payload = buildJsonObject {
+                        put("taskId", retried.taskId)
+                        put("state", retried.state.name)
+                        put("filename", retried.filename)
+                        retried.destinationUri?.let { put("destinationUri", it) }
+                        retried.localFilePath?.let { put("localFilePath", it) }
+                        retried.errorDetails?.let { put("errorDetails", it) }
+                    }
+                    SourceResult(
+                        payload.toString(),
+                        isError = retried.state in setOf(DownloadTaskState.FAILED, DownloadTaskState.AUTHENTICATION_REQUIRED),
+                    )
                 }
             },
         )

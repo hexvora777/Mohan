@@ -861,10 +861,10 @@ class VoiceLoop(
     /** Words the transcriber should expect: Zara identity, popular apps, Tanglish actions/media, and saved contact names. */
     private fun vocabulary(): List<String> {
         val base = listOf(
-            "Zara", "Zara AI", "Mohanraj", "Hexvora", "ஜாரா",
+            "Zara", "Zara AI", "Hexvora", "ஜாரா",
             "WhatsApp", "YouTube", "youtubela", "Camera", "Settings", "Chrome", "Phone", "Bluetooth", "Spotify",
             "pannu", "panni", "podu", "thira", "kaattu", "sollu", "anuppu", "anuppunga", "paru", "kelu",
-            "allow", "approve", "send", "edit", "cancel", "maathu", "vendam",
+            "allow", "approve", "send", "edit", "cancel", "download", "NEET", "maathu", "vendam",
             "athaye", "indha", "oru", "apram", "nalaikku", "innikku", "video", "song", "comedy",
             "previous", "continue", "Anirudh", "AR Rahman", "Vadivelu", "standby",
             "நன்றி", "வணக்கம்", "புரியல", "விளக்கு", "ஆமா", "இல்ல", "சரி", "அனுப்பு", "மாத்து",

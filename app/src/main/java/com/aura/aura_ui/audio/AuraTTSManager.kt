@@ -292,6 +292,107 @@ class AuraTTSManager(context: Context) {
         (ch in '\u0900'..'\u0B7F') || (ch in '\u0C00'..'\u0D7F')
     }
 
+    /** Configure audio attributes for phone-call playback (`USAGE_VOICE_COMMUNICATION`) vs standard media playback. */
+    fun setCallAudioUsage(inCall: Boolean) {
+        val usage = if (inCall) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
+        tts?.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(usage)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
+    }
+
+    /**
+     * Speak an adaptive multilingual AI call reply without foreign-script suppression, keeping
+     * consistent voice gender aligned with [preferredVoiceId] across Tamil, Tanglish, English,
+     * Hindi, Malayalam, Kannada, and Telugu.
+     */
+    fun speakCallAdaptive(
+        text: String,
+        languageLabel: String,
+        preferredVoiceId: String,
+        onStart: () -> Unit = {},
+        onCompleteStatus: ((completed: Boolean) -> Unit)? = null,
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            onStart()
+            onCompleteStatus?.invoke(true)
+            return
+        }
+        val token = com.aura.aura_ui.zara.ZaraVoiceArbiter.acquire(
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS,
+        ) {
+            preemptPlayback()
+        }
+        intentionalStopAtMs = System.currentTimeMillis()
+        preemptPendingCallbacks()
+        PiperSpeaker.stop()
+        tts?.stop()
+
+        onStart()
+        if (!isReady || tts == null) {
+            com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
+            onCompleteStatus?.invoke(false)
+            return
+        }
+        applyAdaptiveCallVoice(languageLabel, preferredVoiceId)
+        val utteranceId = "call-${UUID.randomUUID()}"
+        synchronized(callbackLock) {
+            activeUtteranceId = utteranceId
+            pendingCallbacks[utteranceId] = { completed ->
+                com.aura.aura_ui.zara.ZaraVoiceArbiter.release(token, com.aura.aura_ui.zara.ZaraVoiceArbiter.Channel.TTS)
+                onCompleteStatus?.invoke(completed)
+            }
+        }
+        val status = tts!!.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (status == TextToSpeech.ERROR) {
+            fireCallback(utteranceId, completed = false)
+        }
+    }
+
+    private fun applyAdaptiveCallVoice(languageLabel: String, preferredVoiceId: String) {
+        val langLower = languageLabel.lowercase(Locale.ROOT)
+        val targetLocale = when {
+            langLower.contains("tamil") || langLower.contains("tanglish") -> Locale("ta", "IN")
+            langLower.contains("hindi") -> Locale("hi", "IN")
+            langLower.contains("malayalam") -> Locale("ml", "IN")
+            langLower.contains("kannada") -> Locale("kn", "IN")
+            langLower.contains("telugu") -> Locale("te", "IN")
+            else -> Locale("en", "IN")
+        }
+        val wantFemale = when (preferredVoiceId.trim().lowercase(Locale.ROOT)) {
+            "charon", "fenrir", "orus", "enceladus", "algenib", "alnilam",
+            "en-us-guyneural", "en-us-christopherneural", "en-gb-ryanneural",
+            -> false
+            else -> true
+        }
+        val allVoices = tts?.voices
+        val pool = allVoices
+            ?.filter { it.locale.language.equals(targetLocale.language, ignoreCase = true) }
+            ?.sortedWith(
+                compareByDescending<Voice> { it.locale.country.equals("IN", ignoreCase = true) }
+                    .thenByDescending { !it.isNetworkConnectionRequired }
+                    .thenByDescending { it.quality },
+            )
+            .orEmpty()
+        val genderMatched = pool.filter { v ->
+            val n = v.name.lowercase(Locale.ROOT)
+            if (wantFemale) {
+                n.contains("female") || n.contains("#f") || n.contains("-f-") || n.contains("-f")
+            } else {
+                (n.contains("male") && !n.contains("female")) || n.contains("#m") || n.contains("-m-") || n.contains("-m")
+            }
+        }
+        val chosen = genderMatched.firstOrNull() ?: pool.firstOrNull()
+        if (chosen != null) {
+            tts?.voice = chosen
+        } else {
+            tts?.language = targetLocale
+        }
+    }
+
     /** Play as media: speaker output, media volume, full-band audio. Must match `PiperSpeaker`. */
     private fun applyAudioRouting() {
         tts?.setAudioAttributes(

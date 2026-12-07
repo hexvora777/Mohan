@@ -11,13 +11,14 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.aura.aura_ui.data.files.FileKindMapper
+import com.aura.aura_ui.services.startActivityAsAura
+import com.aura.aura_ui.zara.ZaraDownloadTaskManager
 import com.aura.mcp.bridge.FileEntry
 import com.aura.mcp.bridge.FileSearchResult
 import com.aura.mcp.bridge.FilesBridge
 import com.aura.mcp.bridge.OpenUriResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import com.aura.aura_ui.services.startActivityAsAura
 
 /**
  * `:app` binding for [FilesBridge] — MediaStore-backed search + guarded open.
@@ -45,29 +46,63 @@ class AppFilesBridge(context: Context) : FilesBridge {
                     emptyList(),
                     "kind '$kind' is not one of image|video|audio|document|any",
                 )
-            if (!hasReadPermission()) {
+            val normKind = kind?.trim()?.lowercase()?.takeUnless { it.isEmpty() } ?: "any"
+            val downloads = runCatching { queryDownloads(query, prefixes, limit) }.getOrDefault(emptyList())
+            val hasMediaPerm = hasReadPermission()
+
+            if (!hasMediaPerm && normKind in setOf("image", "video", "audio") && downloads.isEmpty()) {
                 return@withContext FileSearchResult(FileSearchResult.STATUS_PERMISSION_DENIED, emptyList())
             }
 
-            runCatching { queryMediaStore(query, prefixes, limit) }
-                .map { FileSearchResult(FileSearchResult.STATUS_OK, it, MEDIA_ONLY_NOTE) }
-                .getOrElse {
-                    Log.w(TAG, "find_files query failed: ${it.message}")
+            if (!hasMediaPerm) {
+                return@withContext FileSearchResult(
+                    FileSearchResult.STATUS_OK,
+                    downloads.take(limit),
+                    DOWNLOADS_ONLY_NOTE,
+                )
+            }
+
+            runCatching {
+                val media = queryMediaStore(query, prefixes, limit)
+                val seen = HashSet<String>()
+                val merged = buildList {
+                    for (entry in downloads + media) {
+                        val key = "${entry.displayName.lowercase()}|${entry.sizeBytes}"
+                        if (seen.add(key)) add(entry)
+                    }
+                }.sortedByDescending { it.modifiedEpochMs }.take(limit)
+                FileSearchResult(FileSearchResult.STATUS_OK, merged, MEDIA_ONLY_NOTE)
+            }.getOrElse {
+                Log.w(TAG, "find_files query failed: ${it.message}")
+                if (downloads.isNotEmpty()) {
+                    FileSearchResult(FileSearchResult.STATUS_OK, downloads.take(limit), DOWNLOADS_ONLY_NOTE)
+                } else {
                     FileSearchResult(FileSearchResult.STATUS_OK, emptyList(), "query failed: ${it.message}")
                 }
+            }
         }
 
     override fun openFile(uri: String): OpenUriResult {
         val parsed = runCatching { Uri.parse(uri.trim()) }.getOrNull()
             ?: return OpenUriResult(false, null, "malformed uri")
-        // Port contract: media-store URIs only. Anything else could point the
-        // VIEW intent at another app's provider (contacts, SMS, FileProvider).
-        if (parsed.scheme != "content" || parsed.authority != MediaStore.AUTHORITY) {
-            return OpenUriResult(false, null, "only content://media/ URIs from find_files can be opened")
+        // Allow MediaStore, Downloads provider, and Zara's own FileProvider; block foreign providers (contacts, SMS, other apps).
+        val allowedAuthorities = setOf(
+            MediaStore.AUTHORITY,
+            "downloads",
+            "com.android.providers.downloads.documents",
+            "${appContext.packageName}.fileprovider",
+        )
+        if (parsed.scheme != "content" || parsed.authority !in allowedAuthorities) {
+            return OpenUriResult(false, null, "only content://media/, Downloads, or Zara FileProvider URIs from find_files can be opened")
         }
 
+        val resolvedMime = runCatching { appContext.contentResolver.getType(parsed) }.getOrNull()
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            data = parsed
+            if (!resolvedMime.isNullOrBlank()) {
+                setDataAndType(parsed, resolvedMime)
+            } else {
+                data = parsed
+            }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val target = intent.resolveActivity(appContext.packageManager)
@@ -159,10 +194,29 @@ class AppFilesBridge(context: Context) : FilesBridge {
         return out
     }
 
+    private fun queryDownloads(query: String?, mimePrefixes: List<String>, limit: Int): List<FileEntry> {
+        val tasks = ZaraDownloadTaskManager.get(appContext).listDownloadsAndMediaStore(appContext, query, limit * 2)
+        return tasks.mapNotNull { t ->
+            val mime = t.mimeType.ifBlank { "application/octet-stream" }
+            if (mimePrefixes.isNotEmpty() && mimePrefixes.none { mime.startsWith(it, ignoreCase = true) }) {
+                return@mapNotNull null
+            }
+            val uri = t.destinationUri?.takeIf { it.startsWith("content://") } ?: return@mapNotNull null
+            FileEntry(
+                uri = uri,
+                displayName = t.filename,
+                mimeType = mime,
+                sizeBytes = t.bytesDownloaded.takeIf { it > 0 } ?: t.totalBytes,
+                modifiedEpochMs = t.updatedAtMs,
+            )
+        }.take(limit)
+    }
+
     private companion object {
         const val TAG = "AppFilesBridge"
         const val MEDIA_ONLY_NOTE =
-            "Coverage: media index only (images/video/audio + indexed documents " +
-                "and downloads). App-private files are not searchable."
+            "Coverage: media index + Downloads & Zara downloads. App-private files are not searchable."
+        const val DOWNLOADS_ONLY_NOTE =
+            "Coverage: MediaStore Downloads & Zara downloaded files (no Photos & media permission needed for Downloads; grant Photos & media for camera/gallery media)."
     }
 }

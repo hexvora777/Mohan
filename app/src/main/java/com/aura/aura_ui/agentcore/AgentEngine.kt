@@ -201,6 +201,7 @@ class AgentEngine(
             send(event)
         }
         turn.request = text
+        turn.actionContract = com.aura.aura_ui.zara.ZaraSpeechAccuracyEngine.classifyActionContract(text)
         if (continuesHandOff) turn.load(ToolHub.SCREEN)
         journal?.start(turn.runId, text, main.label)
         val run = TurnRun(stored.messages)

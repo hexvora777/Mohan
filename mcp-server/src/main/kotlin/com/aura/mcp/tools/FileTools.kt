@@ -31,9 +31,8 @@ private const val MAX_LIMIT = 25
 private fun Server.registerFindFiles(bridge: FilesBridge) {
     scopedTool(
         name = "find_files",
-        description = "Find files on the phone by name and kind, newest first — images, videos, audio, " +
-            "documents, downloads. Returns content:// URIs for open_file. Files private to an app are " +
-            "not visible. permission_denied: ask the user to allow photos and media access.",
+        description = "Find files by name and kind, newest first — images, videos, audio, documents, " +
+            "and Downloads (searchable without storage permissions). Returns content:// URIs for open_file.",
         inputSchema = ToolSchema(
             properties = JsonObject(
                 mapOf(
@@ -79,8 +78,8 @@ private fun Server.registerFindFiles(bridge: FilesBridge) {
                 "next_step",
                 when (r.status) {
                     FileSearchResult.STATUS_PERMISSION_DENIED ->
-                        "Tell the user Zara AI needs Photos & media permission " +
-                            "(Settings > Apps > Zara AI > Permissions), then stop."
+                        "Tell user Zara AI needs Photos & media permission for gallery media " +
+                            "(Settings > Apps > Zara AI > Permissions)."
                     FileSearchResult.STATUS_INVALID_KIND ->
                         "Retry with kind = image, video, audio, document, or any."
                     else ->

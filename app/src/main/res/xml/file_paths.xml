@@ -3,4 +3,5 @@
     <files-path name="screenshots" path="screenshots/" />
     <cache-path name="cache" path="." />
     <external-files-path name="external_files" path="." />
+    <external-path name="external_downloads" path="Download/" />
 </paths>

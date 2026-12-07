@@ -125,6 +125,10 @@ class TurnState(
     @Volatile
     var request: String = ""
 
+    /** Universal 26-op intent boundary contract (OPEN != SEND, READ != REPLY, TYPE != SUBMIT). */
+    @Volatile
+    var actionContract: com.aura.aura_ui.zara.ZaraActionContract? = null
+
     /** Set when the turn asked for the screen and [handsOffScreen] is true. */
     @Volatile
     var handedOff: Boolean = false
@@ -903,6 +907,10 @@ class ToolHub(
                 spec.risk == ToolRisk.ACT -> targetLabel(spec.name, args)
                 else -> null
             }
+            turn.actionContract?.violationForTool(spec.name, label)?.let { violation ->
+                journal?.note(turn.runId, "Action contract blocked ${spec.name}", violation, ok = false)
+                return ToolOutcome(violation, isError = true)
+            }
             val traceLabel = label ?: (args["som_id"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.let(elementLabel)
             val argsText = args.toString()
             val request = ToolCallRequest(
@@ -1018,6 +1026,7 @@ class ToolHub(
             if (spec.origin == ToolOrigin.PHONE) startWatching(turn)
             val timeoutMs = when {
                 spec.name == "zara_whatsapp_send" || spec.name == "zara_youtube_play" -> 30_000L
+                spec.name in setOf("search_download_sources", "inspect_download_link", "start_file_download", "retry_download") -> 60_000L
                 spec.name == "web_search" || spec.name.startsWith("browser_") -> 45_000L
                 else -> DEFAULT_TOOL_TIMEOUT_MS
             }

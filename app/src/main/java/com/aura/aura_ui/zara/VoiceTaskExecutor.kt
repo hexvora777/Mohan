@@ -1197,7 +1197,7 @@ object VoiceTaskExecutor {
             }
 
             ZaraIntent.WEB_SEARCH, ZaraIntent.CALENDAR_EVENT, ZaraIntent.REMINDER,
-            ZaraIntent.SCREEN_AUTOMATION, ZaraIntent.UNKNOWN, -> {
+            ZaraIntent.DOWNLOAD_FILE, ZaraIntent.SCREEN_AUTOMATION, ZaraIntent.UNKNOWN, -> {
                 SingleStepResult(shouldDelegateToAgentCore = true)
             }
         }
@@ -1848,6 +1848,7 @@ object VoiceTaskExecutor {
         if (understanding.subTasks.isEmpty()) return true
         return understanding.subTasks.any {
             it.intent == ZaraIntent.SCREEN_AUTOMATION ||
+                it.intent == ZaraIntent.DOWNLOAD_FILE ||
                 it.intent == ZaraIntent.CALENDAR_EVENT ||
                 it.intent == ZaraIntent.REMINDER ||
                 it.intent == ZaraIntent.WEB_SEARCH ||

@@ -77,6 +77,9 @@
          on Android 10 and below. On Android 11+ this is ignored for other apps' Android/data dirs. -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
+    <!-- Legacy pre-Android 10 public Downloads write permission; API 29-36 uses scoped DownloadManager/MediaStore.Downloads cleanly. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
     
     <!-- Contacts permission for resolving contact names to phone numbers -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -100,6 +103,12 @@
     <!-- Zara AI Direct Actions (Torch, Direct Call, SMS, Contact Save) -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.WRITE_CONTACTS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -167,6 +176,76 @@
             android:launchMode="singleInstance"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
+
+        <!-- Default Phone App Dialer Activity (qualifies ZARA AI for RoleManager.ROLE_DIALER while preserving manual calling) -->
+        <activity
+            android:name=".zara.call.ZaraDialerActivity"
+            android:exported="true"
+            android:label="Zara AI Phone"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tel" />
+            </intent-filter>
+        </activity>
+
+        <!-- Full-screen Live AI Call UI & Takeover Control -->
+        <activity
+            android:name=".zara.call.ZaraInCallActivity"
+            android:exported="false"
+            android:label="Zara AI Call"
+            android:launchMode="singleInstance"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
+
+        <!-- Genuine Android Telecom InCallService -->
+        <service
+            android:name=".zara.call.ZaraInCallService"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <meta-data android:name="android.telecom.IN_CALL_SERVICE_UI" android:value="true" />
+            <meta-data android:name="android.telecom.IN_CALL_SERVICE_RINGING" android:value="true" />
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+
+        <!-- Optional Companion CallScreeningService (non-blocking caller inspection) -->
+        <service
+            android:name=".zara.call.ZaraCallScreeningService"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
+
+        <!-- Ongoing CallStyle Notification & AI Call Foreground Service -->
+        <service
+            android:name=".zara.call.ZaraCallService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="phoneCall|microphone|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="ai_call_assistant_active_call" />
+        </service>
 
 <!-- Invisible instant-finish activity that turns the display ON when an
              automation run starts against a dark phone (setTurnScreenOn path —
