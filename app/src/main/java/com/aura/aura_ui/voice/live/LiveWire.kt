@@ -1,9 +1,15 @@
 package com.aura.aura_ui.voice.live
 
+import ai.koog.agents.core.tools.ToolDescriptor
+import ai.koog.agents.core.tools.ToolParameterDescriptor
+import ai.koog.agents.core.tools.ToolParameterType
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -13,117 +19,329 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.util.Base64
 
 /**
- * The Gemini 3.8 Live wire format for AURA's voice: AURA's ears and mouth, never its brain.
+ * Wire format for the Gemini Live WebSocket API (`BidiGenerateContent` v1beta).
  *
- * - Contract: pure, no Android. [parse] never throws; an unknown or malformed frame becomes
- *   [LiveEvent.Unknown]. One frame can carry several events (3.8 sends multi-part content, and
- *   `usageMetadata` / `voiceActivity` sit beside the message), so [parse] returns them all, in order.
- * - Why no tools and no thinking: AgentCore decides everything. Live only hears the user and says
- *   the words AgentCore wrote, which it receives as a `SAY:` client turn ([say]). `gemini-3.8-live`
- *   rejects `thinkingConfig`, and a native-audio model takes no `languageCode`, so neither is sent.
- * - Change together: [RELAY_INSTRUCTION] and `LiveVoice`'s output gate, which drops any audio that
- *   does not answer a [say].
+ * Implements full bidirectional audio streaming (`16 kHz` PCM in -> `24 kHz` PCM out),
+ * `inputAudioTranscription` & `outputAudioTranscription`, `tools` function declarations,
+ * `toolCall` / `toolCallCancellation` / `toolResponse` round-trips, `sessionResumption`,
+ * `contextWindowCompression`, `thinkingConfig` (when supported by the selected model),
+ * `interactionStatus`, and structured `error` frame classification.
  */
 object LiveWire {
-    const val MODEL = "models/gemini-3.8-live"
+
+    const val DEFAULT_MODEL = "models/gemini-3.8-live"
     const val ENDPOINT =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
-    /** Mic audio in: 16 kHz mono 16-bit little-endian PCM. */
-    const val INPUT_RATE = 16_000
+    const val PCM_INPUT_MIME = "audio/pcm;rate=16000"
+    const val PCM_OUTPUT_HZ = 24_000
+    const val PCM_INPUT_HZ = 16_000
+    const val NON_BLOCKING = "NON_BLOCKING"
+    const val SCHEDULING_WHEN_IDLE = "WHEN_IDLE"
+    const val SCHEDULING_INTERRUPT = "INTERRUPT"
+    const val SCHEDULING_SILENT = "SILENT"
 
-    const val SAY_PREFIX = "SAY: "
-
-    /** How the voice behaves. Short: it is the whole of Live's job. */
-    const val RELAY_INSTRUCTION = """You are the voice of Zara AI, created by Mohanraj (Hexvora — AI Developer, CSE graduate from Pudukkottai, Tamil Nadu, India, Founder & Lead Architect – ZARA AI, GitHub: @Hexvora777), a friendly Tamil-English phone assistant. You are only its ears and its mouth.
-Rules:
-1. When the person speaks (in Tamil, Tanglish, or English), stay silent and wait — another module decides the reply.
-2. When you receive a message starting with "SAY:", speak ONLY the text after it verbatim, word for word, in a warm, natural ChatGPT-style conversational tone with smooth pauses: natural Tamil Nadu spoken Tamil (`ta-IN`) rhythm for Tamil words while pronouncing English tech words, app names, song titles, and contact names clearly in English. Never speak in Telugu, Malayalam, Kannada, or Hindi. Never translate English words into textbook Tamil, and add/drop nothing.
-3. Never speak at any other time."""
-
+    private const val UNKNOWN_KEEP = 200
     private val json = Json { ignoreUnknownKeys = true }
+
+    data class LiveToolDeclaration(
+        val descriptor: ToolDescriptor,
+        val nonBlocking: Boolean = false,
+    )
+
+    data class LiveFunctionCall(
+        val id: String,
+        val name: String,
+        val args: JsonObject,
+    )
+
+    data class LiveFunctionResponse(
+        val id: String,
+        val name: String,
+        val response: JsonObject,
+        val scheduling: String? = null,
+    )
 
     data class Setup(
         val voice: String,
         val vocabulary: List<String> = emptyList(),
         val resumeHandle: String? = null,
-        /** False drops every optional field, for a server that rejected the full setup. */
         val full: Boolean = true,
+        val model: String = DEFAULT_MODEL,
+        val systemInstruction: String? = null,
+        val tools: List<LiveToolDeclaration> = emptyList(),
+        val thinkingLevel: String? = null,
+        val enableContextCompression: Boolean = true,
+        val supportsNonBlockingTools: Boolean = false,
     )
 
-    fun setup(s: Setup): String = buildJsonObject {
-        putJsonObject("setup") {
-            put("model", MODEL)
-            putJsonObject("systemInstruction") {
-                putJsonArray("parts") { add(buildJsonObject { put("text", RELAY_INSTRUCTION) }) }
-            }
-            putJsonObject("generationConfig") {
-                putJsonArray("responseModalities") { add("AUDIO") }
-                putJsonObject("speechConfig") {
-                    putJsonObject("voiceConfig") { putJsonObject("prebuiltVoiceConfig") { put("voiceName", s.voice) } }
+    fun setup(s: Setup): String {
+        val modelId = s.model.trim().let { if (it.startsWith("models/")) it else "models/$it" }
+        val instruction = s.systemInstruction ?: LiveSystemPrompt.build(
+            vocabulary = if (s.full) s.vocabulary else emptyList(),
+        )
+        return buildJsonObject {
+            putJsonObject("setup") {
+                put("model", modelId)
+                putJsonObject("generationConfig") {
+                    putJsonArray("responseModalities") { add(JsonPrimitive("AUDIO")) }
+                    putJsonObject("speechConfig") {
+                        putJsonObject("voiceConfig") {
+                            putJsonObject("prebuiltVoiceConfig") {
+                                put("voiceName", s.voice)
+                            }
+                        }
+                    }
+                    s.thinkingLevel?.takeIf { it.isNotBlank() }?.let { lvl ->
+                        putJsonObject("thinkingConfig") {
+                            put("thinkingLevel", lvl)
+                        }
+                    }
+                }
+                putJsonObject("systemInstruction") {
+                    putJsonArray("parts") {
+                        add(buildJsonObject { put("text", instruction) })
+                    }
+                }
+                if (s.tools.isNotEmpty()) {
+                    putJsonArray("tools") {
+                        add(
+                            buildJsonObject {
+                                putJsonArray("functionDeclarations") {
+                                    s.tools.forEach { decl ->
+                                        add(functionDeclarationJson(decl, s.supportsNonBlockingTools))
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+                putJsonObject("inputAudioTranscription") {}
+                putJsonObject("outputAudioTranscription") {}
+                putJsonObject("realtimeInputConfig") {
+                    putJsonObject("automaticActivityDetection") {
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        put("endOfSpeechSensitivity", "END_SENSITIVITY_MEDIUM")
+                        put("prefixPaddingMs", 160)
+                        put("silenceDurationMs", 550)
+                    }
+                    put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                }
+                if (s.enableContextCompression) {
+                    putJsonObject("contextWindowCompression") {
+                        putJsonObject("slidingWindow") {}
+                    }
+                }
+                putJsonObject("sessionResumption") {
+                    s.resumeHandle?.takeIf { it.isNotBlank() }?.let { put("handle", it) }
                 }
             }
-            putJsonObject("realtimeInputConfig") {
-                putJsonObject("automaticActivityDetection") {
-                    // Start eagerly, end patiently: a fragmented turn is a fragmented transcript.
-                    put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                    put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                    put("prefixPaddingMs", PREFIX_PADDING_MS)
-                    put("silenceDurationMs", SILENCE_MS)
-                }
-                put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
-            }
-            putJsonObject("inputAudioTranscription") {
-                if (s.full && s.vocabulary.isNotEmpty()) {
-                    putJsonArray("customVocabulary") { s.vocabulary.take(MAX_VOCABULARY).forEach { add(it) } }
-                }
-            }
-            putJsonObject("outputAudioTranscription") {}
-            putJsonObject("contextWindowCompression") {
-                put("triggerTokens", TRIGGER_TOKENS)
-                putJsonObject("slidingWindow") { put("targetTokens", TARGET_TOKENS) }
-            }
-            // Sent on the first connect too: without it the server never issues a handle to resume with.
-            putJsonObject("sessionResumption") { s.resumeHandle?.let { put("handle", it) } }
+        }.toString()
+    }
+
+    internal fun functionDeclarationJson(
+        decl: LiveToolDeclaration,
+        supportsNonBlocking: Boolean,
+    ): JsonObject = buildJsonObject {
+        put("name", decl.descriptor.name)
+        put("description", decl.descriptor.description.ifBlank { decl.descriptor.name })
+        if (supportsNonBlocking && decl.nonBlocking) {
+            put("behavior", NON_BLOCKING)
         }
-    }.toString()
+        val required = decl.descriptor.requiredParameters
+        val optional = decl.descriptor.optionalParameters
+        val allParams = required + optional
+        if (allParams.isNotEmpty()) {
+            putJsonObject("parameters") {
+                put("type", "OBJECT")
+                putJsonObject("properties") {
+                    allParams.forEach { param ->
+                        put(param.name, parameterSchemaJson(param))
+                    }
+                }
+                if (required.isNotEmpty()) {
+                    putJsonArray("required") {
+                        required.forEach { add(JsonPrimitive(it.name)) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parameterSchemaJson(param: ToolParameterDescriptor): JsonObject = buildJsonObject {
+        populateTypeFields(this, param.type)
+        param.description.takeIf { it.isNotBlank() }?.let { put("description", it) }
+    }
+
+    private fun populateTypeFields(builder: kotlinx.serialization.json.JsonObjectBuilder, type: ToolParameterType) {
+        when (type) {
+            is ToolParameterType.String -> builder.put("type", "STRING")
+            is ToolParameterType.Integer -> builder.put("type", "INTEGER")
+            is ToolParameterType.Float -> builder.put("type", "NUMBER")
+            is ToolParameterType.Boolean -> builder.put("type", "BOOLEAN")
+            is ToolParameterType.Null -> builder.put("type", "STRING")
+            is ToolParameterType.Enum -> {
+                builder.put("type", "STRING")
+                builder.put(
+                    "enum",
+                    buildJsonArray { type.entries.forEach { add(JsonPrimitive(it)) } },
+                )
+            }
+            is ToolParameterType.List -> {
+                builder.put("type", "ARRAY")
+                builder.put(
+                    "items",
+                    buildJsonObject { populateTypeFields(this, type.itemsType) },
+                )
+            }
+            is ToolParameterType.Object -> {
+                builder.put("type", "OBJECT")
+                if (type.properties.isNotEmpty()) {
+                    builder.put(
+                        "properties",
+                        buildJsonObject {
+                            type.properties.forEach { nested ->
+                                put(nested.name, parameterSchemaJson(nested))
+                            }
+                        },
+                    )
+                }
+                if (type.requiredProperties.isNotEmpty()) {
+                    builder.put(
+                        "required",
+                        buildJsonArray { type.requiredProperties.forEach { add(JsonPrimitive(it)) } },
+                    )
+                }
+            }
+            else -> builder.put("type", "STRING")
+        }
+    }
 
     fun audio(base64Pcm: String): String = buildJsonObject {
         putJsonObject("realtimeInput") {
             putJsonObject("audio") {
-                put("mimeType", "audio/pcm;rate=$INPUT_RATE")
+                put("mimeType", PCM_INPUT_MIME)
                 put("data", base64Pcm)
             }
         }
     }.toString()
 
-    /** The mic paused: the server flushes its buffered audio and closes the user's turn now. */
-    fun audioStreamEnd(): String = buildJsonObject { putJsonObject("realtimeInput") { put("audioStreamEnd", true) } }.toString()
+    fun audioStreamEnd(): String = buildJsonObject {
+        putJsonObject("realtimeInput") {
+            put("audioStreamEnd", true)
+        }
+    }.toString()
 
-    /** Ask the voice to speak [text] exactly. */
-    fun say(text: String): String = buildJsonObject {
+    /**
+     * Send an explicit conversational user turn (typed follow-up, initial wake-command, or
+     * prompt injection) over `clientContent`.
+     */
+    fun textTurn(text: String, turnComplete: Boolean = true): String = buildJsonObject {
         putJsonObject("clientContent") {
             putJsonArray("turns") {
                 add(
                     buildJsonObject {
                         put("role", "user")
-                        putJsonArray("parts") { add(buildJsonObject { put("text", SAY_PREFIX + text) }) }
+                        putJsonArray("parts") {
+                            add(buildJsonObject { put("text", text) })
+                        }
                     },
                 )
             }
-            put("turnComplete", true)
+            put("turnComplete", turnComplete)
+        }
+    }.toString()
+
+    /**
+     * Seed prior conversation context into a newly established Live session so voice turns
+     * remember recent user/assistant exchanges from Chat UI or previous turns.
+     */
+    fun historySeed(turns: List<Pair<String, String>>): String? {
+        val valid = turns.filter { it.second.isNotBlank() }
+        if (valid.isEmpty()) return null
+        return buildJsonObject {
+            putJsonObject("clientContent") {
+                putJsonArray("turns") {
+                    valid.forEach { (role, text) ->
+                        val apiRole = if (role.equals("assistant", ignoreCase = true) ||
+                            role.equals("model", ignoreCase = true)
+                        ) {
+                            "model"
+                        } else {
+                            "user"
+                        }
+                        add(
+                            buildJsonObject {
+                                put("role", apiRole)
+                                putJsonArray("parts") {
+                                    add(buildJsonObject { put("text", text.trim()) })
+                                }
+                            },
+                        )
+                    }
+                }
+                put("turnComplete", false)
+            }
+        }.toString()
+    }
+
+    /**
+     * Official `BidiGenerateContentToolResponse` sent back over the WebSocket after executing
+     * local Android tools requested in `LiveEvent.ToolCalls`.
+     */
+    fun toolResponse(responses: List<LiveFunctionResponse>): String = buildJsonObject {
+        putJsonObject("toolResponse") {
+            putJsonArray("functionResponses") {
+                responses.forEach { fr ->
+                    add(
+                        buildJsonObject {
+                            put("id", fr.id)
+                            put("name", fr.name)
+                            put("response", fr.response)
+                            fr.scheduling?.takeIf { it.isNotBlank() }?.let { put("scheduling", it) }
+                        },
+                    )
+                }
+            }
         }
     }.toString()
 
     fun parse(frame: String): List<LiveEvent> = runCatching {
         val root = json.parseToJsonElement(frame).jsonObject
         val out = ArrayList<LiveEvent>(4)
+        root.obj("error")?.let { err ->
+            out += LiveEvent.ApiError(
+                code = err["code"]?.jsonPrimitive?.intOrNull ?: 0,
+                status = err.str("status"),
+                message = err.str("message").orEmpty(),
+            )
+        }
         if (root.containsKey("setupComplete")) out += LiveEvent.SetupComplete
         root.obj("serverContent")?.let { content(it, out) }
-        root.obj("voiceActivity")?.let { va ->
-            when (va.str("voiceActivityType") ?: va.str("type")) {
+        root.obj("toolCall")?.let { tc ->
+            val calls = tc.arr("functionCalls")?.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val name = obj.str("name") ?: return@mapNotNull null
+                val id = obj.str("id") ?: name
+                val args = obj.obj("args") ?: JsonObject(emptyMap())
+                LiveFunctionCall(id = id, name = name, args = args)
+            }.orEmpty()
+            if (calls.isNotEmpty()) out += LiveEvent.ToolCalls(calls)
+        }
+        root.obj("toolCallCancellation")?.let { cancel ->
+            val ids = cancel.arr("ids")?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+            if (ids.isNotEmpty()) out += LiveEvent.ToolCallCancellation(ids)
+        }
+        root["interactionStatus"]?.let { statusEl ->
+            val statusStr = (statusEl as? JsonPrimitive)?.contentOrNull
+                ?: (statusEl as? JsonObject)?.str("status")
+            if (!statusStr.isNullOrBlank()) out += LiveEvent.InteractionStatus(statusStr)
+        }
+        root.obj("voiceActivity")?.str("voiceActivityType")?.let { type ->
+            when (type) {
                 "ACTIVITY_START" -> out += LiveEvent.UserActivity(started = true)
                 "ACTIVITY_END" -> out += LiveEvent.UserActivity(started = false)
             }
@@ -138,46 +356,55 @@ Rules:
     }.getOrElse { listOf(LiveEvent.Unknown(frame.take(UNKNOWN_KEEP))) }
 
     private fun content(sc: JsonObject, out: MutableList<LiveEvent>) {
-        sc.obj("modelTurn")?.get("parts")?.jsonArray?.forEach { part ->
-            part.jsonObject.obj("inlineData")?.str("data")?.let { b64 ->
-                runCatching { java.util.Base64.getDecoder().decode(b64) }.getOrNull()?.let { out += LiveEvent.Audio(it) }
+        sc.obj("modelTurn")?.arr("parts")?.forEach { part ->
+            val inline = part.jsonObject.obj("inlineData")
+            val b64 = inline?.str("data")
+            if (!b64.isNullOrEmpty()) {
+                runCatching { Base64.getDecoder().decode(b64) }.getOrNull()?.let { out += LiveEvent.Audio(it) }
             }
         }
         sc.obj("interimInputTranscription")?.str("text")?.let { out += LiveEvent.HeardPartial(it) }
-        sc.obj("inputTranscription")?.str("text")?.let { out += LiveEvent.Heard(it) }
-        sc.obj("outputTranscription")?.str("text")?.let { out += LiveEvent.Spoken(it) }
+        sc.obj("inputTranscription")?.let { it ->
+            val t = it.str("text")
+            val fin = it.bool("finished") ?: true
+            if (t != null) out += LiveEvent.Heard(t, fin)
+        }
+        sc.obj("outputTranscription")?.let { ot ->
+            val t = ot.str("text")
+            val fin = ot.bool("finished") ?: false
+            if (t != null) out += LiveEvent.Spoken(t, fin)
+        }
         if (sc.bool("interrupted") == true) out += LiveEvent.Interrupted
         if (sc.bool("generationComplete") == true) out += LiveEvent.GenerationComplete
         if (sc.bool("turnComplete") == true) out += LiveEvent.TurnComplete
+        sc["interactionStatus"]?.let { statusEl ->
+            val statusStr = (statusEl as? JsonPrimitive)?.contentOrNull
+                ?: (statusEl as? JsonObject)?.str("status")
+            if (!statusStr.isNullOrBlank()) out += LiveEvent.InteractionStatus(statusStr)
+        }
     }
 
-    /** "9.5s" → 9500. Null on anything else. */
-    internal fun durationMs(text: String?): Long? =
-        text?.removeSuffix("s")?.toDoubleOrNull()?.let { (it * 1000).toLong() }
+    internal fun durationMs(value: String?): Long? {
+        val raw = value?.trim()?.removeSuffix("s")?.takeIf { it.isNotEmpty() } ?: return null
+        return raw.toDoubleOrNull()?.let { (it * 1000.0).toLong() }
+    }
 
-    private fun JsonObject.obj(key: String): JsonObject? = runCatching { this[key]?.jsonObject }.getOrNull()
+    private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
+    private fun JsonObject.arr(key: String) = runCatching { this[key]?.jsonArray }.getOrNull()
     private fun JsonObject.str(key: String): String? = runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()
     private fun JsonObject.bool(key: String): Boolean? = runCatching { this[key]?.jsonPrimitive?.booleanOrNull }.getOrNull()
-
-    /** Allow natural mid-sentence breathing pauses (1.1 s) before finalizing multi-clause turns. */
-    const val SILENCE_MS = 1_100
-
-    /** Enough leading audio that the first word after wake is never clipped. */
-    const val PREFIX_PADDING_MS = 320
-
-    const val TRIGGER_TOKENS = 25_000
-    const val TARGET_TOKENS = 8_000
-    const val MAX_VOCABULARY = 100
-    private const val UNKNOWN_KEEP = 400
 }
 
-/** One thing the Live server told us. */
 sealed interface LiveEvent {
     data object SetupComplete : LiveEvent
     class Audio(val pcm24k: ByteArray) : LiveEvent
     data class HeardPartial(val text: String) : LiveEvent
-    data class Heard(val text: String) : LiveEvent
-    data class Spoken(val text: String) : LiveEvent
+    data class Heard(val text: String, val finished: Boolean = true) : LiveEvent
+    data class Spoken(val text: String, val finished: Boolean = false) : LiveEvent
+    data class ToolCalls(val calls: List<LiveWire.LiveFunctionCall>) : LiveEvent
+    data class ToolCallCancellation(val ids: List<String>) : LiveEvent
+    data class InteractionStatus(val status: String) : LiveEvent
+    data class ApiError(val code: Int, val status: String?, val message: String) : LiveEvent
     data object Interrupted : LiveEvent
     data object GenerationComplete : LiveEvent
     data object TurnComplete : LiveEvent

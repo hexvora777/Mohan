@@ -450,6 +450,17 @@ class ToolHub(
     private suspend fun runStep(turn: TurnState, name: String, args: JsonObject): ToolOutcome? =
         catalog[name]?.let { (spec, source) -> HubTool(spec, source, turn).run(args) }
 
+    /** Expose a tool descriptor catalog snapshot and gated execution entry point for Gemini Live tool calls. */
+    internal suspend fun liveCatalogSpecs(): List<ToolSpec> {
+        if (catalog.isEmpty()) refresh()
+        return catalog.values.map { it.first }
+    }
+
+    internal suspend fun runLiveStep(turn: TurnState, name: String, args: JsonObject): ToolOutcome? {
+        if (catalog.isEmpty()) refresh()
+        return runStep(turn, name, args)
+    }
+
     /**
      * What the user approved with `propose_action`, per chat. In memory: it survives a hand-off to
      * the overlay (same thread) but not an app restart, after which the user is asked again.

@@ -2,7 +2,6 @@ package com.aura.aura_ui.presentation.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,7 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -44,7 +43,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -58,12 +56,14 @@ import androidx.compose.ui.unit.sp
 import com.aura.aura_ui.agent.hitl.AskUserBroker
 import com.aura.aura_ui.conversation.ConversationMessage
 import com.aura.aura_ui.conversation.ConversationPhase
+import com.aura.aura_ui.overlay.ZaraOverlayDiagnostics
 import com.aura.aura_ui.presentation.components.*
 import com.aura.aura_ui.presentation.overlay.SwipeableFloatingCard
 import com.aura.aura_ui.presentation.utils.AuraHapticType
 import com.aura.aura_ui.presentation.utils.rememberHapticFeedback
 import com.aura.aura_ui.ui.theme.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -173,10 +173,18 @@ data class VoiceAssistantState(
     val isScreenSharing: Boolean = false,
     /** An on-device run is paused: Resume and Cancel sit on the prompt box (the run controls window hides). */
     val runPaused: Boolean = false,
-    /** How AURA's last task went, shown via RunReportOverlay so the Pill stays compact & movable. */
+    /** How AURA's last task went, shown inline when [externalFloatingCardShowing] is false. */
     val report: com.aura.aura_ui.services.RemoteRun.Report? = null,
     /** Sleek compact footprint mode for the movable Voice Waveform Pill. */
     val compactPillMode: Boolean = false,
+    /** Enables movable long-press drag + visual hide (Stage 2). When false, keeps classic bottom-docked layout. */
+    val movablePillMode: Boolean = false,
+    /** Enables horizontal swipe dismissal on floating/resume chips (Stage 2). */
+    val swipeCardsEnabled: Boolean = false,
+    /** Whether floating response/report cards are enabled globally. */
+    val floatingCardsEnabled: Boolean = true,
+    /** True when the external RunReportOverlay window is currently showing the active report/reply. */
+    val externalFloatingCardShowing: Boolean = false,
     /** True when an active ask_user confirmation card is visually hidden and waiting to be reopened. */
     val hiddenQuestionPending: Boolean = false,
     /** Non-null briefly after user swipes away a response/report card so Undo can restore it. */
@@ -235,25 +243,35 @@ fun VoiceAssistantOverlay(
 ) {
     val density = LocalDensity.current
     val colors = rememberOverlayColors()
-    val config = LocalConfiguration.current
-    val maxPillWidthDp = remember(config.screenWidthDp) {
-        (config.screenWidthDp - 24).coerceIn(220, 326).dp
-    }
 
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { entered = true }
     val rise by animateFloatAsState(
         targetValue = if (entered) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = 280f),
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 260f),
         label = "overlayRise",
     )
     val fade by animateFloatAsState(
         targetValue = if (entered) 1f else 0f,
-        animationSpec = tween(durationMillis = 280, easing = LinearOutSlowInEasing),
+        animationSpec = tween(durationMillis = 300, easing = LinearOutSlowInEasing),
         label = "overlayFade",
     )
-    val riseTranslation = with(density) { (1f - rise) * 42.dp.toPx() }
-    val openScale = 0.92f + 0.08f * rise
+    val riseTranslation = with(density) { (1f - rise) * if (state.movablePillMode) 36.dp.toPx() else 72.dp.toPx() }
+    val openScale = 0.90f + 0.10f * rise
+
+    val latestAssistantReply = remember(state.messages) {
+        state.messages.lastOrNull { !it.isUser && it.text.isNotBlank() }
+    }
+    LaunchedEffect(latestAssistantReply?.id, latestAssistantReply?.text?.length, state.report) {
+        latestAssistantReply?.let { msg ->
+            ZaraOverlayDiagnostics.responseRendered(
+                surface = "voice_assistant_overlay_state",
+                key = msg.id,
+                chars = msg.text.length,
+                drawn = state.isVisible,
+            )
+        }
+    }
 
     AnimatedVisibility(
         visible = state.isVisible,
@@ -261,23 +279,24 @@ fun VoiceAssistantOverlay(
         exit = fadeOut(animationSpec = tween(220)),
         modifier = modifier,
     ) {
-        Box(
-            modifier = Modifier
-                .wrapContentSize()
-                .widthIn(max = maxPillWidthDp),
-        ) {
+        val rootBoxModifier = if (state.movablePillMode) {
+            Modifier.fillMaxWidth()
+        } else {
+            Modifier.fillMaxWidth().imePadding()
+        }
+        Box(modifier = rootBoxModifier) {
             Column(
                 modifier = Modifier
-                    .wrapContentSize()
+                    .fillMaxWidth()
                     .graphicsLayer {
                         alpha = fade
                         translationY = riseTranslation
                         scaleX = openScale
                         scaleY = openScale
-                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                        transformOrigin = if (state.movablePillMode) TransformOrigin(0.5f, 0.5f) else TransformOrigin(0.5f, 1f)
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = if (state.movablePillMode) Arrangement.spacedBy(6.dp) else Arrangement.Bottom,
             ) {
                 val pendingQuestion by AskUserBroker.shared.pending.collectAsState()
 
@@ -299,10 +318,18 @@ fun VoiceAssistantOverlay(
                     )
                 }
 
-                // Resume chip — swipe left/right or tap X to dismiss without stopping anything else.
+                // Inline report fallback: preserves classic prompt-box report whenever RunReportOverlay
+                // is disabled, not showing, or superseded.
+                if (state.report != null && (!state.floatingCardsEnabled || !state.externalFloatingCardShowing)) {
+                    com.aura.aura_ui.presentation.overlay.RunReportCard(state.report, callbacks.onReportClose)
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+
+                // Resume chip — swipe left/right when enabled or tap X to dismiss without stopping anything else.
                 state.resumeOffer?.let { offer ->
                     SwipeableFloatingCard(
                         cardKey = "resume:${offer.ledgerId}",
+                        enabled = state.swipeCardsEnabled,
                         onSwipeDismiss = { callbacks.onResumeDismiss() },
                     ) {
                         ResumeChip(
@@ -310,7 +337,11 @@ fun VoiceAssistantOverlay(
                             colors = colors,
                             onResumeClick = callbacks.onResumeClick,
                             onResumeDismiss = callbacks.onResumeDismiss,
-                            modifier = Modifier.width(maxPillWidthDp),
+                            modifier = if (state.movablePillMode) {
+                                Modifier.fillMaxWidth().padding(horizontal = 4.dp)
+                            } else {
+                                Modifier.padding(horizontal = 20.dp)
+                            },
                         )
                     }
                 }
@@ -321,30 +352,57 @@ fun VoiceAssistantOverlay(
 
                 val wave = showsWave(state, pendingQuestion != null)
                 val orbEnabled by com.aura.aura_ui.zara.ZaraConfigStore.orbEnabled.collectAsState()
-                if (orbEnabled && wave && !state.compactPillMode) {
-                    com.aura.aura_ui.zara.ZaraOrbVisualizer(
-                        phase = when {
-                            state.isResponding -> ConversationPhase.RESPONDING
-                            state.isProcessing -> ConversationPhase.THINKING
-                            state.isListening -> ConversationPhase.LISTENING
-                            else -> ConversationPhase.IDLE
-                        },
-                        amplitude = state.audioAmplitude,
-                        modifier = Modifier.size(56.dp).clip(CircleShape),
+                if (orbEnabled && wave && !(state.movablePillMode && state.compactPillMode)) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        com.aura.aura_ui.zara.ZaraOrbVisualizer(
+                            phase = when {
+                                state.isResponding -> ConversationPhase.RESPONDING
+                                state.isProcessing -> ConversationPhase.THINKING
+                                state.isListening -> ConversationPhase.LISTENING
+                                else -> ConversationPhase.IDLE
+                            },
+                            amplitude = state.audioAmplitude,
+                            modifier = Modifier.size(if (state.movablePillMode) 56.dp else 64.dp).clip(CircleShape),
+                        )
+                    }
+                }
+                if (!(state.movablePillMode && state.compactPillMode)) {
+                    AuraButtonTip(
+                        text = if (wave) "Tap to type" else "Tap to talk",
+                        key = wave,
+                        centered = state.movablePillMode,
                     )
                 }
-                if (!state.compactPillMode) {
-                    AuraButtonTip(text = if (wave) "Tap to type" else "Tap to talk", key = wave)
+
+                if (!state.movablePillMode) {
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
 
-                // Movable Voice Waveform Pill:
-                // - Tap triggers existing mic / text / compact / close actions
-                // - Long-press + drag smoothly repositions WindowManager overlay anywhere in safe area
-                // - Quick horizontal or downward swipe temporarily hides visual Pill without stopping ZARA
+                var pillDragDy by remember { mutableFloatStateOf(0f) }
+                val dismissThresholdPx = with(density) { 72.dp.toPx() }
+                val barModifier = if (state.movablePillMode) {
+                    Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                } else {
+                    Modifier
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragStart = { pillDragDy = 0f },
+                                onDragCancel = { pillDragDy = 0f },
+                                onDragEnd = {
+                                    if (pillDragDy > dismissThresholdPx) callbacks.onDismiss()
+                                    pillDragDy = 0f
+                                },
+                            ) { _, dragAmount -> pillDragDy += dragAmount }
+                        }
+                }
+
                 InputBar(
                     state = state,
                     colors = colors,
-                    standardWidth = maxPillWidthDp,
                     onMicClick = callbacks.onMicClick,
                     onTextSubmit = callbacks.onTextSubmit,
                     onDismiss = callbacks.onDismiss,
@@ -357,6 +415,7 @@ fun VoiceAssistantOverlay(
                     onInputActivate = callbacks.onInputActivate,
                     onInputDeactivate = callbacks.onInputDeactivate,
                     questionPending = pendingQuestion != null,
+                    modifier = barModifier,
                 )
             }
         }
@@ -501,7 +560,7 @@ private fun showsWave(state: VoiceAssistantState, questionPending: Boolean): Boo
 @Composable
 private fun PausedRunControls(onResume: () -> Unit, onCancel: () -> Unit) {
     Row(
-        modifier = Modifier.wrapContentWidth().padding(bottom = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -531,7 +590,7 @@ private fun RunControlButton(icon: ImageVector, label: String, fill: Color, onCl
 }
 
 @Composable
-private fun AuraButtonTip(text: String, key: Any) {
+private fun AuraButtonTip(text: String, key: Any, centered: Boolean = false) {
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(key) {
         shown = true
@@ -542,9 +601,12 @@ private fun AuraButtonTip(text: String, key: Any) {
         visible = shown,
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(220)),
-        modifier = Modifier.wrapContentWidth(),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.wrapContentWidth()) {
+        Column(
+            horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.End,
+            modifier = Modifier.fillMaxWidth().let { if (centered) it else it.padding(end = 16.dp) },
+        ) {
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -556,6 +618,7 @@ private fun AuraButtonTip(text: String, key: Any) {
             )
             Box(
                 modifier = Modifier
+                    .let { if (centered) it else it.padding(end = (10 + 24 - 6).dp) }
                     .offset(y = (-5).dp)
                     .size(10.dp)
                     .graphicsLayer { rotationZ = 45f }
@@ -568,13 +631,12 @@ private fun AuraButtonTip(text: String, key: Any) {
 private const val TIP_MS = 3_500L
 
 /**
- * Bottom Input Bar (Compact Floating Pill)
+ * Bottom Input Bar (Floating Voice Waveform Pill)
  */
 @Composable
 private fun InputBar(
     state: VoiceAssistantState,
     colors: OverlayColorScheme,
-    standardWidth: androidx.compose.ui.unit.Dp,
     onMicClick: () -> Unit,
     onTextSubmit: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -608,8 +670,8 @@ private fun InputBar(
     val dragEndLatest by rememberUpdatedState(onPillDragEnd)
     val hidePillLatest by rememberUpdatedState(onHidePill)
 
-    val swipeThresholdPx = with(density) { 64.dp.toPx() }
-    val velocityThresholdPx = 800f
+    val swipeThresholdPx = with(density) { 68.dp.toPx() }
+    val velocityThresholdPx = 850f
 
     val showWave = showsWave(state, questionPending)
     val rimColor by animateColorAsState(
@@ -617,45 +679,67 @@ private fun InputBar(
         label = "pillRimColor",
     )
 
-    val pillGestureModifier = Modifier
-        .onSizeChanged { if (it.width > 0) pillWidthPx = it.width.toFloat() }
-        .graphicsLayer {
-            translationX = swipeOffsetX.value
-            translationY = swipeOffsetY.value
-            val dist = hypot(swipeOffsetX.value, swipeOffsetY.value)
-            val norm = (pillWidthPx.coerceAtLeast(320f) * 0.9f)
-            alpha = if (isDraggingWindow) 0.96f else (1f - dist / norm).coerceIn(0.25f, 1f)
-        }
-        .pointerInput(state.inputActive, state.compactPillMode) {
-            val touchSlop = viewConfiguration.touchSlop
-            val snapSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 460f)
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val lpResult = awaitLongPressOrCancellation(down.id)
-                if (lpResult == null) {
-                    // Pointer either moved beyond slop before long-press timeout (quick swipe), or went up (tap).
-                    // Check if pointer is still pressed and already moving as a quick swipe-to-hide.
-                    if (!state.inputActive) {
-                        var activeId = down.id
-                        val tracker = VelocityTracker()
-                        tracker.addPosition(down.uptimeMillis, down.position)
-                        var swiping = false
-                        var dx = 0f
-                        var dy = 0f
+    val pillGestureModifier = if (!state.movablePillMode) {
+        Modifier
+    } else {
+        Modifier
+            .onSizeChanged { if (it.width > 0) pillWidthPx = it.width.toFloat() }
+            .graphicsLayer {
+                translationX = swipeOffsetX.value
+                translationY = swipeOffsetY.value
+                val dist = hypot(swipeOffsetX.value, swipeOffsetY.value)
+                val norm = (pillWidthPx.coerceAtLeast(320f) * 0.9f)
+                alpha = if (isDraggingWindow) 0.96f else (1f - dist / norm).coerceIn(0.30f, 1f)
+            }
+            .pointerInput(state.inputActive, state.compactPillMode, state.movablePillMode) {
+                val touchSlop = viewConfiguration.touchSlop
+                val longPressMs = viewConfiguration.longPressTimeoutMillis
+                val snapSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 460f)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var draggingWindow = false
+                    var swiping = false
+                    var dx = 0f
+                    var dy = 0f
+                    var activeId = down.id
+                    val tracker = VelocityTracker()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+
+                    try {
                         while (true) {
-                            val event = awaitPointerEvent()
+                            val remainingMs = (longPressMs - (android.os.SystemClock.uptimeMillis() - down.uptimeMillis))
+                                .coerceAtLeast(1L)
+                            val event = if (!draggingWindow && !swiping) {
+                                withTimeoutOrNull(remainingMs) { awaitPointerEvent() }
+                            } else {
+                                awaitPointerEvent()
+                            }
+
+                            if (event == null) {
+                                // Long-press timeout while finger held steady -> start window drag!
+                                draggingWindow = true
+                                isDraggingWindow = true
+                                hapticFeedback(AuraHapticType.MEDIUM)
+                                dragStartLatest()
+                                continue
+                            }
+
                             val change = event.changes.firstOrNull { it.id == activeId }
                                 ?: event.changes.firstOrNull()
                                 ?: break
                             activeId = change.id
+
                             if (!change.pressed) {
-                                if (swiping) {
+                                // Pointer lifted: quick tap exits immediately WITHOUT consuming child clicks.
+                                if (draggingWindow || swiping) {
                                     change.consume()
+                                }
+                                if (swiping) {
                                     val v = tracker.calculateVelocity()
                                     val hideHoriz = abs(dx) >= swipeThresholdPx ||
-                                        (abs(dx) >= touchSlop * 2f && abs(v.x) >= velocityThresholdPx)
+                                        (abs(dx) >= touchSlop * 2.5f && abs(v.x) >= velocityThresholdPx)
                                     val hideDown = dy >= swipeThresholdPx ||
-                                        (dy >= touchSlop * 2f && v.y >= velocityThresholdPx)
+                                        (dy >= touchSlop * 2.5f && v.y >= velocityThresholdPx)
                                     if (hideHoriz || hideDown) {
                                         val targetX = if (hideHoriz && abs(dx) >= abs(dy)) {
                                             if (dx >= 0f) pillWidthPx.coerceAtLeast(420f) else -pillWidthPx.coerceAtLeast(420f)
@@ -682,18 +766,17 @@ private fun InputBar(
                                 }
                                 break
                             }
+
                             val step = change.positionChange()
                             dx += step.x
                             dy += step.y
-                            if (!swiping && (abs(dx) > touchSlop * 1.4f || dy > touchSlop * 1.4f)) {
-                                // Require clear horizontal or downward pull so taps never trigger swipe.
-                                if (abs(dx) >= abs(dy) || dy > 0f) {
-                                    swiping = true
-                                } else {
-                                    break
+
+                            if (draggingWindow) {
+                                change.consume()
+                                if (step != Offset.Zero) {
+                                    dragStepLatest()
                                 }
-                            }
-                            if (swiping) {
+                            } else if (swiping) {
                                 change.consume()
                                 tracker.addPosition(change.uptimeMillis, change.position)
                                 val snapX = dx
@@ -702,55 +785,36 @@ private fun InputBar(
                                     swipeOffsetX.snapTo(snapX)
                                     swipeOffsetY.snapTo(snapY)
                                 }
+                            } else if (hypot(dx, dy) > touchSlop * 1.6f) {
+                                if (!state.inputActive && (abs(dx) >= abs(dy) || dy > touchSlop)) {
+                                    swiping = true
+                                    change.consume()
+                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                } else {
+                                    break
+                                }
                             }
                         }
-                    }
-                    return@awaitEachGesture
-                }
-
-                // Long-press fired cleanly -> Window drag-and-drop mode!
-                isDraggingWindow = true
-                hapticFeedback(AuraHapticType.MEDIUM)
-                dragStartLatest()
-                lpResult.consume()
-                var activeId = lpResult.id
-                try {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == activeId }
-                            ?: event.changes.firstOrNull()
-                            ?: break
-                        activeId = change.id
-                        change.consume()
-                        if (!change.pressed) break
-                        if (change.positionChange() != Offset.Zero) {
-                            dragStepLatest()
+                    } finally {
+                        if (draggingWindow) {
+                            isDraggingWindow = false
+                            dragEndLatest()
                         }
                     }
-                } finally {
-                    isDraggingWindow = false
-                    dragEndLatest()
                 }
             }
-        }
+    }
 
     Surface(
         modifier = modifier
-            .then(
-                if (state.compactPillMode) {
-                    Modifier.wrapContentWidth()
-                } else {
-                    Modifier.width(standardWidth)
-                },
-            )
-            .animateContentSize()
+            .fillMaxWidth()
             .then(pillGestureModifier),
         shape = RoundedCornerShape(percent = 50),
         color = colors.inputBarBackground,
         border = BorderStroke(if (isDraggingWindow) 1.6.dp else 1.dp, rimColor),
         shadowElevation = if (isDraggingWindow) 14.dp else 8.dp,
     ) {
-        if (state.compactPillMode) {
+        if (state.movablePillMode && state.compactPillMode) {
             Row(
                 modifier = Modifier.padding(start = 8.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -835,31 +899,33 @@ private fun InputBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = if (state.movablePillMode) 8.dp else 10.dp, vertical = if (state.movablePillMode) 7.dp else 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (state.movablePillMode) 6.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.Default.DragIndicator,
-                    contentDescription = "Long press and drag to move pill",
-                    tint = colors.textTertiary,
-                    modifier = Modifier.size(15.dp),
-                )
+                if (state.movablePillMode) {
+                    Icon(
+                        imageVector = Icons.Default.DragIndicator,
+                        contentDescription = "Long press and drag to move pill",
+                        tint = colors.textTertiary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
                 IconButton(
                     onClick = {
                         hapticFeedback(AuraHapticType.LIGHT)
                         onDismiss()
                     },
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(if (state.movablePillMode) 34.dp else 40.dp)
                         .clip(CircleShape)
                         .background(colors.iconBackground),
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "Stop and close Zara",
+                        contentDescription = "Close chat",
                         tint = colors.textSecondary,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(if (state.movablePillMode) 17.dp else 20.dp),
                     )
                 }
 
@@ -966,30 +1032,34 @@ private fun InputBar(
                     }
                 }
 
-                // Compact button (shrink visual footprint without stopping voice or AI)
-                IconButton(
-                    onClick = {
-                        hapticFeedback(AuraHapticType.LIGHT)
-                        onToggleCompact()
-                    },
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(colors.iconBackground)
-                        .semantics { contentDescription = "Compact voice pill" },
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.CloseFullscreen,
-                        contentDescription = null,
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
+                // Compact button (only shown when movable Pill mode is active)
+                if (state.movablePillMode) {
+                    IconButton(
+                        onClick = {
+                            hapticFeedback(AuraHapticType.LIGHT)
+                            onToggleCompact()
+                        },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(colors.iconBackground)
+                            .semantics { contentDescription = "Compact voice pill" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloseFullscreen,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
 
                 // The AURA button
+                val micSize = if (state.movablePillMode) 44.dp else 48.dp
+                val logoSize = if (state.movablePillMode) 31.dp else 34.dp
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(micSize)
                         .clip(CircleShape)
                         .background(Color(0xFF0B0B0C))
                         .border(1.5.dp, Color.White.copy(alpha = if (state.isListening) 0.9f else 0.35f), CircleShape)
@@ -1006,7 +1076,7 @@ private fun InputBar(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    AuraLogoAvatar(size = 31.dp)
+                    AuraLogoAvatar(size = logoSize)
                 }
 
                 // Send button (shown when text is entered)

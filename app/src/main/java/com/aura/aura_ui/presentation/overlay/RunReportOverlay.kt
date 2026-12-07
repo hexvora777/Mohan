@@ -64,8 +64,10 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.aura.aura_ui.accessibility.AuraAccessibilityService
 import com.aura.aura_ui.accessibility.ScreenGeometry
 import com.aura.aura_ui.overlay.ZaraOverlayController
+import com.aura.aura_ui.overlay.ZaraOverlayDiagnostics
 import com.aura.aura_ui.overlay.ZaraOverlayGeometry
 import com.aura.aura_ui.services.OverlayEvasion
 import com.aura.aura_ui.services.RemoteRun
@@ -107,9 +109,13 @@ class RunReportOverlay(
     private val onClose: () -> Unit,
     private val onSwipeDismiss: (cardKey: String, label: String) -> Unit = { _, _ -> },
 ) {
-    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private var activeWindowManager: WindowManager? = null
     private var view: ComposeView? = null
     private var activeKey: String? = null
+    private var drawnOnScreen: Boolean = false
+    private var drawListener: android.view.ViewTreeObserver.OnDrawListener? = null
+    var onTop: Boolean = false
+        private set
 
     fun show(report: RemoteRun.Report) {
         val key = "report:${report.outcome.name}:${report.durationMs}:${report.steps}:${report.summary?.hashCode() ?: 0}:${report.markdown?.hashCode() ?: 0}"
@@ -119,12 +125,35 @@ class RunReportOverlay(
     fun showPayload(payload: FloatingCardPayload) {
         if (activeKey == payload.cardKey && view != null) return
         hide()
-        if (!Settings.canDrawOverlays(context)) {
-            Log.e(TAG, "Cannot show floating card — overlay permission missing")
+        val a11y = AuraAccessibilityService.instance
+        val trusted = a11y != null
+        if (!trusted && !Settings.canDrawOverlays(context)) {
+            ZaraOverlayDiagnostics.overlayError(
+                stage = "RunReportOverlay.showPayload",
+                detail = "Cannot show floating card — no accessibility service and overlay permission missing",
+            )
             return
         }
         ZaraOverlayController.hydrate(context)
-        val compose = ComposeView(context).apply {
+        val host: Context = a11y ?: ScreenGeometry.windowHostContext(context)
+        val wm = host.getSystemService(WindowManager::class.java) ?: run {
+            ZaraOverlayDiagnostics.overlayError("RunReportOverlay.showPayload", "WindowManager unavailable")
+            return
+        }
+        val uiState = ZaraOverlayController.state.value
+        val hostType = if (trusted) "TYPE_ACCESSIBILITY_OVERLAY" else "TYPE_APPLICATION_OVERLAY"
+        val kindName = when (payload) {
+            is FloatingCardPayload.Report -> "report"
+            is FloatingCardPayload.Response -> "response"
+        }
+        ZaraOverlayDiagnostics.cardCreate(
+            kind = kindName,
+            cardKey = payload.cardKey,
+            hostType = hostType,
+            atTop = uiState.floatingCardAtTop,
+        )
+        drawnOnScreen = false
+        val compose = ComposeView(host).apply {
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(savedStateOwner)
             setContent {
@@ -135,6 +164,7 @@ class RunReportOverlay(
                             is FloatingCardPayload.Report -> statusOf(payload.report.outcome).title
                             is FloatingCardPayload.Response -> payload.title
                         }
+                        ZaraOverlayDiagnostics.cardDismiss(kindName, payload.cardKey, "close_button")
                         onSwipeDismiss(payload.cardKey, label)
                         if (payload is FloatingCardPayload.Report) onClose() else hide()
                     },
@@ -143,6 +173,7 @@ class RunReportOverlay(
                             is FloatingCardPayload.Report -> statusOf(payload.report.outcome).title
                             is FloatingCardPayload.Response -> payload.title
                         }
+                        ZaraOverlayDiagnostics.cardDismiss(kindName, payload.cardKey, "horizontal_swipe")
                         onSwipeDismiss(payload.cardKey, label)
                         hide()
                     },
@@ -154,26 +185,74 @@ class RunReportOverlay(
                 )
             }
         }
-        runCatching { windowManager.addView(compose, layoutParams()) }
+        val lp = layoutParams(host, trusted = trusted)
+        runCatching { wm.addView(compose, lp) }
             .onSuccess {
                 view = compose
+                activeWindowManager = wm
                 activeKey = payload.cardKey
+                onTop = trusted
+                ZaraOverlayDiagnostics.cardAttach(kindName, payload.cardKey, success = true, hostType = hostType)
+                val listener = object : android.view.ViewTreeObserver.OnDrawListener {
+                    override fun onDraw() {
+                        if (!drawnOnScreen) {
+                            drawnOnScreen = true
+                            ZaraOverlayDiagnostics.cardDrawn(kindName, payload.cardKey, compose.width, compose.height)
+                            val chars = when (payload) {
+                                is FloatingCardPayload.Report -> (payload.report.markdown ?: payload.report.summary).orEmpty().length
+                                is FloatingCardPayload.Response -> payload.message.length
+                            }
+                            ZaraOverlayDiagnostics.responseRendered("floating_card_$kindName", payload.cardKey, chars, drawn = true)
+                        }
+                        compose.post {
+                            if (drawListener === this && compose.isAttachedToWindow) {
+                                runCatching { compose.viewTreeObserver.removeOnDrawListener(this) }
+                                    .onFailure { ZaraOverlayDiagnostics.overlayError("RunReportOverlay.onDraw", "removeOnDrawListener failed", it) }
+                                drawListener = null
+                            }
+                        }
+                    }
+                }
+                drawListener = listener
+                compose.viewTreeObserver.addOnDrawListener(listener)
+                ZaraOverlayDiagnostics.cardVisibility(kindName, payload.cardKey, visible = true, reason = "attached")
             }
-            .onFailure { Log.e(TAG, "Floating card rejected by WindowManager: ${it.message}") }
+            .onFailure {
+                ZaraOverlayDiagnostics.cardAttach(kindName, payload.cardKey, success = false, hostType = hostType, error = it.message)
+                ZaraOverlayDiagnostics.overlayError("RunReportOverlay.addView", "WindowManager.addView failed", it)
+            }
     }
 
     /** Re-apply safe placement after orientation, cutout, or IME/keyboard changes without teardown. */
     fun reposition() {
         val v = view ?: return
-        runCatching { windowManager.updateViewLayout(v, layoutParams()) }
+        val wm = activeWindowManager ?: return
+        val hostCtx = v.context ?: context
+        runCatching { wm.updateViewLayout(v, layoutParams(hostCtx, trusted = onTop)) }
+            .onFailure { ZaraOverlayDiagnostics.overlayError("RunReportOverlay.reposition", "updateViewLayout failed", it) }
     }
 
     fun isShowing(): Boolean = view != null && view?.visibility == View.VISIBLE
 
+    fun hasDrawnOnScreen(): Boolean = drawnOnScreen && isShowing()
+
     fun hide() {
-        view?.let { runCatching { windowManager.removeView(it) } }
+        val v = view ?: return
+        val wm = activeWindowManager
+        val prevKey = activeKey
+        drawListener?.let { dl ->
+            runCatching { v.viewTreeObserver.removeOnDrawListener(dl) }
+                .onFailure { ZaraOverlayDiagnostics.overlayError("RunReportOverlay.hide", "removeOnDrawListener failed", it) }
+        }
+        drawListener = null
+        runCatching { wm?.removeView(v) }
+            .onFailure { ZaraOverlayDiagnostics.overlayError("RunReportOverlay.hide", "removeView failed", it) }
         view = null
+        activeWindowManager = null
         activeKey = null
+        drawnOnScreen = false
+        onTop = false
+        ZaraOverlayDiagnostics.cardVisibility("floating_card", prevKey, visible = false, reason = "hide")
     }
 
     /** Where the card is in display pixels, or null when it is not visibly on screen. */
@@ -189,11 +268,11 @@ class RunReportOverlay(
         view?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
     }
 
-    private fun layoutParams(): WindowManager.LayoutParams {
-        val density = context.resources.displayMetrics.density
+    private fun layoutParams(metricCtx: Context, trusted: Boolean): WindowManager.LayoutParams {
+        val density = metricCtx.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
-        val insets = ScreenGeometry.safeSystemInsetsPx(context)
-        val (_, screenH) = ScreenGeometry.realSizePx(context)
+        val insets = ScreenGeometry.safeSystemInsetsPx(metricCtx)
+        val (_, screenH) = ScreenGeometry.realSizePx(metricCtx)
         val uiState = ZaraOverlayController.state.value
         val placeAtTop = uiState.floatingCardAtTop
         val imeHeight = maxOf(
@@ -204,7 +283,7 @@ class RunReportOverlay(
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            if (trusted) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
@@ -219,7 +298,7 @@ class RunReportOverlay(
     private companion object {
         const val TAG = "RunReportOverlay"
         const val TOP_MARGIN_DP = 10
-        const val BOTTOM_CLEARANCE_DP = 84
+        const val BOTTOM_CLEARANCE_DP = 88
     }
 }
 
@@ -253,8 +332,9 @@ private fun FloatingPayloadCard(
     val density = LocalDensity.current
     val uiState by ZaraOverlayController.state.collectAsState()
     val expanded = uiState.floatingCardExpanded
-    val (_, screenH) = remember(ctx, uiState.isLandscape) { ScreenGeometry.realSizePx(ctx) }
-    val sysInsets = remember(ctx, uiState.isLandscape) { ScreenGeometry.safeSystemInsetsPx(ctx) }
+    val metricCtx = remember(ctx) { ScreenGeometry.windowHostContext(ctx) }
+    val (_, screenH) = remember(metricCtx, uiState.isLandscape) { ScreenGeometry.realSizePx(metricCtx) }
+    val sysInsets = remember(metricCtx, uiState.isLandscape) { ScreenGeometry.safeSystemInsetsPx(metricCtx) }
     val desiredFraction = if (expanded) 0.56f else 0.29f
     val maxCardHeightPx = remember(screenH, sysInsets, uiState.imeBottomInsetPx, uiState.imeRect, expanded) {
         ZaraOverlayGeometry.maxFloatingCardHeightPx(
@@ -276,6 +356,7 @@ private fun FloatingPayloadCard(
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             SwipeableFloatingCard(
                 cardKey = payload.cardKey,
+                enabled = uiState.swipeCardsEnabled,
                 modifier = Modifier
                     .padding(horizontal = 12.dp)
                     .widthIn(max = 520.dp)
@@ -306,6 +387,7 @@ private fun FloatingPayloadCard(
                             MetaRow(report)
                             Column(
                                 Modifier
+                                    .weight(1f, fill = false)
                                     .verticalScroll(rememberScrollState())
                                     .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 18.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -356,6 +438,7 @@ private fun FloatingPayloadCard(
                             }
                             Column(
                                 Modifier
+                                    .weight(1f, fill = false)
                                     .verticalScroll(rememberScrollState())
                                     .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 18.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -377,8 +460,9 @@ private fun FloatingPayloadCard(
 @Composable
 internal fun RunReportCard(report: RemoteRun.Report, onClose: () -> Unit) {
     val ctx = LocalContext.current
+    val uiState by ZaraOverlayController.state.collectAsState()
     val key = remember(report) { "inline:${report.outcome.name}:${report.durationMs}:${report.steps}:${report.summary?.hashCode() ?: 0}" }
-    SwipeableFloatingCard(cardKey = key, onSwipeDismiss = { onClose() }) {
+    SwipeableFloatingCard(cardKey = key, enabled = uiState.swipeCardsEnabled, onSwipeDismiss = { onClose() }) {
         val status = statusOf(report.outcome)
         val blocks = remember(report.markdown) { report.markdown?.let(ReportMarkdown::parse).orEmpty() }
         val maxHeight = 260.dp
@@ -402,6 +486,7 @@ internal fun RunReportCard(report: RemoteRun.Report, onClose: () -> Unit) {
             MetaRow(report)
             Column(
                 Modifier
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState())
                     .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),

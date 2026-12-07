@@ -6,6 +6,8 @@ import com.aura.aura_ui.agent.research.TaskResearch
 import com.aura.aura_ui.agent.conversation.CompanionConfig
 import com.aura.aura_ui.services.AgentStatusRegistry
 import com.aura.aura_ui.services.ControlLockStore
+import com.aura.aura_ui.voice.live.LiveErrorClassifier
+import com.aura.aura_ui.voice.live.LiveFailure
 import com.aura.aura_ui.voice.live.LiveVoice
 import com.aura.aura_ui.voice.local.LocalVoice
 import kotlinx.coroutines.CoroutineScope
@@ -35,10 +37,21 @@ class VoiceLoop(
     private val context: Context,
     private val scope: CoroutineScope,
     private val brain: Brain,
+    private val liveCallbacks: LiveTurnCallbacks? = null,
 ) {
-    /** Where finished utterances go. The overlay routes them: an answer, a change to the running task, or a new task. */
+    /** Where finished utterances go for LocalVoice. The overlay routes them: an answer, a change to the running task, or a new task. */
     fun interface Brain {
         fun onHeard(text: String)
+    }
+
+    /** Native Gemini Live synchronization hooks (transcripts, streaming replies, tool steps, errors). */
+    interface LiveTurnCallbacks {
+        fun onUserTranscriptFinal(transcript: String) {}
+        fun onAssistantSpeechPartial(fullText: String) {}
+        fun onAssistantTurnCompleted(transcript: String, completed: Boolean) {}
+        fun onToolEvent(toolName: String, running: Boolean, ok: Boolean, summary: String) {}
+        fun onModelResolved(modelName: String, displayLabel: String) {}
+        fun onLiveFailure(failure: LiveFailure) {}
     }
 
     enum class Phase { OFF, CONNECTING, LISTENING, THINKING, SPEAKING, IDLE }
@@ -196,6 +209,15 @@ class VoiceLoop(
     private val _trouble = MutableStateFlow<String?>(null)
     val trouble: StateFlow<String?> = _trouble.asStateFlow()
 
+    private val _livePhase = MutableStateFlow(LiveSessionPhase.IDLE)
+    val livePhase: StateFlow<LiveSessionPhase> = _livePhase.asStateFlow()
+
+    private val _liveFailure = MutableStateFlow<LiveFailure?>(null)
+    val liveFailure: StateFlow<LiveFailure?> = _liveFailure.asStateFlow()
+
+    private val _liveModelLabel = MutableStateFlow<String?>(null)
+    val liveModelLabel: StateFlow<String?> = _liveModelLabel.asStateFlow()
+
     private var io: VoiceIo? = null
     private var after = After.FOLLOW_UP
     private var windowJob: Job? = null
@@ -336,12 +358,129 @@ class VoiceLoop(
 
         override fun onSpeaking(words: String) {
             AgentStatusRegistry.setSpoken(words)
+            if (io is LiveVoice && words.isNotBlank()) {
+                scope.launch { liveCallbacks?.onAssistantSpeechPartial(words) }
+            }
         }
 
         override fun onSpeakingProgress() {
             if (_phase.value == Phase.SPEAKING) {
                 scope.launch { armSpeakingWatchdog() }
             }
+        }
+
+        override fun onLiveModelResolved(modelName: String, displayLabel: String) {
+            _liveModelLabel.value = displayLabel
+            scope.launch { liveCallbacks?.onModelResolved(modelName, displayLabel) }
+        }
+
+        override fun onLiveUserTranscriptFinal(transcript: String) {
+            val clean = transcript.trim()
+            if (clean.isEmpty()) return
+            turnCounter.incrementAndGet()
+            _hearing.value = ""
+            AgentStatusRegistry.setHeard(clean)
+            scope.launch { liveCallbacks?.onUserTranscriptFinal(clean) }
+        }
+
+        override fun onLiveAssistantTurnCompleted(transcript: String, completed: Boolean) {
+            thinkingWatchdogJob?.cancel()
+            agentRunActive = false
+            lastSpokenAtMs = System.currentTimeMillis()
+            if (transcript.isNotBlank()) {
+                lastSpokenText = transcript
+                AgentStatusRegistry.setSpoken(transcript)
+            }
+            scope.launch { liveCallbacks?.onAssistantTurnCompleted(transcript, completed) }
+        }
+
+        override fun onLiveToolEvent(toolName: String, running: Boolean, ok: Boolean, summary: String) {
+            agentRunActive = running
+            if (running) {
+                updateExecutionStage(VoiceSessionState.EXECUTING, "live_tool:$toolName")
+                scope.launch { armThinkingWatchdog() }
+            } else {
+                updateExecutionStage(
+                    if (ok) VoiceSessionState.VERIFYING else VoiceSessionState.ERROR,
+                    "live_tool_done:$toolName",
+                )
+            }
+            scope.launch { liveCallbacks?.onToolEvent(toolName, running, ok, summary) }
+        }
+
+        override fun onLivePhase(phase: LiveSessionPhase, detail: String) {
+            _livePhase.value = phase
+            scope.launch {
+                when (phase) {
+                    LiveSessionPhase.IDLE -> {
+                        if (io == null) {
+                            setPhase(Phase.OFF, reason = detail.ifBlank { "live_idle" }, sessionStateOverride = VoiceSessionState.IDLE)
+                        } else {
+                            setPhase(Phase.IDLE, reason = detail.ifBlank { "live_idle" })
+                        }
+                    }
+                    LiveSessionPhase.WAKE_WORD_DETECTED -> {
+                        _sessionState.value = VoiceSessionState.WAKE_DETECTED
+                    }
+                    LiveSessionPhase.CONNECTING -> {
+                        setPhase(Phase.CONNECTING, reason = detail.ifBlank { "live_connecting" }, sessionStateOverride = VoiceSessionState.RECONNECTING)
+                    }
+                    LiveSessionPhase.LIVE_ACTIVE -> {
+                        thinkingWatchdogJob?.cancel()
+                        speakingWatchdogJob?.cancel()
+                        val target = if (io?.listening == true) Phase.LISTENING else Phase.IDLE
+                        setPhase(target, reason = detail.ifBlank { "live_active" })
+                    }
+                    LiveSessionPhase.USER_SPEAKING -> {
+                        windowJob?.cancel()
+                        idleJob?.cancel()
+                        lastVoiceActivityAtMs = System.currentTimeMillis()
+                        setPhase(Phase.LISTENING, reason = detail.ifBlank { "live_user_speaking" })
+                    }
+                    LiveSessionPhase.GEMINI_SPEAKING -> {
+                        thinkingWatchdogJob?.cancel()
+                        speakingGeneration.incrementAndGet()
+                        requestTransientVoiceFocus()
+                        setPhase(Phase.SPEAKING, reason = detail.ifBlank { "live_gemini_speaking" })
+                        armSpeakingWatchdog()
+                    }
+                    LiveSessionPhase.TOOL_EXECUTING -> {
+                        agentRunActive = true
+                        setPhase(Phase.THINKING, detail, reason = "live_tool_executing", sessionStateOverride = VoiceSessionState.EXECUTING)
+                        armThinkingWatchdog()
+                    }
+                    LiveSessionPhase.INTERRUPTED -> {
+                        speakingGeneration.incrementAndGet()
+                        speakingWatchdogJob?.cancel()
+                        setPhase(Phase.LISTENING, reason = "confirmed_barge_in", sessionStateOverride = VoiceSessionState.INTERRUPTED)
+                    }
+                    LiveSessionPhase.RECONNECTING -> {
+                        setPhase(Phase.CONNECTING, reason = detail.ifBlank { "live_reconnecting" }, sessionStateOverride = VoiceSessionState.RECONNECTING)
+                    }
+                    LiveSessionPhase.SESSION_ENDED -> {
+                        if (io is LiveVoice) {
+                            io = null
+                            abandonVoiceFocus()
+                            CommAudio.leave(context)
+                            setPhase(Phase.OFF, reason = "live_session_ended")
+                        }
+                    }
+                    LiveSessionPhase.ERROR -> {
+                        thinkingWatchdogJob?.cancel()
+                        speakingWatchdogJob?.cancel()
+                        io?.close()
+                        io = null
+                        abandonVoiceFocus()
+                        CommAudio.leave(context)
+                        setPhase(Phase.OFF, reason = detail.ifBlank { "live_error" }, sessionStateOverride = VoiceSessionState.ERROR)
+                    }
+                }
+            }
+        }
+
+        override fun onLiveFailure(failure: LiveFailure) {
+            _liveFailure.value = failure
+            scope.launch { liveCallbacks?.onLiveFailure(failure) }
         }
 
         override fun onBargeInEvaluated(confirmed: Boolean, reason: String) {
@@ -417,29 +556,11 @@ class VoiceLoop(
 
         override fun onTrouble(message: String) {
             Log.w(TAG, message)
-            if (message.startsWith("LIVE_LINK_LOST:")) {
-                val cleanMsg = message.removePrefix("LIVE_LINK_LOST:")
-                _trouble.value = cleanMsg
-                _sessionState.value = VoiceSessionState.RECONNECTING
-                scope.launch {
-                    val current = io
-                    if (current is LiveVoice) {
-                        current.close()
-                        val fallback: VoiceIo = LocalVoice(context, scope, listener)
-                        if (fallback.open()) {
-                            io = fallback
-                            Log.i(TAG, "Recovered from dropped Gemini Live session via LocalVoice fallback")
-                            listen(reason = "local_voice_fallback")
-                        } else {
-                            fallback.close()
-                            io = null
-                            setPhase(Phase.OFF, reason = "fallback_open_failed", sessionStateOverride = VoiceSessionState.ERROR)
-                        }
-                    }
-                }
+            _trouble.value = message
+            if (io is LiveVoice) {
+                // Gemini Live errors NEVER silently fall back to LocalVoice; they stay cleanly in ERROR state.
                 return
             }
-            _trouble.value = message
             if (_phase.value == Phase.LISTENING || _phase.value == Phase.THINKING) {
                 quiet(keepStandbyWake = true)
             }
@@ -450,39 +571,55 @@ class VoiceLoop(
         }
     }
 
+    fun sendLiveUserText(text: String): Boolean {
+        val voice = io as? LiveVoice ?: return false
+        voice.sendUserText(text)
+        return true
+    }
+
     /**
-     * Open the conversation. With [greet], AURA says hello first and then listens; otherwise it
-     * just listens. Calling it while open only reopens the mic.
+     * Open the conversation. With [greet], AURA greets in its active voice and then listens.
+     * Calling while open reopens the mic or injects [initialUserTurn] when using Gemini Live.
      */
-    fun start(greet: Boolean, listenOnOpen: Boolean = true) {
+    fun start(greet: Boolean, listenOnOpen: Boolean = true, initialUserTurn: String? = null) {
         if (active) {
+            if (!initialUserTurn.isNullOrBlank() && sendLiveUserText(initialUserTurn)) {
+                if (listenOnOpen) listen(reason = "wake_command_active_live")
+                return
+            }
             if (listenOnOpen) listen(reason = "restart_active_session")
             return
         }
         sessionId = java.util.UUID.randomUUID().toString()
         turnCounter.set(0L)
         _trouble.value = null
+        _liveFailure.value = null
+        _livePhase.value = LiveSessionPhase.CONNECTING
         setPhase(Phase.CONNECTING, reason = "session_start", sessionStateOverride = VoiceSessionState.RECONNECTING)
         opening = scope.launch {
-            var voice = chooseVoice()
+            val config = CompanionConfig(context)
+            val wantsLive = config.useGeminiLive
+            val key = config.byokKey()
+            if (wantsLive && key.isNullOrBlank()) {
+                val failure = LiveErrorClassifier.noApiKey()
+                listener.onLiveFailure(failure)
+                val tamil = com.aura.aura_ui.zara.ZaraConfigStore.prefersTamil(context)
+                _trouble.value = failure.localizedMessage(tamil)
+                _livePhase.value = LiveSessionPhase.ERROR
+                clearQueuedBeforeOpen()
+                setPhase(Phase.OFF, reason = "live_missing_api_key", sessionStateOverride = VoiceSessionState.ERROR)
+                return@launch
+            }
+            val voice = chooseVoice()
             if (!voice.open()) {
                 voice.close()
-                if (voice is LiveVoice) {
-                    val fallback = LocalVoice(context, scope, listener)
-                    if (fallback.open()) {
-                        Log.i(TAG, "LiveVoice open failed; falling back to LocalVoice")
-                        voice = fallback
-                    } else {
-                        fallback.close()
-                        clearQueuedBeforeOpen()
-                        setPhase(Phase.OFF, reason = "voice_open_failed", sessionStateOverride = VoiceSessionState.ERROR)
-                        return@launch
-                    }
-                } else {
-                    clearQueuedBeforeOpen()
+                clearQueuedBeforeOpen()
+                if (voice !is LiveVoice) {
+                    _livePhase.value = LiveSessionPhase.ERROR
                     setPhase(Phase.OFF, reason = "voice_open_failed", sessionStateOverride = VoiceSessionState.ERROR)
-                    return@launch
                 }
+                // For LiveVoice: onLiveFailure + ERROR state were already emitted explicitly — NEVER silently fall back to LocalVoice!
+                return@launch
             }
             io = voice
             val queued = queuedReplyBeforeOpen
@@ -493,6 +630,11 @@ class VoiceLoop(
             val finishRequested = queuedStreamFinishRequested
             clearQueuedBeforeOpen()
             when {
+                !initialUserTurn.isNullOrBlank() && voice is LiveVoice -> {
+                    voice.sendUserText(initialUserTurn)
+                    if (listenOnOpen) listen(reason = "wake_command_live")
+                    else setPhase(Phase.THINKING, initialUserTurn.take(40), reason = "wake_command_live")
+                }
                 queued != null -> reply(queued.first, queued.second)
                 queuedChunks.isNotEmpty() -> {
                     val runningText = StringBuilder()
@@ -506,7 +648,14 @@ class VoiceLoop(
                     }
                 }
                 finishRequested && queuedFinish != null -> applyAfter(queuedFinish.second, reason = "empty_stream_reply")
-                greet -> reply(greeting(), After.FOLLOW_UP)
+                greet -> {
+                    if (voice is LiveVoice && listenOnOpen) {
+                        listen(reason = "live_greet_duplex_open")
+                        voice.say(greeting())
+                    } else {
+                        reply(greeting(), After.FOLLOW_UP)
+                    }
+                }
                 listenOnOpen -> listen(reason = "initial_listen")
                 else -> setPhase(Phase.THINKING, reason = "wake_command_queued")
             }
@@ -583,7 +732,12 @@ class VoiceLoop(
                 _sessionState.value = VoiceSessionState.WAKE_DETECTED
                 standbyWake.stopAndAwaitRelease()
                 if (!trailing.isNullOrBlank()) {
-                    heard(trailing)
+                    if (io is LiveVoice) {
+                        sendLiveUserText(trailing)
+                        listen(reason = "wake_word_detected_live")
+                    } else {
+                        heard(trailing)
+                    }
                 } else {
                     listen(reason = "wake_word_detected")
                 }
@@ -728,6 +882,9 @@ class VoiceLoop(
         ControlLockStore.shared.userWithAura = false
         _hearing.value = ""
         _level.value = 0f
+        _livePhase.value = LiveSessionPhase.IDLE
+        _liveFailure.value = null
+        _liveModelLabel.value = null
         setPhase(Phase.OFF, reason = "session_ended")
     }
 
