@@ -51,17 +51,13 @@ Rules:
         val resumeHandle: String? = null,
         /** False drops every optional field, for a server that rejected the full setup. */
         val full: Boolean = true,
-        /** Optional custom system instruction (e.g., adaptive multilingual AI Call Assistant mode). */
-        val systemInstruction: String? = null,
-        /** Optional dynamically inspected Bidi model name (defaults to [MODEL]). */
-        val model: String = MODEL,
     )
 
     fun setup(s: Setup): String = buildJsonObject {
         putJsonObject("setup") {
-            put("model", s.model)
+            put("model", MODEL)
             putJsonObject("systemInstruction") {
-                putJsonArray("parts") { add(buildJsonObject { put("text", s.systemInstruction ?: RELAY_INSTRUCTION) }) }
+                putJsonArray("parts") { add(buildJsonObject { put("text", RELAY_INSTRUCTION) }) }
             }
             putJsonObject("generationConfig") {
                 putJsonArray("responseModalities") { add("AUDIO") }
@@ -114,21 +110,6 @@ Rules:
                     buildJsonObject {
                         put("role", "user")
                         putJsonArray("parts") { add(buildJsonObject { put("text", SAY_PREFIX + text) }) }
-                    },
-                )
-            }
-            put("turnComplete", true)
-        }
-    }.toString()
-
-    /** Send a direct conversational turn to Gemini Live (without `SAY:` relay prefix) for live calls. */
-    fun promptTurn(text: String): String = buildJsonObject {
-        putJsonObject("clientContent") {
-            putJsonArray("turns") {
-                add(
-                    buildJsonObject {
-                        put("role", "user")
-                        putJsonArray("parts") { add(buildJsonObject { put("text", text) }) }
                     },
                 )
             }

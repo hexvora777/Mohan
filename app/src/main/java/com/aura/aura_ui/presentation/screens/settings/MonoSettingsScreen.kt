@@ -29,7 +29,6 @@ import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.SettingsPhone
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Vibration
 import androidx.compose.material3.Text
@@ -131,8 +130,6 @@ fun MonoSettingsScreen(onOpen: (String) -> Unit, debug: Boolean = false) {
             AuraRow("On-device agent", icon = Icons.Outlined.Hub, onClick = { onOpen(AuraRoutes.AGENT) })
             AuraDivider(ICON_INSET)
             AuraRow("Voice", icon = Icons.Outlined.RecordVoiceOver, onClick = { onOpen(AuraRoutes.AGENT_COMPANION) })
-            AuraDivider(ICON_INSET)
-            AuraRow("Call Assistant", icon = Icons.Outlined.SettingsPhone, onClick = { onOpen(AuraRoutes.SETTINGS_CALL_ASSISTANT) })
             AuraDivider(ICON_INSET)
             AuraRow("API keys", icon = Icons.Outlined.Key, onClick = { onOpen(AuraRoutes.apiKeys()) })
         }

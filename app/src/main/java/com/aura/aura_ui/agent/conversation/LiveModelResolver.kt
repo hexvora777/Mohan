@@ -12,26 +12,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /**
- * Lists the Gemini models a key can use for a given method (`bidiGenerateContent`, `generateContent`).
- * Prevents hardcoding unavailable model names by inspecting advertised capabilities when available.
+ * Lists the Gemini models a key can use for a given method. AURA's voice is locked to Gemini 3.8
+ * Live (`LiveWire.MODEL`); this is only for features that look a model up, like the voice preview.
  */
 object LiveModelResolver {
     private val json = Json { ignoreUnknownKeys = true }
-
-    /** Pick the best advertised Live native-audio model from `bidiGenerateContent` models, or null. */
-    fun pickLiveModel(names: List<String>, preferred: String = "models/gemini-3.8-live"): String? {
-        if (names.isEmpty()) return null
-        names.firstOrNull { it.equals(preferred, ignoreCase = true) }?.let { return it }
-        names.firstOrNull { it.contains("native-audio", ignoreCase = true) }?.let { return it }
-        names.firstOrNull { it.contains("live", ignoreCase = true) }?.let { return it }
-        return names.firstOrNull { it.contains("gemini", ignoreCase = true) }
-    }
-
-    /** Pick the best advertised Gemini TTS model from `generateContent` models (`*flash*tts*` preferred). */
-    fun pickTtsModel(names: List<String>): String? {
-        val tts = names.filter { it.contains("tts", ignoreCase = true) }
-        return tts.firstOrNull { it.contains("flash", ignoreCase = true) } ?: tts.firstOrNull()
-    }
 
     /**
      * Every model the key exposes that advertises [method] (e.g. `generateContent`), on v1beta.
